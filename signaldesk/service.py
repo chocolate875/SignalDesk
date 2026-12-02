@@ -1153,7 +1153,17 @@ class Monitor:
         macro_data = macro if macro is not None else self.macro_regime()
         return [self.stock(a, macro=macro_data) for a in self.portfolio()]
 
-    async def snapshot(self) -> dict:
+    def invalidate_forecast_caches(self, mode: str | None = None) -> None:
+        """清空预测点位、评级与实时试算内存缓存，不重算底层 K 线技术指标。"""
+        target_mode = mode or self.settings.mode
+        with self.frame_lock:
+            for key in [k for k in self.forecast_cache if k[0] == target_mode]:
+                self.forecast_cache.pop(key, None)
+            for key in [k for k in self.live_eval_cache if k[0] == target_mode]:
+                self.live_eval_cache.pop(key, None)
+
+    def _snapshot_sync_part(self) -> dict:
+        """在工作线程中聚合同步快照数据，避免大自选池下阻塞主 asyncio 事件循环。"""
         macro = self.macro_regime()
         real_rate = macro.get("real_rate") or {}
         gold = self.gold_snapshot(macro=macro)
@@ -1210,8 +1220,6 @@ class Monitor:
                 for a in self.store.analyses(source=self.settings.mode)
             ],
             "channels": {
-                "qq": await self.notifications.qq.health(),
-                "desktop": await self.notifications.desktop.health(),
                 "codex": self.codex.public_status(),
                 "antigravity": self.antigravity.public_status(),
                 "agents": self.agents.public_status(),
@@ -1238,6 +1246,12 @@ class Monitor:
             },
             "unsupported": self.unsupported if self.settings.mode == "live" else [],
         }
+
+    async def snapshot(self) -> dict:
+        payload = await asyncio.to_thread(self._snapshot_sync_part)
+        payload["channels"]["qq"] = await self.notifications.qq.health()
+        payload["channels"]["desktop"] = await self.notifications.desktop.health()
+        return payload
 
     @staticmethod
     def _forming_daily_row(stock: dict, rows: list[dict], now: datetime) -> dict | None:

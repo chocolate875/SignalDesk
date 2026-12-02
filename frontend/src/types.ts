@@ -753,13 +753,29 @@ export class ApiError extends Error {
 
 export async function api<T = any>(
   path: string,
-  options: RequestInit = {},
+  options: RequestInit & { timeoutMs?: number } = {},
 ): Promise<T> {
-  const response = await fetch("/api" + path, {
-    credentials: "same-origin",
-    ...options,
-    headers: { "Content-Type": "application/json", ...options.headers },
-  });
+  const { timeoutMs = 20000, signal, ...rest } = options;
+  const controller = !signal && timeoutMs > 0 ? new AbortController() : null;
+  const timer = controller
+    ? window.setTimeout(() => controller.abort(), timeoutMs)
+    : null;
+  let response: Response;
+  try {
+    response = await fetch("/api" + path, {
+      credentials: "same-origin",
+      ...rest,
+      signal: signal ?? controller?.signal,
+      headers: { "Content-Type": "application/json", ...rest.headers },
+    });
+  } catch (err: any) {
+    if (err?.name === "AbortError") {
+      throw new Error("本地服务响应超时，请稍后重试或刷新看板");
+    }
+    throw err;
+  } finally {
+    if (timer != null) window.clearTimeout(timer);
+  }
   const text = await response.text();
   let data: any = null;
   if (text) {

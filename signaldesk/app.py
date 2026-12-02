@@ -190,11 +190,18 @@ def create_app(
         await monitor.start(background)
         await sync_lan_listener()
         yield
+        if settings_rebuild_task is not None and not settings_rebuild_task.done():
+            settings_rebuild_task.cancel()
+            try:
+                await settings_rebuild_task
+            except BaseException:
+                pass
         controller = getattr(application.state, "lan_controller", None)
         if controller is not None:
             await controller.stop()
         await monitor.stop()
 
+    settings_rebuild_task: asyncio.Task | None = None
     app = FastAPI(title="SignalDesk", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.monitor = monitor
     app.state.lan_auth = lan_auth
@@ -438,17 +445,76 @@ def create_app(
 
     @app.put("/api/settings")
     async def update_settings(value: Settings):
-        nonlocal lan_runtime_override
-        prev_lan_enabled = monitor.settings.lan.enabled
-        prev_lan_port = monitor.settings.lan.port
+        nonlocal lan_runtime_override, settings_rebuild_task
+        prev = monitor.settings
+        prev_lan_enabled = prev.lan.enabled
+        prev_lan_port = prev.lan.port
+        core_rule_fields = (
+            "trend_weight",
+            "momentum_weight",
+            "volume_weight",
+            "strong_threshold",
+            "weak_threshold",
+        )
+        rules_changed = any(getattr(prev.rules, f) != getattr(value.rules, f) for f in core_rule_fields)
+        forecast_only_changed = (
+            prev.rules.allow_unprofitable_growth_buy != value.rules.allow_unprofitable_growth_buy
+        )
+        mode_changed = prev.mode != value.mode
+
         monitor.update_settings(value)
         if value.lan.enabled != prev_lan_enabled or value.lan.port != prev_lan_port:
             lan_runtime_override = bool(value.lan.enabled)
             await sync_lan_listener()
-        # Recalculate scores under the new versioned weights; no replayed notifications.
-        for item in monitor.portfolio():
+
+        if forecast_only_changed and not rules_changed and not mode_changed:
+            monitor.invalidate_forecast_caches()
+            return {"saved": True, "rebuilding": False}
+
+        if not rules_changed and not mode_changed:
+            return {"saved": True, "rebuilding": False}
+
+        # 模式切换在后台运行态由后台异步加载本地缓存并交由 Monitor.run() 接管，避免 HTTP 保存请求阻塞几十秒。
+        if mode_changed and background and not rules_changed:
+            monitor.invalidate_forecast_caches(value.mode)
+            if value.mode == "live":
+                if settings_rebuild_task is not None and not settings_rebuild_task.done():
+                    settings_rebuild_task.cancel()
+                symbols = [item.symbol for item in monitor.portfolio("live")]
+
+                async def _preload_live_in_background() -> None:
+                    for sym in symbols:
+                        if monitor.settings.mode != "live":
+                            return
+                        await asyncio.to_thread(monitor.rebuild, sym, True, False, "live")
+                        monitor._seed_quote_from_frame(sym, "live")
+                        await asyncio.sleep(0)
+                    await asyncio.to_thread(monitor._load_cached_macro_benchmarks, "live")
+
+                settings_rebuild_task = asyncio.create_task(_preload_live_in_background())
+            return {"saved": True, "rebuilding": True}
+
+        # 融合权重或强弱阈值变动：大自选池在后台异步刷新，避免前端保存按钮长时间转圈。
+        items = monitor.portfolio()
+        if background and len(items) > 12:
+            if settings_rebuild_task is not None and not settings_rebuild_task.done():
+                settings_rebuild_task.cancel()
+            symbols = [item.symbol for item in items]
+            target_mode = value.mode
+
+            async def _rebuild_in_background() -> None:
+                for sym in symbols:
+                    if monitor.settings.mode != target_mode:
+                        return
+                    await asyncio.to_thread(monitor.rebuild, sym, True, False, target_mode)
+                    await asyncio.sleep(0)
+
+            settings_rebuild_task = asyncio.create_task(_rebuild_in_background())
+            return {"saved": True, "rebuilding": True}
+
+        for item in items:
             await asyncio.to_thread(monitor.rebuild, item.symbol, True)
-        return {"saved": True}
+        return {"saved": True, "rebuilding": False}
 
     @app.post("/api/credentials")
     async def credentials(value: Credentials):

@@ -285,11 +285,18 @@ export default function SettingsPanel({
           ...(data.settings.antigravity ?? {}),
         },
       };
-      await api("/settings", {
-        method: "PUT",
-        body: JSON.stringify(payloadSettings),
-      });
-      notify("设置已保存。凭据只保存在本机。");
+      const saveRes = await api<{ saved?: boolean; rebuilding?: boolean }>(
+        "/settings",
+        {
+          method: "PUT",
+          body: JSON.stringify(payloadSettings),
+        },
+      );
+      notify(
+        saveRes?.rebuilding
+          ? "设置已保存，正在后台按新规则刷新自选股评分。"
+          : "设置已保存。凭据只保存在本机。",
+      );
       const refreshed = await api("/settings");
       setData(refreshed);
       return true;
@@ -1163,7 +1170,7 @@ export default function SettingsPanel({
             ) : (
               <Settings2 size={15} />
             )}
-            保存设置
+            {busy ? "正在保存…" : "保存设置"}
           </button>
         </footer>
       </section>

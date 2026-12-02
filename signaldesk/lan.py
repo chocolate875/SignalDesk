@@ -490,6 +490,7 @@ class LanListenerController:
                     host=ip,
                     port=chosen_port,
                     lifespan="off",
+                    timeout_graceful_shutdown=1,
                     log_level="warning",
                     access_log=False,
                     proxy_headers=False,
@@ -515,11 +516,18 @@ class LanListenerController:
         self._servers.clear()
         for server, _ in servers:
             server.should_exit = True
-        for _, task in servers:
-            try:
-                await asyncio.wait_for(task, timeout=2.5)
-            except Exception:
-                task.cancel()
+        if servers:
+            async def _wait_one(task: asyncio.Task) -> None:
+                try:
+                    await asyncio.wait_for(task, timeout=1.5)
+                except Exception:
+                    task.cancel()
+                    try:
+                        await task
+                    except BaseException:
+                        pass
+
+            await asyncio.gather(*(_wait_one(task) for _, task in servers), return_exceptions=True)
         if not self.main_binds_all:
             self.active_port = None
             self.bound_hosts = []

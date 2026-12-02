@@ -175,3 +175,41 @@ def test_favicon_routes_return_icon_media_types(client):
         assert res.status_code == 200, f"{path} 返回了非 200 状态码：{res.status_code}"
         assert res.headers["content-type"].startswith(mime)
         assert len(res.content) > 64
+
+
+def test_put_settings_skips_unnecessary_rebuild_and_invalidates_forecast_only(client, monkeypatch):
+    """修改通知、局域网或未盈利开关时不应同步重建全池日线技术指标，确保保存设置瞬时返回。"""
+    monitor = client.app.state.monitor
+    rebuild_calls: list[str] = []
+    orig_rebuild = monitor.rebuild
+
+    def spy_rebuild(symbol: str, *args, **kwargs):
+        rebuild_calls.append(symbol)
+        return orig_rebuild(symbol, *args, **kwargs)
+
+    monkeypatch.setattr(monitor, "rebuild", spy_rebuild)
+
+    # 1) 仅修改通知开关 -> 零 rebuild
+    settings_data = client.get("/api/settings").json()["settings"]
+    settings_data["pause_ordinary"] = not settings_data["pause_ordinary"]
+    res1 = client.put("/api/settings", json=settings_data)
+    assert res1.status_code == 200
+    assert res1.json() == {"saved": True, "rebuilding": False}
+    assert rebuild_calls == []
+
+    # 2) 仅修改未盈利成长股开关 -> 仅清空 forecast_cache，零 rebuild
+    monitor.forecast_cache[("demo", "NVDA.US")] = ("dummy", {})
+    settings_data["rules"]["allow_unprofitable_growth_buy"] = not settings_data["rules"]["allow_unprofitable_growth_buy"]
+    res2 = client.put("/api/settings", json=settings_data)
+    assert res2.status_code == 200
+    assert res2.json() == {"saved": True, "rebuilding": False}
+    assert rebuild_calls == []
+    assert ("demo", "NVDA.US") not in monitor.forecast_cache
+
+    # 3) 修改融合权重 -> 触发重建
+    settings_data["rules"]["trend_weight"] = 0.5
+    settings_data["rules"]["momentum_weight"] = 0.35
+    settings_data["rules"]["volume_weight"] = 0.15
+    res3 = client.put("/api/settings", json=settings_data)
+    assert res3.status_code == 200
+    assert len(rebuild_calls) == len(monitor.portfolio())
