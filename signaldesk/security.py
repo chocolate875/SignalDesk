@@ -240,7 +240,17 @@ def safe_snapshot(
         "long_plan": plan_context,
         "forecast": {
             "rating": {
-                k: rating.get(k) for k in ("code", "label", "score", "confidence")
+                **{k: rating.get(k) for k in ("code", "label", "score", "confidence")},
+                **(
+                    {
+                        "loss_profile": {
+                            k: (rating.get("loss_profile") or {}).get(k)
+                            for k in ("is_unprofitable", "tier", "label", "pb", "high_52w_ratio", "caution")
+                        }
+                    }
+                    if rating.get("loss_profile")
+                    else {}
+                ),
             },
             "levels": {
                 k: levels.get(k)
@@ -443,6 +453,25 @@ def safe_snapshot(
                     for p in (macro.get("pillars") or [])
                     if isinstance(p, dict)
                 ],
+                "sectors": (
+                    {
+                        "available": bool((macro.get("sectors") or {}).get("available")),
+                        "as_of": (macro.get("sectors") or {}).get("as_of"),
+                        "summary": (macro.get("sectors") or {}).get("summary"),
+                        "breadth": (macro.get("sectors") or {}).get("breadth"),
+                        "style": (macro.get("sectors") or {}).get("style"),
+                        "leaders": [
+                            {k: item.get(k) for k in ("symbol", "name", "ret_20d_pct", "rs_20d_pct")}
+                            for item in ((macro.get("sectors") or {}).get("leaders") or [])[:3]
+                        ],
+                        "laggards": [
+                            {k: item.get(k) for k in ("symbol", "name", "ret_20d_pct", "rs_20d_pct")}
+                            for item in ((macro.get("sectors") or {}).get("laggards") or [])[:3]
+                        ],
+                    }
+                    if macro.get("sectors")
+                    else {}
+                ),
             }
             if macro
             else {}

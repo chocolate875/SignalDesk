@@ -1,5 +1,19 @@
 # 版本验收记录
 
+## 2026-12-02 阶段 1（`v1.1.0`）：手机竖屏适配、设置页局域网配对记忆、亏损分层估值、11 大 GICS 板块热力与三市场标签统一
+
+- **后端与安全架构升级**
+  - **局域网热启停与设备记忆（[lan.py](../signaldesk/lan.py)、[app.py](../signaldesk/app.py)、[desktop.py](../signaldesk/desktop.py)）**：新增 `Settings.lan`（默认关闭、向后兼容）与同事件循环二级私有网卡监听控制器 `LanListenerController`（主端口冲突时自动递增探测）；实现 3 分钟用完即焚的 6 位一次性短码（连续输错 5 次触发 `429` 限流）、30 天滑动有效期高熵设备令牌（`HttpOnly; SameSite=Strict` Cookie，SQLite 仅存 SHA-256 哈希，服务重启免重连）、设备改名/单踢/全吊销（WebSocket 同步感知并即时断开），保留 `--lan` CLI 参数兼容与私有 IPv4/只读脱敏硬红线。
+  - **亏损公司（`PE <= 0`）分层估值与差异化风控（[forecast.py](../signaldesk/forecast.py)、[service.py](../signaldesk/service.py)、[security.py](../signaldesk/security.py)）**：新增 `classify_unprofitable_profile()` 区分「未盈利·趋势观察（`growth_observing`）」与「困境亏损警示（`distressed`）」；停用失真负 PE 利差算式，成长观察层切换至低权替代口径（PB / 总市值 / 52W 高点比 / 波动率 / 残差动量），默认全量未盈利公司封顶 `hold` 且永不输出 `strong_buy`；在 `RuleSettings` 新增默认关闭的进阶开关 `allow_unprofitable_growth_buy`（满足大市值、非负净资产、强趋势且尾部可控时最高评至 `buy`）；严重困境（负净资产或弱势）封顶收紧至 `reduce`；`verdict` 与 `safe_snapshot()` 同步透传 `loss_profile`。
+  - **全市场 11 大 GICS 板块热力与宏观风格轮动（[macro.py](../signaldesk/macro.py)、[demo.py](../signaldesk/demo.py)、[security.py](../signaldesk/security.py)）**：扩展独立基准池至 18 只（6 只核心基准 + 11 大 GICS 一级行业 ETF + `SOXX` 半导体前瞻，独立缓存于 `macro-live-fwd-v3` 绝不混入自选）；新增 `compute_sector_rotation()` 计算 `1/5/20/60日` 表现、相对 `SPY` 超额强弱（RS）、站上 `MA50/MA200` 板块广度（`narrow_leadership` 窄幅抱团背离触发第 ⑤ 项黄灯与警报）以及 `XLY/XLP`、`XLK/XLU`、`HYG/IEF` 进攻/防御风格比值，并纳入 `safe_snapshot()` 白名单。
+- **前端界面、移动端适配与本机二维码**
+  - 新增零依赖纯 TypeScript QR Code 编码器（[qr.ts](../frontend/src/qr.ts)）；「设置 → 局域网配对」支持一键热启停、多网卡地址切换、大号短码倒计时、SVG 二维码扫码直连、设备改名与单踢/全吊销；手机配对页支持 `?pair=` 扫码自动回填并记忆设备。
+  - 「市场大势」弹窗新增「板块热力与轮动」页签（支持 `1/5/20/60日` 周期与「全市场 11 大板块 / 我的自选聚合」双视角，7 档热力色阶适配深浅双主题与红绿涨跌反转）；左栏三市场首行统一展示行动状态标签、次行保留市场与非正股类型徽章；右栏估值卡适配未盈利替代维度与风险提示条。
+  - 完整实现平板（`<= 1024px`）与手机竖屏（`<= 768px` / `<= 430px`）响应布局：`viewport-fit=cover` + `100dvh` + 安全区、底部固定 3-Tab 单栏导航（`自选` | `K线` | `研判`）、全宽 Bottom Sheet 弹层、移动端 K 线默认收起右侧筹码柱（可一键展开）并优化 `touch-action: pan-y` 与点选查价。
+- **自动化验证与四视口浏览器实测**
+  - 后端 `ruff check signaldesk tests` 零告警；全量 `pytest -q` **152 项全部通过**（含新增的局域网热启停/跨重启记忆/限流/吊销、亏损分层估值与开关、11 板块广度/窄幅抱团/风格轮动以及私有运行文件追踪检查）；CSS 最小字号审计 `334` 处全部达标（`min=12.0px, bad=0`）；前端 `tsc -b && vite build` 零错误构建通过。
+  - 在隔离演示目录启动无界面服务，使用浏览器实测 **`1440×810`、`1280×720` 桌面 16:9** 与 **`390×844`（9:19.5）、`360×640`（9:16）手机竖屏** 四种比例：零横向溢出、Console errors = 0、Page errors = 0、HTTP >= 400 = 0；实测通过三市场状态标签对齐、12 板块热力矩阵周期/视角切换、局域网热启停与 SVG 二维码配对、融合规则开关、手机 3-Tab 单栏切换、Bottom Sheet 弹层与 K 线默认收起筹码柱，并根据 `360×640` 实测截图顺手精修了极窄屏标的胶囊、点位换行与移动端买卖色带重叠文字后重新完成构建审计。
+
 ## 2026-11-26 精简发布 CI
 
 - 保留 `develop` 推送以及面向 `develop`、`main` 的 PR 检查，取消 `main` 推送时的重复工作流；检查任务和 `main` PR 保护不变。实际合并提交或绕过 PR 的 `main` 推送不再触发该工作流。变更须随发布 PR 合入 `main` 后，才对其后续推送生效。

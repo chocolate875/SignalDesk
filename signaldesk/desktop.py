@@ -88,8 +88,12 @@ def main():
                     print(f"Cannot bind to {host}:{args.port}: {exc}", file=sys.stderr)
                 raise SystemExit(PORT_UNAVAILABLE) from exc
             from .app import create_app
+            from .lan import LanListenerController
 
-            app = create_app(directory, lan=args.lan)
+            app = create_app(directory, lan=args.lan, port=args.port)
+            app.state.lan_controller = LanListenerController(
+                app, main_port=args.port, main_binds_all=args.lan
+            )
             server = DesktopServer(server_config(app, args.port, host), mark_ready, instance.stop_request(directory))
             if args.lan and sys.stdout is not None:
                 print(f"局域网看板已启用。在 http://127.0.0.1:{args.port} 的设置中查看访问码。")

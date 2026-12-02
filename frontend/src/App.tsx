@@ -6,13 +6,17 @@ import {
   Bot,
   ChevronDown,
   CircleDot,
+  ClipboardCheck,
   Clock3,
+  LineChart,
+  List,
   Monitor,
   Moon,
   MoreHorizontal,
   Plus,
   Settings2,
   SlidersHorizontal,
+  Smartphone,
   Star,
   Sun,
   Trash2,
@@ -464,39 +468,107 @@ function TopbarMoreMenu({
 
 const lanView = !["127.0.0.1", "localhost"].includes(location.hostname);
 
+type MobileTab = "watchlist" | "chart" | "inspector";
+
+function readPairCodeFromUrl(): string {
+  try {
+    const raw = new URLSearchParams(location.search).get("pair") ?? "";
+    const digits = raw.replace(/\D/g, "").slice(0, 6);
+    if (digits.length === 6) return `${digits.slice(0, 3)}-${digits.slice(3)}`;
+    return raw.trim();
+  } catch {
+    return "";
+  }
+}
+
 function LanAccess() {
-  const [code, setCode] = useState("");
+  const initialFromUrl = useMemo(() => readPairCodeFromUrl(), []);
+  const [code, setCode] = useState(initialFromUrl);
+  const [deviceName, setDeviceName] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
   return (
-    <main className="modal-shade">
-      <section className="small-modal" aria-labelledby="lan-title">
+    <main className="modal-shade lan-access-shade">
+      <section className="small-modal lan-access-modal" aria-labelledby="lan-title">
         <header className="modal-header">
-          <h2 id="lan-title">SignalDesk 局域网看板</h2>
+          <div>
+            <span className="eyebrow">LAN READ-ONLY PAIR</span>
+            <h2 id="lan-title">SignalDesk 局域网配对</h2>
+          </div>
+          <Smartphone size={22} className="muted" aria-hidden="true" />
         </header>
-        <form onSubmit={async (event) => {
-          event.preventDefault();
-          setBusy(true);
-          setError("");
-          try {
-            await api("/lan/login", { method: "POST", body: JSON.stringify({ code }) });
-            location.reload();
-          } catch (error) {
-            setError(error instanceof Error ? error.message : "连接失败");
-            setBusy(false);
-          }
-        }}>
+        <form
+          onSubmit={async (event) => {
+            event.preventDefault();
+            setBusy(true);
+            setError("");
+            try {
+              await api("/lan/pair", {
+                method: "POST",
+                body: JSON.stringify({
+                  code: code.trim(),
+                  device_name: deviceName.trim(),
+                }),
+              });
+              if (location.search.includes("pair=")) {
+                window.history.replaceState(null, "", location.pathname);
+              }
+              location.reload();
+            } catch (err) {
+              setError(err instanceof Error ? err.message : "配对失败，请重试");
+              setBusy(false);
+            }
+          }}
+        >
           <div className="small-modal-body">
+            {initialFromUrl && (
+              <div className="notice">
+                已从扫码链接自动填入一次性配对码。确认下方信息后点击连接，将记住当前设备 30 天。
+              </div>
+            )}
             <label className="field">
-              局域网访问码
-              <input type="password" value={code} onChange={(event) => setCode(event.target.value)} autoFocus required />
+              6 位一次性配对码（或旧版访问码）
+              <input
+                type="text"
+                inputMode="text"
+                autoComplete="one-time-code"
+                className="lan-pair-input mono"
+                value={code}
+                onChange={(event) => setCode(event.target.value)}
+                placeholder="例如 842-917"
+                autoFocus
+                required
+              />
             </label>
-            <p className="muted">在运行 SignalDesk 的电脑上打开「设置 → 运行与通知」查看访问码。</p>
-            {error && <p role="alert">{error}</p>}
+            <label className="field">
+              设备备注名（可选）
+              <input
+                type="text"
+                maxLength={48}
+                value={deviceName}
+                onChange={(event) => setDeviceName(event.target.value)}
+                placeholder="例如：我的 iPhone / iPad（留空自动识别）"
+              />
+            </label>
+            <p className="muted">
+              在运行 SignalDesk 的电脑上打开「设置 → 局域网配对」，点击「生成配对码」即可扫码或查看 6 位短码。配对成功后将自动记住本设备（服务重启免重连），且仅展示脱敏只读行情，不含股数、成本与资产。
+            </p>
+            {error && (
+              <p className="lan-access-error" role="alert">
+                {error}
+              </p>
+            )}
           </div>
           <footer className="modal-footer">
-            <button type="submit" className="button primary" disabled={busy || !code.trim()}>打开只读看板</button>
+            <span>仅限私有内网 · 只读脱敏</span>
+            <button
+              type="submit"
+              className="button primary"
+              disabled={busy || !code.trim()}
+            >
+              {busy ? "正在验证配对…" : "配对并打开看板"}
+            </button>
           </footer>
         </form>
       </section>
@@ -509,6 +581,12 @@ export default function App() {
   const [needsLanCode, setNeedsLanCode] = useState(false);
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState("");
+  const [isMobile, setIsMobile] = useState<boolean>(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(max-width: 768px)").matches
+      : false,
+  );
+  const [mobileTab, setMobileTab] = useState<MobileTab>("chart");
   const [themeMode, setThemeMode] = useState<ThemeMode>(readInitialThemeMode);
   const [systemDark, setSystemDark] = useState<boolean>(() =>
     typeof window !== "undefined" &&
@@ -548,6 +626,48 @@ export default function App() {
   useEffect(() => {
     setVerdictExpanded(false);
   }, [selected]);
+
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return;
+    }
+    const mq = window.matchMedia("(max-width: 768px)");
+    const onChange = (e: MediaQueryListEvent) => setIsMobile(e.matches);
+    setIsMobile(mq.matches);
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    mq.addListener(onChange);
+    return () => mq.removeListener(onChange);
+  }, []);
+
+  useEffect(() => {
+    if (!isMobile || mobileTab !== "chart") return;
+    const raf = window.requestAnimationFrame(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [isMobile, mobileTab]);
+
+  const handleSelectSymbol = useCallback(
+    (sym: string) => {
+      setSelected(sym);
+      if (isMobile) setMobileTab("chart");
+    },
+    [isMobile],
+  );
+
+  const openInspectorTab = useCallback(
+    (tab: InspectorTab) => {
+      setInspectorTab(tab);
+      if (isMobile) setMobileTab("inspector");
+    },
+    [isMobile],
+  );
 
   const notify = (s: string) => setToast(s);
   const runLocal = (action: () => void) => {
@@ -974,6 +1094,28 @@ export default function App() {
             </span>
             <b>SignalDesk</b>
           </div>
+          {stock && (
+            <button
+              type="button"
+              className="mobile-stock-pill"
+              onClick={() => setMobileTab("watchlist")}
+              aria-label={`切换标的，当前 ${ticker(stock.symbol)}`}
+            >
+              <b>{ticker(stock.symbol)}</b>
+              <span className="mono">
+                {stock.quote?.last != null
+                  ? unit + fmt(stock.quote.last, 2)
+                  : "—"}
+              </span>
+              {stock.change_percent != null && (
+                <em className={changeClass}>
+                  {stock.change_percent >= 0 ? "+" : ""}
+                  {fmt(stock.change_percent, 1)}%
+                </em>
+              )}
+              <ChevronDown size={13} aria-hidden="true" />
+            </button>
+          )}
           <button
             type="button"
             className={`status-pill-merged ${
@@ -1039,14 +1181,16 @@ export default function App() {
               }
             }}
           />
-          <button
-            type="button"
-            className="button primary top-settings-btn"
-            onClick={openSettings}
-          >
-            <Settings2 size={15} aria-hidden="true" />
-            <span>设置</span>
-          </button>
+          {!lanView && (
+            <button
+              type="button"
+              className="button primary top-settings-btn"
+              onClick={openSettings}
+            >
+              <Settings2 size={15} aria-hidden="true" />
+              <span>设置</span>
+            </button>
+          )}
         </div>
       </header>
 
@@ -1056,21 +1200,23 @@ export default function App() {
         <div className="alert-strip">
           <TriangleAlert size={16} />
           <span>{error || data?.detail}</span>
-          <button type="button" onClick={openSettings}>
-            检查接入
-            <ArrowRight size={14} />
-          </button>
+          {!lanView && (
+            <button type="button" onClick={openSettings}>
+              检查接入
+              <ArrowRight size={14} />
+            </button>
+          )}
         </div>
       )}
 
-      <main className="terminal-grid">
+      <main className={`terminal-grid mobile-tab-${mobileTab}`}>
         <ErrorBoundary compact title="左侧行情列表暂时异常">
           <WatchlistRail
             allStocks={data?.stocks ?? []}
             watchlistGroups={data?.watchlist_groups ?? []}
             watchlistSync={data?.watchlist_sync}
             selected={selected}
-            onSelect={setSelected}
+            onSelect={handleSelectSymbol}
             onToggleFavorite={toggleFavorite}
             onAddWatch={() => openEditor({ stock: null })}
             onSyncWatchlist={syncWatchlist}
@@ -1204,24 +1350,26 @@ export default function App() {
                   </div>
 
                   <div className="hero-actions">
-                    <button
-                      type="button"
-                      className="button secondary"
-                      onClick={() => openEditor({ stock })}
-                    >
-                      <SlidersHorizontal size={14} />
-                      计划
-                    </button>
+                    {!lanView && (
+                      <button
+                        type="button"
+                        className="button secondary"
+                        onClick={() => openEditor({ stock })}
+                      >
+                        <SlidersHorizontal size={14} />
+                        计划
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="button primary"
-                      onClick={() => setInspectorTab("codex")}
+                      onClick={() => openInspectorTab("codex")}
                       title="打开本地官方 Agent 长期复核面板（Antigravity ACP / Codex）"
                     >
                       <Bot size={14} />
                       AI 复核
                     </button>
-                    {canDeleteSelected && (
+                    {!lanView && canDeleteSelected && (
                       <button
                         type="button"
                         className="icon-button"
@@ -1471,7 +1619,7 @@ export default function App() {
                           <button
                             type="button"
                             className={`ext-strip-alert level-${stock.extended_hours.alert_level}`}
-                            onClick={() => setInspectorTab("summary")}
+                            onClick={() => openInspectorTab("summary")}
                             title={stock.extended_hours.triggers.join("；")}
                           >
                             {stock.extended_hours.liquid
@@ -1498,6 +1646,7 @@ export default function App() {
                     liveEvalRow={isLiveEvalActive ? (activeLiveEval?.live_row ?? null) : null}
                     theme={resolvedTheme}
                     reverse={reverse}
+                    isMobile={isMobile}
                   />
                 </ErrorBoundary>
               </div>
@@ -1573,7 +1722,7 @@ export default function App() {
             }
             onAnalyze={analyze}
             onPreview={showPreview}
-            onSelectSymbol={setSelected}
+            onSelectSymbol={handleSelectSymbol}
             onOpenDeliveries={async () => {
               try {
                 setDeliveries(await api("/deliveries"));
@@ -1585,6 +1734,41 @@ export default function App() {
           />
         </ErrorBoundary>
       </main>
+
+      <nav className="mobile-bottom-nav" aria-label="移动端主视图导航">
+        <button
+          type="button"
+          className={`mobile-nav-btn ${mobileTab === "watchlist" ? "active" : ""}`}
+          aria-current={mobileTab === "watchlist" ? "page" : undefined}
+          onClick={() => setMobileTab("watchlist")}
+        >
+          <List size={18} aria-hidden="true" />
+          <span>
+            自选{data?.stocks?.length ? ` (${data.stocks.length})` : ""}
+          </span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-nav-btn ${mobileTab === "chart" ? "active" : ""}`}
+          aria-current={mobileTab === "chart" ? "page" : undefined}
+          onClick={() => setMobileTab("chart")}
+        >
+          <LineChart size={18} aria-hidden="true" />
+          <span>{stock ? `K线 · ${ticker(stock.symbol)}` : "K线"}</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-nav-btn ${mobileTab === "inspector" ? "active" : ""}`}
+          aria-current={mobileTab === "inspector" ? "page" : undefined}
+          onClick={() => setMobileTab("inspector")}
+        >
+          <ClipboardCheck size={18} aria-hidden="true" />
+          <span>研判</span>
+          {(data?.summary?.risk_count ?? 0) > 0 && (
+            <i className="mobile-nav-dot" aria-hidden="true" />
+          )}
+        </button>
+      </nav>
 
       {settings && (
         <SettingsPanel onClose={closeSettings} notify={notify} first={first} />
@@ -1713,6 +1897,7 @@ export default function App() {
       {macroOpen && (
         <MacroRegimeModal
           macro={data?.macro}
+          stocks={data?.stocks ?? []}
           onClose={() => setMacroOpen(false)}
         />
       )}

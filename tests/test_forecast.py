@@ -242,3 +242,104 @@ def test_volume_profile_detects_chip_clusters_and_honest_fallback():
     zero_vol["volume"] = 0.0
     assert compute_volume_profile(zero_vol)["available"] is False
     assert compute_volume_profile(frame.tail(20))["available"] is False
+
+
+def test_unprofitable_tiered_valuation_and_growth_switch():
+    from signaldesk.security import safe_snapshot
+
+    now = datetime(2026, 11, 19, 22, 0, tzinfo=timezone.utc)
+    bars = make_bars("NVDA.US", "day", now)
+    _, frame, summary, research, plan = _build_context(bars, "NVDA.US", pe_ttm=25.0)
+    strong_summary = {
+        **summary,
+        "score": 90.0,
+        "state": "strong",
+        "dimensions": {**summary["dimensions"], "trend": 84.0, "momentum": 82.0},
+    }
+    calm_factors = {
+        "available": True,
+        "high_52w_ratio": 0.92,
+        "yang_zhang_hv60_pct": 38.0,
+        "residual_mom_z": 1.15,
+        "lottery_overheated": False,
+        "avg_dollar_vol_20d": 120_000_000.0,
+    }
+
+    # 1) 大市值、强趋势、非负净资产的未盈利成长股：默认封顶 hold
+    growth_val = {
+        "symbol": "GROW.US",
+        "pe_ttm": -32.0,
+        "pb": 8.5,
+        "dividend_yield_pct": 0.0,
+        "market_cap": 25_000_000_000.0,
+        "fetched_at": now.isoformat(),
+    }
+    growth_research = research_context(growth_val, research["curve"], now, demo=True)
+    fc_default = compute_forecast(
+        frame,
+        strong_summary,
+        growth_research,
+        plan,
+        factors=calm_factors,
+        allow_unprofitable_growth_buy=False,
+    )
+    lp_default = fc_default["rating"]["loss_profile"]
+    assert lp_default["is_unprofitable"] is True
+    assert lp_default["tier"] == "growth_observing"
+    assert lp_default["label"] == "未盈利·趋势观察"
+    assert TIER_ORDER.index(fc_default["rating"]["code"]) <= TIER_ORDER.index("hold")
+    assert any("市盈率为负" in g for g in fc_default["rating"]["guardrails"])
+    val_factor = next(f for f in fc_default["rating"]["factors"] if f["key"] == "valuation")
+    assert val_factor["weight"] < 0.20
+
+    # 2) 开启进阶开关 allow_unprofitable_growth_buy：最高开放至 buy，永不 strong_buy
+    fc_growth_buy = compute_forecast(
+        frame,
+        strong_summary,
+        growth_research,
+        plan,
+        factors=calm_factors,
+        allow_unprofitable_growth_buy=True,
+    )
+    assert fc_growth_buy["rating"]["code"] == "buy"
+    assert fc_growth_buy["rating"]["code"] != "strong_buy"
+    assert any("永不" in g or "强烈买入" in g for g in fc_growth_buy["rating"]["guardrails"])
+
+    # 3) 困境亏损股（负净资产 + 小市值）：即使开启进阶开关也不得放宽，且严重困境封顶 <= reduce
+    distressed_val = {
+        "symbol": "DIST.US",
+        "pe_ttm": -8.0,
+        "pb": -1.5,
+        "dividend_yield_pct": 0.0,
+        "market_cap": 300_000_000.0,
+        "fetched_at": now.isoformat(),
+    }
+    distressed_research = research_context(distressed_val, research["curve"], now, demo=True)
+    fc_distressed = compute_forecast(
+        frame,
+        strong_summary,
+        distressed_research,
+        plan,
+        factors={**calm_factors, "avg_dollar_vol_20d": 1_200_000.0, "high_52w_ratio": 0.48},
+        allow_unprofitable_growth_buy=True,
+    )
+    lp_dist = fc_distressed["rating"]["loss_profile"]
+    assert lp_dist["tier"] == "distressed"
+    assert lp_dist["label"] == "困境亏损警示"
+    assert lp_dist["severe"] is True
+    assert TIER_ORDER.index(fc_distressed["rating"]["code"]) <= TIER_ORDER.index("reduce")
+
+    # 4) 白名单脱敏快照透传 loss_profile 且不泄露隐私
+    snap = safe_snapshot(
+        {
+            "symbol": "GROW.US",
+            "name": "Growth Co",
+            "broker_quantity": 500,
+            "cost_price": 42.0,
+            "market": {"code": "US", "name": "美股"},
+            "forecast": fc_default,
+        },
+        "demo",
+    )
+    assert snap["forecast"]["rating"]["loss_profile"]["tier"] == "growth_observing"
+    assert "broker_quantity" not in snap and "cost_price" not in snap

@@ -1,16 +1,312 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Activity,
   AlertTriangle,
   BookOpen,
   Compass,
+  LayoutGrid,
   ShieldAlert,
   X,
 } from "lucide-react";
-import { fmt, type MacroPillar, type MacroRegime } from "./types";
+import {
+  fmt,
+  ticker,
+  type MacroPillar,
+  type MacroRegime,
+  type MacroSectorItem,
+  type Stock,
+} from "./types";
 
-type ModalTab = "overview" | "methodology";
+type ModalTab = "overview" | "sectors" | "methodology";
+type SectorPeriod = "1d" | "5d" | "20d" | "60d";
+type HeatmapScope = "market" | "watchlist";
+
+function heatTierClass(val: number | null): string {
+  if (val == null || !Number.isFinite(val)) return "heat-muted";
+  if (val >= 4) return "heat-pos-3";
+  if (val >= 1.5) return "heat-pos-2";
+  if (val > 0.15) return "heat-pos-1";
+  if (val <= -4) return "heat-neg-3";
+  if (val <= -1.5) return "heat-neg-2";
+  if (val < -0.15) return "heat-neg-1";
+  return "heat-flat";
+}
+
+function periodReturn(item: MacroSectorItem, period: SectorPeriod): number | null {
+  if (period === "1d") return item.ret_1d_pct;
+  if (period === "5d") return item.ret_5d_pct;
+  if (period === "60d") return item.ret_60d_pct;
+  return item.ret_20d_pct;
+}
+
+/** 板块热力与风格轮动分页：全市场 11 大 GICS 行业 + 自选聚合对照 */
+function SectorHeatmapView({
+  macro,
+  stocks,
+}: {
+  macro: MacroRegime | undefined;
+  stocks: Stock[];
+}) {
+  const [period, setPeriod] = useState<SectorPeriod>("20d");
+  const [scope, setScope] = useState<HeatmapScope>("market");
+  const sectors = macro?.sectors;
+  const breadth = sectors?.breadth;
+  const style = sectors?.style;
+
+  const sortedMarketItems = useMemo(() => {
+    const list = [...(sectors?.items ?? [])];
+    list.sort((a, b) => {
+      const va = periodReturn(a, period) ?? Number.NEGATIVE_INFINITY;
+      const vb = periodReturn(b, period) ?? Number.NEGATIVE_INFINITY;
+      return vb - va;
+    });
+    return list;
+  }, [sectors, period]);
+
+  const watchlistTiles = useMemo(() => {
+    return [...stocks]
+      .filter((s) => s.change_percent != null)
+      .sort((a, b) => (b.change_percent ?? -999) - (a.change_percent ?? -999))
+      .slice(0, 24);
+  }, [stocks]);
+
+  return (
+    <div className="sector-tab-wrap">
+      <div className="sector-summary-grid">
+        <section className="mr-hero-card sector-kpi-card">
+          <div className="mr-hero-card-head">
+            <h3>11 大 GICS 板块上涨广度</h3>
+            <span
+              className={`verdict-chip tone-${
+                !breadth?.ma50_ready_count
+                  ? "muted"
+                  : breadth.narrow_leadership
+                    ? "warning"
+                    : (breadth.above_ma50_pct ?? 0) >= 60
+                      ? "positive"
+                      : "neutral"
+              }`}
+            >
+              {!breadth?.ma50_ready_count
+                ? "待补齐"
+                : breadth.narrow_leadership
+                  ? "窄幅抱团背离"
+                  : (breadth.above_ma50_pct ?? 0) >= 60
+                    ? "广度健康"
+                    : "中性分化"}
+            </span>
+          </div>
+          <div className="sector-kpi-metrics">
+            <div>
+              <small>站上 MA50</small>
+              <strong>
+                {breadth?.ma50_ready_count
+                  ? `${breadth.above_ma50_count}/${breadth.ma50_ready_count}`
+                  : "—"}
+              </strong>
+            </div>
+            <div>
+              <small>站上 MA200</small>
+              <strong>
+                {breadth?.ma200_ready_count
+                  ? `${breadth.above_ma200_count}/${breadth.ma200_ready_count}`
+                  : "—"}
+              </strong>
+            </div>
+            <div>
+              <small>20日跑赢 SPY</small>
+              <strong>
+                {breadth?.available_core_count
+                  ? `${breadth.beat_spy_20d_count}/${breadth.total_core_count}`
+                  : "—"}
+              </strong>
+            </div>
+          </div>
+          <p className="sector-kpi-note">
+            {sectors?.summary ??
+              "独立拉取标普 11 大一级行业 ETF 与半导体前瞻，客观反映市场广度与轮动。"}
+          </p>
+        </section>
+
+        <section className="mr-hero-card sector-kpi-card">
+          <div className="mr-hero-card-head">
+            <h3>进攻 vs 防御风格轮动</h3>
+            <span className={`verdict-chip tone-${style?.tone ?? "muted"}`}>
+              {style?.label ?? "待补齐"}
+            </span>
+          </div>
+          <div className="sector-kpi-metrics">
+            <div>
+              <small>XLY / XLP（20日）</small>
+              <strong
+                className={
+                  style?.xly_xlp_20d_pct == null
+                    ? ""
+                    : style.xly_xlp_20d_pct >= 0
+                      ? "quote-up"
+                      : "quote-down"
+                }
+              >
+                {style?.xly_xlp_20d_pct != null
+                  ? `${style.xly_xlp_20d_pct >= 0 ? "+" : ""}${fmt(style.xly_xlp_20d_pct, 1)}%`
+                  : "—"}
+              </strong>
+            </div>
+            <div>
+              <small>XLK / XLU（20日）</small>
+              <strong
+                className={
+                  style?.xlk_xlu_20d_pct == null
+                    ? ""
+                    : style.xlk_xlu_20d_pct >= 0
+                      ? "quote-up"
+                      : "quote-down"
+                }
+              >
+                {style?.xlk_xlu_20d_pct != null
+                  ? `${style.xlk_xlu_20d_pct >= 0 ? "+" : ""}${fmt(style.xlk_xlu_20d_pct, 1)}%`
+                  : "—"}
+              </strong>
+            </div>
+            <div>
+              <small>HYG / IEF（13周）</small>
+              <strong
+                className={
+                  style?.hyg_ief_63d_pct == null
+                    ? ""
+                    : style.hyg_ief_63d_pct >= 0
+                      ? "quote-up"
+                      : "quote-down"
+                }
+              >
+                {style?.hyg_ief_63d_pct != null
+                  ? `${style.hyg_ief_63d_pct >= 0 ? "+" : ""}${fmt(style.hyg_ief_63d_pct, 1)}%`
+                  : "—"}
+              </strong>
+            </div>
+          </div>
+          <p className="sector-kpi-note">
+            可选/必选消费（XLY/XLP）与科技/公用事业（XLK/XLU）同步走强指向风险偏好进攻扩散；同步转弱提示资金退守防御板块。
+          </p>
+        </section>
+      </div>
+
+      <div className="sector-controls">
+        <div className="sector-seg" role="group" aria-label="热力图范围">
+          <button
+            type="button"
+            className={scope === "market" ? "active" : ""}
+            onClick={() => setScope("market")}
+          >
+            全市场 11 大板块
+          </button>
+          <button
+            type="button"
+            className={scope === "watchlist" ? "active" : ""}
+            onClick={() => setScope("watchlist")}
+          >
+            我的自选聚合（当日）
+          </button>
+        </div>
+
+        {scope === "market" && (
+          <div className="sector-seg" role="group" aria-label="板块统计周期">
+            {(
+              [
+                ["1d", "1日"],
+                ["5d", "5日"],
+                ["20d", "20日"],
+                ["60d", "60日"],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                className={period === id ? "active" : ""}
+                onClick={() => setPeriod(id)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {scope === "market" ? (
+        <>
+          <div className="sector-heat-grid" role="list" aria-label="美股全市场板块热力图">
+            {sortedMarketItems.map((item) => {
+              const ret = periodReturn(item, period);
+              const rs = period === "60d" ? item.rs_60d_pct : item.rs_20d_pct;
+              return (
+                <article
+                  key={item.symbol}
+                  role="listitem"
+                  className={`heat-tile ${heatTierClass(ret)} ${!item.core ? "heat-tile-aux" : ""}`}
+                  title={`${item.name}（${item.ticker}）· ${item.group_label} · ${item.trend_state}${item.as_of ? ` · 截至 ${item.as_of}` : ""}`}
+                >
+                  <div className="heat-tile-top">
+                    <span className="heat-tile-name">{item.name}</span>
+                    <span className="heat-tile-group">{item.group_label}</span>
+                  </div>
+                  <strong className="heat-tile-val">
+                    {ret != null ? `${ret >= 0 ? "+" : ""}${fmt(ret, 2)}%` : "待补齐"}
+                  </strong>
+                  <div className="heat-tile-foot">
+                    <span>{item.ticker}</span>
+                    <span>
+                      {rs != null
+                        ? `RS ${rs >= 0 ? "+" : ""}${fmt(rs, 1)}%`
+                        : item.trend_state}
+                    </span>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+          <p className="sector-scope-foot">
+            口径说明：独立缓存全市场 11 只标普一级行业 ETF（另附 SOXX 半导体作为景气前瞻，不重复计入 11 板块广度），绝不拿用户自选池冒充全市场走势。
+          </p>
+        </>
+      ) : (
+        <>
+          {watchlistTiles.length > 0 ? (
+            <div className="sector-heat-grid" role="list" aria-label="我的自选股当日热力图">
+              {watchlistTiles.map((s) => (
+                <article
+                  key={s.symbol}
+                  role="listitem"
+                  className={`heat-tile ${heatTierClass(s.change_percent)}`}
+                  title={`${s.name || ticker(s.symbol)}（${s.symbol}）· ${s.market.name}`}
+                >
+                  <div className="heat-tile-top">
+                    <span className="heat-tile-name">{ticker(s.symbol)}</span>
+                    <span className="heat-tile-group">{s.market.name}</span>
+                  </div>
+                  <strong className="heat-tile-val">
+                    {s.change_percent != null
+                      ? `${s.change_percent >= 0 ? "+" : ""}${fmt(s.change_percent, 2)}%`
+                      : "—"}
+                  </strong>
+                  <div className="heat-tile-foot">
+                    <span className="heat-tile-subname">{s.name || "观察标的"}</span>
+                    <span>{s.verdict?.action ?? ""}</span>
+                  </div>
+                </article>
+              ))}
+            </div>
+          ) : (
+            <p className="muted">当前自选列表尚无有效当日涨跌幅数据。</p>
+          )}
+          <p className="sector-scope-foot">
+            诚实边界：此处仅聚合你当前看板中的自选/持仓标的当日涨跌（存在选择偏差），不作为全市场广度判定依据。
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
 
 const QUADRANT_SHORT: Record<string, string> = {
   tailwind: "顺风",
@@ -181,9 +477,11 @@ function PillarCard({ pillar }: { pillar: MacroPillar }) {
 /** 居中全屏门户弹窗：市场大势四象限 + 下行风险水位 + 六分项指示灯 + 口径与学术依据 */
 export function MacroRegimeModal({
   macro,
+  stocks = [],
   onClose,
 }: {
   macro: MacroRegime | undefined;
+  stocks?: Stock[];
   onClose: () => void;
 }) {
   const [tab, setTab] = useState<ModalTab>("overview");
@@ -252,6 +550,16 @@ export function MacroRegimeModal({
           <button
             type="button"
             role="tab"
+            aria-selected={tab === "sectors"}
+            className={tab === "sectors" ? "active" : ""}
+            onClick={() => setTab("sectors")}
+          >
+            <LayoutGrid size={14} />
+            板块热力与轮动
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={tab === "methodology"}
             className={tab === "methodology" ? "active" : ""}
             onClick={() => setTab("methodology")}
@@ -262,6 +570,7 @@ export function MacroRegimeModal({
         </div>
 
         <div className="macro-modal-body">
+          {tab === "sectors" && <SectorHeatmapView macro={macro} stocks={stocks} />}
           {tab === "overview" && (
             <>
               <div className="mr-hero-grid">

@@ -1076,10 +1076,27 @@ function ValuationOrFundCard({ stock }: { stock: Stock }) {
     );
   }
 
+  const lossProfile = stock.forecast?.rating?.loss_profile;
+  const isUnprofitable = Boolean(lossProfile?.is_unprofitable);
+  const h52Ratio = stock.academic_factors?.high_52w_ratio ?? lossProfile?.high_52w_ratio ?? null;
+
   return (
     <section className="insp-card">
       <div className="insp-card-head">
-        <h3>{stock.market.code === "US" ? "估值与美债对照" : "个股估值"}</h3>
+        <div className="val-head-left">
+          <h3>
+            {isUnprofitable
+              ? "未盈利替代估值"
+              : stock.market.code === "US"
+                ? "估值与美债对照"
+                : "个股估值"}
+          </h3>
+          {isUnprofitable && lossProfile && (
+            <span className={`verdict-chip tone-${lossProfile.tone}`}>
+              {lossProfile.label}
+            </span>
+          )}
+        </div>
         <span
           className={`fresh-tag ${stock.research?.valuation?.fresh ? "ok" : "stale"}`}
         >
@@ -1090,9 +1107,9 @@ function ValuationOrFundCard({ stock }: { stock: Stock }) {
       <div className="val-grid">
         <div className="val-cell">
           <small>滚动市盈率 PE</small>
-          <strong>
+          <strong className={isUnprofitable ? (lossProfile?.tier === "growth_observing" ? "amber-text" : "danger-text") : ""}>
             {fmt(stock.research?.valuation?.pe_ttm, 1)}
-            <em>倍</em>
+            <em>{isUnprofitable ? "倍(失效)" : "倍"}</em>
           </strong>
         </div>
         <div className="val-cell">
@@ -1103,46 +1120,79 @@ function ValuationOrFundCard({ stock }: { stock: Stock }) {
           </strong>
         </div>
         <div className="val-cell">
-          <small>股息率 TTM</small>
+          <small>{isUnprofitable ? "52周高点比" : "股息率 TTM"}</small>
           <strong>
-            {fmt(stock.research?.valuation?.dividend_yield_pct, 2)}
+            {isUnprofitable
+              ? h52Ratio != null
+                ? fmt(h52Ratio * 100, 1)
+                : "—"
+              : fmt(stock.research?.valuation?.dividend_yield_pct, 2)}
             <em>%</em>
           </strong>
         </div>
-        {stock.market.code === "US" && <div className="val-cell">
-          <small>盈利收益率 − 10Y美债</small>
-          <strong
-            className={
-              stock.research?.yield_gap_pp == null
-                ? ""
-                : stock.research.yield_gap_pp >= 0
-                  ? "positive"
-                  : "amber-text"
-            }
-          >
-            {stock.research?.yield_gap_pp != null &&
-            stock.research.yield_gap_pp >= 0
-              ? "+"
-              : ""}
-            {fmt(stock.research?.yield_gap_pp, 2)}
-            <em>pp</em>
-          </strong>
-        </div>}
+        {stock.market.code === "US" && !isUnprofitable && (
+          <div className="val-cell">
+            <small>盈利收益率 − 10Y美债</small>
+            <strong
+              className={
+                stock.research?.yield_gap_pp == null
+                  ? ""
+                  : stock.research.yield_gap_pp >= 0
+                    ? "positive"
+                    : "amber-text"
+              }
+            >
+              {stock.research?.yield_gap_pp != null &&
+              stock.research.yield_gap_pp >= 0
+                ? "+"
+                : ""}
+              {fmt(stock.research?.yield_gap_pp, 2)}
+              <em>pp</em>
+            </strong>
+          </div>
+        )}
+        {isUnprofitable && (
+          <div className="val-cell">
+            <small>总市值体量</small>
+            <strong>
+              {formatMarketCap(stock.research?.valuation?.market_cap, unit) || "—"}
+            </strong>
+          </div>
+        )}
       </div>
+      {isUnprofitable && lossProfile && (
+        <div className={`loss-caution-banner tone-${lossProfile.tone}`}>
+          <TriangleAlert size={14} />
+          <span>{lossProfile.caution}</span>
+        </div>
+      )}
       {(() => {
         const capText = formatMarketCap(stock.research?.valuation?.market_cap, unit);
         const turnPct = stock.research?.valuation?.turnover_rate_pct;
         return (
           <p className="val-footnote">
-            盈利收益率 {fmt(stock.research?.earnings_yield_pct, 2)}%
-            {stock.research?.real_yield_gap_pp != null &&
-            stock.research?.real_ten_year != null
-              ? ` · 实际利率利差（减 10Y TIPS ${fmt(stock.research.real_ten_year, 2)}%）${stock.research.real_yield_gap_pp >= 0 ? "+" : ""}${fmt(stock.research.real_yield_gap_pp, 2)}pp`
-              : ""}
-            {capText ? ` · 总市值 ${capText}` : ""}
-            {turnPct != null ? ` · 换手率 ${fmt(turnPct, 2)}%` : ""}
-            （取数 {time(stock.research?.valuation?.fetched_at)}
-            ）。{stock.market.code === "US" && "名义与实际利差仅作收益率水平参照。"}
+            {isUnprofitable ? (
+              <>
+                盈利为负时停用失真 PE 利差算式
+                {stock.academic_factors?.yang_zhang_hv60_pct != null
+                  ? ` · 60日波动 ${fmt(stock.academic_factors.yang_zhang_hv60_pct, 1)}%`
+                  : ""}
+                {turnPct != null ? ` · 换手率 ${fmt(turnPct, 2)}%` : ""}
+                （取数 {time(stock.research?.valuation?.fetched_at)}）。
+              </>
+            ) : (
+              <>
+                盈利收益率 {fmt(stock.research?.earnings_yield_pct, 2)}%
+                {stock.research?.real_yield_gap_pp != null &&
+                stock.research?.real_ten_year != null
+                  ? ` · 实际利率利差（减 10Y TIPS ${fmt(stock.research.real_ten_year, 2)}%）${stock.research.real_yield_gap_pp >= 0 ? "+" : ""}${fmt(stock.research.real_yield_gap_pp, 2)}pp`
+                  : ""}
+                {capText ? ` · 总市值 ${capText}` : ""}
+                {turnPct != null ? ` · 换手率 ${fmt(turnPct, 2)}%` : ""}
+                （取数 {time(stock.research?.valuation?.fetched_at)}
+                ）。{stock.market.code === "US" && "名义与实际利差仅作收益率水平参照。"}
+              </>
+            )}
           </p>
         );
       })()}

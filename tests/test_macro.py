@@ -265,3 +265,76 @@ def test_api_macro_bootstrap_privacy_and_no_rating_interference(tmp_path):
         monitor.macro_cache = None
         rating_after = monitor.stock(nvda_alloc)["forecast"]["rating"]["score"]
         assert rating_after == rating_before
+
+
+def test_sector_heatmap_breadth_narrow_leadership_and_style_rotation(tmp_path):
+    from signaldesk.macro import MACRO_SECTOR_ETFS
+
+    now = datetime(2026, 11, 23, 12, 0, tzinfo=NY)
+    easy_fred = demo_fred_bundle(now)
+    curve = curve_summary({"2026-11-20": (3.8, 4.2, 3.9)})
+    rules = Settings().rules
+
+    def _custom_frames(drop_symbols: set[str], boost_symbols: set[str] | None = None) -> dict[str, pd.DataFrame]:
+        boost_symbols = boost_symbols or set()
+        out = {}
+        for sym in MACRO_BENCHMARK_SYMBOLS:
+            bars = make_benchmark_bars(sym, now)
+            tail_n = min(35, len(bars))
+            start = len(bars) - tail_n
+            if sym in drop_symbols:
+                for idx in range(start, len(bars)):
+                    factor = 1.0 - 0.0065 * (idx - start + 1)
+                    bars[idx]["close"] = round(bars[idx]["close"] * factor, 3)
+                    bars[idx]["open"] = bars[idx]["close"]
+                    bars[idx]["high"] = bars[idx]["close"] * 1.004
+                    bars[idx]["low"] = bars[idx]["close"] * 0.996
+            elif sym in boost_symbols:
+                for idx in range(start, len(bars)):
+                    factor = 1.0 + 0.0065 * (idx - start + 1)
+                    bars[idx]["close"] = round(bars[idx]["close"] * factor, 3)
+                    bars[idx]["open"] = bars[idx]["close"]
+                    bars[idx]["high"] = bars[idx]["close"] * 1.004
+                    bars[idx]["low"] = bars[idx]["close"] * 0.996
+            out[sym] = enrich(bars, "day", now, rules)
+        return out
+
+    # 1) 正常全市场 11 大 GICS 板块 + SOXX 前瞻完整输出
+    base_frames = _make_trend_frames(now, uptrend=True)
+    r_base = compute_macro_regime(easy_fred, curve, base_frames, now, demo=True)
+    sec = r_base["sectors"]
+    assert sec["available"] is True
+    assert sec["breadth"]["total_core_count"] == 11
+    assert len(sec["items"]) == len(MACRO_SECTOR_ETFS) == 12
+    assert any(item["symbol"] == "SOXX.US" and item["core"] is False for item in sec["items"])
+
+    # 2) 窄幅抱团背离：SPY/QQQ 多头但 9 个板块跌破 MA50，触发第 ⑤ 项黄灯与警报
+    drop_nine = {"XLY.US", "XLF.US", "XLI.US", "XLE.US", "XLB.US", "XLRE.US", "XLV.US", "XLP.US", "XLU.US"}
+    narrow_frames = _custom_frames(drop_nine, boost_symbols={"SPY.US", "QQQ.US", "XLK.US", "XLC.US"})
+    r_narrow = compute_macro_regime(easy_fred, curve, narrow_frames, now, demo=True)
+    assert r_narrow["sectors"]["breadth"]["narrow_leadership"] is True
+    trend_pillar = next(p for p in r_narrow["pillars"] if p["key"] == "trend_breadth")
+    assert trend_pillar["light"] == "yellow"
+    assert any("窄幅抱团" in a for a in r_narrow["alerts"])
+
+    # 3) 进攻 vs 防御风格轮动定性：XLY/XLK/HYG 跑赢 XLP/XLU/IEF -> risk_on；反之 -> risk_off
+    risk_on_frames = _custom_frames({"XLP.US", "XLU.US", "IEF.US"}, boost_symbols={"XLY.US", "XLK.US", "HYG.US"})
+    r_on = compute_macro_regime(easy_fred, curve, risk_on_frames, now, demo=True)
+    assert r_on["sectors"]["style"]["code"] == "risk_on"
+
+    risk_off_frames = _custom_frames({"XLY.US", "XLK.US", "HYG.US"}, boost_symbols={"XLP.US", "XLU.US", "IEF.US"})
+    r_off = compute_macro_regime(easy_fred, curve, risk_off_frames, now, demo=True)
+    assert r_off["sectors"]["style"]["code"] == "risk_off"
+
+    # 4) 验证板块 ETF 绝不混入用户自选池，且脱敏快照透传 sectors 摘要
+    app = create_app(tmp_path, background=False)
+    with TestClient(app) as client:
+        boot = client.get("/api/bootstrap").json()
+        user_syms = {s["symbol"] for s in boot["stocks"]}
+        for etf_sym in ("XLK.US", "XLP.US", "XLU.US", "SOXX.US"):
+            assert etf_sym not in user_syms
+        assert boot["macro"]["sectors"]["available"] is True
+        snap = client.get("/api/analysis/preview/NVDA.US").json()
+        assert snap["macro_regime"]["sectors"]["available"] is True
+        assert "breadth" in snap["macro_regime"]["sectors"]
+        assert "style" in snap["macro_regime"]["sectors"]

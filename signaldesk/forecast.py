@@ -82,6 +82,7 @@ def _unavailable_payload(reason: str = "已确认日线窗口或波动率数据�
             "summary": "有效日线或指标窗口尚未完成，暂不出具买卖评级。",
             "factors": [],
             "guardrails": [],
+            "loss_profile": None,
             "disclaimer": DISCLAIMER,
         },
         "risk_budget": {
@@ -432,6 +433,118 @@ def _resolve_key_level(
     return chosen_r, f"{primary[0]} {chosen_r:.2f}", False
 
 
+def classify_unprofitable_profile(
+    summary: dict,
+    valuation: dict | None,
+    factors: dict | None,
+) -> dict | None:
+    """对滚动 PE <= 0 的未盈利上市公司执行严格因果分层评估。
+
+    将未盈利公司区分为两层：
+    - `growth_observing`（未盈利·趋势观察）：大市值或高流动性、净资产为正、日线结构偏强、
+      无彩票脉冲过热且年化波动可控；停用失真负 PE 算式并切换为低权替代估值口径。
+    - `distressed`（困境亏损警示）：弱势趋势、小市值低流动性、负净资产或高尾部风险；
+      维持严格低分与保守风控封顶。
+    """
+    val = valuation or {}
+    if not val.get("fresh"):
+        return None
+    pe = finite(val.get("pe_ttm"))
+    if pe is None or pe > 0:
+        return None
+
+    fac = factors or {}
+    pb = finite(val.get("pb"))
+    market_cap = finite(val.get("market_cap"))
+    if market_cap is None:
+        market_cap = finite(fac.get("market_cap"))
+    avg_dv20 = finite(fac.get("avg_dollar_vol_20d"))
+    h52_ratio = finite(fac.get("high_52w_ratio"))
+    yz_hv60 = finite(fac.get("yang_zhang_hv60_pct"))
+    res_mom = finite(fac.get("residual_mom_z"))
+    trend_dim = finite((summary.get("dimensions") or {}).get("trend"))
+    state = str(summary.get("state") or "neutral")
+    illiquid = bool(fac.get("illiquid_flag"))
+    lottery = bool(fac.get("lottery_overheated"))
+
+    negative_equity = pb is not None and pb <= 0
+    liquid_and_sized = (not illiquid) and (
+        (market_cap is not None and market_cap >= 3_000_000_000.0)
+        or (market_cap is None and avg_dv20 is not None and avg_dv20 >= 50_000_000.0)
+    )
+    strong_structure = (
+        state != "weak"
+        and trend_dim is not None
+        and trend_dim >= 55.0
+        and (res_mom is None or res_mom > 0.0)
+    )
+    tail_controlled = (not lottery) and (yz_hv60 is None or yz_hv60 < 75.0)
+
+    if (not negative_equity) and liquid_and_sized and strong_structure and tail_controlled:
+        alt_score = 50.0
+        alt_parts: list[str] = []
+        if pb is not None and pb > 0:
+            alt_parts.append(f"PB {pb:.1f}x")
+            if pb <= 6.0:
+                alt_score += 4.0
+            elif pb >= 20.0:
+                alt_score -= 6.0
+        if h52_ratio is not None:
+            alt_parts.append(f"52周高点比 {h52_ratio * 100:.0f}%")
+            if 0.72 <= h52_ratio <= 0.94:
+                alt_score += 4.0
+        if yz_hv60 is not None:
+            alt_parts.append(f"波动 {yz_hv60:.1f}%")
+            if yz_hv60 <= 45.0:
+                alt_score += 3.0
+        if market_cap is not None and market_cap >= 10_000_000_000.0:
+            alt_score += 2.0
+        alt_score = round(float(np.clip(alt_score, 40.0, 62.0)), 1)
+        alt_text = " · ".join(alt_parts) if alt_parts else "体量与趋势达标"
+        return {
+            "is_unprofitable": True,
+            "tier": "growth_observing",
+            "label": "未盈利·趋势观察",
+            "short_label": "未盈利·观察",
+            "tone": "warning",
+            "severe": False,
+            "pe_ttm": pe,
+            "pb": pb,
+            "market_cap": market_cap,
+            "high_52w_ratio": h52_ratio,
+            "alt_score": alt_score,
+            "alt_weight": 0.15,
+            "detail": f"盈利为负（PE {pe:.1f}x 失效）· 替代口径（{alt_text}）",
+            "caution": "公司尚未盈利，优先核对营收增速、经营现金流与增发稀释风险",
+        }
+
+    severe = negative_equity or (state == "weak" and trend_dim is not None and trend_dim < 35.0)
+    extra_notes: list[str] = []
+    if negative_equity:
+        extra_notes.append(f"PB {pb:.1f}x 净资产为负")
+    if state == "weak":
+        extra_notes.append("趋势走弱")
+    if illiquid:
+        extra_notes.append("流动性偏弱")
+    extra_suffix = f" · {' / '.join(extra_notes)}" if extra_notes else ""
+    return {
+        "is_unprofitable": True,
+        "tier": "distressed",
+        "label": "困境亏损警示",
+        "short_label": "亏损警示",
+        "tone": "danger",
+        "severe": severe,
+        "pe_ttm": pe,
+        "pb": pb,
+        "market_cap": market_cap,
+        "high_52w_ratio": h52_ratio,
+        "alt_score": 18.0,
+        "alt_weight": 0.30,
+        "detail": f"滚动 PE {pe:.1f}x（盈利为负，估值承压{extra_suffix}）",
+        "caution": "盈利与安全边际承压，优先核对亏损原因、现金跑道与稀释风险",
+    }
+
+
 def compute_forecast(
     frame: pd.DataFrame | None,
     summary: dict,
@@ -442,6 +555,8 @@ def compute_forecast(
     factors: dict | None = None,
     wave_trend: dict | None = None,
     macro: dict | None = None,
+    *,
+    allow_unprofitable_growth_buy: bool = False,
 ) -> dict:
     """Compute causal support/resistance price levels, 5-tier rating, and risk budget."""
     if (instrument or {}).get("asset_type") in {"index", "derivative", "unknown"}:
@@ -826,6 +941,7 @@ def compute_forecast(
 
     rc_score = max(10.0, rc_score)
 
+    loss_profile: dict | None = None
     if is_fund:
         dd_high = finite(fm.get("drawdown_from_high_pct"))
         pos_52w = finite(fm.get("range_position_pct"))
@@ -882,10 +998,15 @@ def compute_forecast(
                 {"key": "risk_control", "label": "风险控制", "base_weight": 0.10, "score": rc_score, "detail": rc_detail},
             ]
     else:
+        loss_profile = classify_unprofitable_profile(summary, val, fac)
+        val_label = "估值利率"
+        val_weight = 0.30
         if val_fresh:
-            if pe is not None and pe <= 0:
-                val_score: float | None = 18.0
-                val_detail = f"滚动 PE {pe:.1f}x（盈利为负，估值承压）"
+            if loss_profile is not None:
+                val_score: float | None = float(loss_profile["alt_score"])
+                val_weight = float(loss_profile["alt_weight"])
+                val_label = "未盈利替代" if loss_profile["tier"] == "growth_observing" else "估值利率"
+                val_detail = str(loss_profile["detail"])
             elif gap is not None and pe is not None:
                 eff_gap = 0.5 * gap + 0.5 * (real_gap - 1.5) if real_gap is not None else gap
                 val_score = float(np.clip(58.0 + eff_gap * 10.0 + (4.0 if div >= 2.0 else 0.0), 15.0, 95.0))
@@ -912,7 +1033,7 @@ def compute_forecast(
         )
         raw_factors = [
             {"key": "technical", "label": "技术结构", "base_weight": 0.40, "score": tech_score, "detail": tech_detail},
-            {"key": "valuation", "label": "估值利率", "base_weight": 0.30, "score": val_score, "detail": val_detail},
+            {"key": "valuation", "label": val_label, "base_weight": val_weight, "score": val_score, "detail": val_detail},
             {"key": "risk_reward", "label": "点位赔率", "base_weight": 0.20, "score": rr_score, "detail": rr_detail},
             {"key": "risk_control", "label": "风险控制", "base_weight": 0.10, "score": rc_score, "detail": rc_detail},
         ]
@@ -958,9 +1079,26 @@ def compute_forecast(
         cap_tier("reduce")
         guardrails.append(f"已跌破个人计划失效价 {plan_stop:.2f}，风控护栏将评级上限设为谨慎减持")
 
-    if not is_fund and val_fresh and pe is not None and pe <= 0:
-        cap_tier("hold")
-        guardrails.append(f"滚动市盈率为负（PE {pe:.1f}x），风控护栏暂不给出买入评级")
+    if not is_fund and loss_profile is not None and pe is not None:
+        if loss_profile["tier"] == "growth_observing":
+            if allow_unprofitable_growth_buy:
+                cap_tier("buy")
+                guardrails.append(
+                    f"滚动市盈率为负（PE {pe:.1f}x），已启用大市值强趋势未盈利替代口径（永不给强烈买入），须重点核对营收与现金流"
+                )
+            else:
+                cap_tier("hold")
+                guardrails.append(
+                    f"滚动市盈率为负（PE {pe:.1f}x，体量与趋势尚可并已切换替代口径），风控护栏默认暂不给出买入评级"
+                )
+        elif loss_profile.get("severe"):
+            cap_tier("reduce")
+            guardrails.append(
+                f"滚动市盈率为负（PE {pe:.1f}x）且叠加弱势结构或负净资产，风控护栏将评级上限收紧至谨慎减持"
+            )
+        else:
+            cap_tier("hold")
+            guardrails.append(f"滚动市盈率为负（PE {pe:.1f}x），风控护栏暂不给出买入评级")
 
     trend_dim = finite((summary.get("dimensions") or {}).get("trend"))
     if summary.get("state") == "weak" and trend_dim is not None and trend_dim < 25:
@@ -1071,6 +1209,7 @@ def compute_forecast(
             "summary": rating_summary,
             "factors": rating_factors,
             "guardrails": guardrails,
+            "loss_profile": loss_profile,
             "disclaimer": ETF_DISCLAIMER if is_fund else DISCLAIMER,
         },
         "risk_budget": risk_budget,

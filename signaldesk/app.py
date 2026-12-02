@@ -7,7 +7,6 @@ import math
 import secrets
 import time
 from contextlib import asynccontextmanager
-from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -15,11 +14,16 @@ from uuid import uuid4
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
-from starlette.middleware.trustedhost import TrustedHostMiddleware
+from pydantic import BaseModel, Field
 
 from . import __version__, startup
 from .broker_oauth import CALLBACK, FLOW_SECONDS
+from .lan import (
+    DEVICE_TTL_SECONDS,
+    LanAuthManager,
+    discover_lan_ipv4_addresses,
+    is_lan_ip,
+)
 from .models import (
     AgentProviderId,
     Allocation,
@@ -76,18 +80,19 @@ class StartupRequest(BaseModel):
 
 class LanLogin(BaseModel):
     code: str
+    device_name: str = Field(default="", max_length=64)
+
+
+class LanEnabledRequest(BaseModel):
+    enabled: bool
+    port: int | None = Field(default=None, ge=1024, le=65535)
+
+
+class LanDeviceRenameRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=48)
 
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "testserver"}
-LAN_NETWORKS = tuple(IPv4Network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
-
-
-def _is_lan_ip(value: str) -> bool:
-    try:
-        address = IPv4Address(value)
-    except ValueError:
-        return False
-    return any(address in network for network in LAN_NETWORKS)
 
 
 def _for_lan(payload: dict) -> dict:
@@ -107,49 +112,118 @@ def _for_lan(payload: dict) -> dict:
     return payload
 
 
-def create_app(directory: Path | None = None, background: bool = True, *, lan: bool = False) -> FastAPI:
+def create_app(
+    directory: Path | None = None,
+    background: bool = True,
+    *,
+    lan: bool = False,
+    port: int = 8765,
+) -> FastAPI:
     monitor = Monitor(Store(directory or data_directory()))
     token = session_token()
-    lan_token = session_token() if lan else ""
-    lan_code = secrets.token_urlsafe(12) if lan else ""
+    cli_lan = bool(lan)
+    lan_runtime_override: bool | None = True if cli_lan else None
+    lan_auth = LanAuthManager(
+        monitor.store,
+        legacy_code=secrets.token_urlsafe(12) if cli_lan else "",
+    )
+
+    def is_lan_enabled() -> bool:
+        if lan_runtime_override is not None:
+            return lan_runtime_override
+        return bool(monitor.settings.lan.enabled)
+
+    def lan_status_payload() -> dict:
+        controller = getattr(app.state, "lan_controller", None)
+        if controller is not None:
+            listener = controller.state()
+        else:
+            ips = discover_lan_ipv4_addresses()
+            eff_port = monitor.settings.lan.port or port
+            listener = {
+                "listening": is_lan_enabled(),
+                "main_binds_all": cli_lan,
+                "port": eff_port,
+                "ips": ips,
+                "urls": [f"http://{ip}:{eff_port}" for ip in ips],
+                "error": "",
+            }
+        devices = lan_auth.list_devices()
+        pair = lan_auth.current_pair_code()
+        pair_urls: list[str] = []
+        if pair and listener.get("urls"):
+            pair_urls = [f"{base}/?pair={pair['code']}" for base in listener["urls"]]
+        return {
+            "enabled": is_lan_enabled(),
+            "cli_forced": cli_lan,
+            "code": lan_auth.legacy_code,
+            "pair": {**pair, "urls": pair_urls} if pair else None,
+            "devices": devices,
+            "device_count": len(devices),
+            "listener": listener,
+            "preferred_port": monitor.settings.lan.port,
+        }
 
     def access_scope(connection) -> str | None:
         host_header = connection.headers.get("host", "")
-        host, separator, port = host_header.partition(":")
-        if separator and (not port.isascii() or not port.isdecimal()):
+        host, separator, port_text = host_header.partition(":")
+        if separator and (not port_text.isascii() or not port_text.isdecimal()):
             return None
         peer = connection.client.host if connection.client else ""
         if host in LOCAL_HOSTS and peer in {"127.0.0.1", "::1", "testclient"}:
             return "local"
-        if lan and _is_lan_ip(host) and (peer == "127.0.0.1" or _is_lan_ip(peer)):
+        if is_lan_enabled() and is_lan_ip(host) and (peer == "127.0.0.1" or is_lan_ip(peer)):
             return "lan"
         return None
+
+    async def sync_lan_listener():
+        controller = getattr(app.state, "lan_controller", None)
+        if controller is None:
+            return
+        if is_lan_enabled():
+            await controller.start(monitor.settings.lan.port)
+        else:
+            await controller.stop()
 
     @asynccontextmanager
     async def lifespan(application):
         await monitor.start(background)
+        await sync_lan_listener()
         yield
+        controller = getattr(application.state, "lan_controller", None)
+        if controller is not None:
+            await controller.stop()
         await monitor.stop()
 
     app = FastAPI(title="SignalDesk", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.monitor = monitor
-    if not lan:
-        app.add_middleware(TrustedHostMiddleware, allowed_hosts=sorted(LOCAL_HOSTS))
+    app.state.lan_auth = lan_auth
+    app.state.lan_controller = None
 
     @app.middleware("http")
     async def local_session(request: Request, call_next):
         scope = access_scope(request)
         if scope is None:
-            return JSONResponse({"detail": "当前地址无法访问 SignalDesk"}, status_code=403 if lan else 400)
+            return JSONResponse(
+                {"detail": "当前地址无法访问 SignalDesk"},
+                status_code=403 if is_lan_enabled() else 400,
+            )
         path = request.url.path
         request.state.lan = scope == "lan"
+        request.state.lan_device_id = None
         if request.state.lan and (
             path == CALLBACK
-            or (path.startswith("/api/") and path != "/api/lan/login" and not (
-                request.method == "GET"
-                and (path in {"/api/bootstrap", "/api/health", "/api/dashboard", "/api/macro"}
-                     or path.startswith("/api/stock/"))
-            ))
+            or (
+                path.startswith("/api/")
+                and path not in {"/api/lan/login", "/api/lan/pair"}
+                and not (
+                    request.method == "GET"
+                    and (
+                        path in {"/api/bootstrap", "/api/health", "/api/dashboard", "/api/macro", "/api/lan/session"}
+                        or path.startswith("/api/stock/")
+                    )
+                )
+            )
         ):
             return JSONResponse({"detail": "局域网看板为只读，管理操作请在主机上进行"}, status_code=403)
         if path.startswith("/api/"):
@@ -158,11 +232,29 @@ def create_app(directory: Path | None = None, background: bool = True, *, lan: b
                 or request.headers.get("sec-fetch-site") == "cross-site"
             ):
                 return JSONResponse({"detail": "只接受同源请求"}, status_code=403)
-            public = {"/api/health", "/api/lan/login"} if request.state.lan else {"/api/bootstrap", "/api/health"}
-            expected = lan_token if request.state.lan else token
-            if path not in public and not secrets.compare_digest(request.cookies.get("signaldesk_session", ""), expected):
-                detail = "请输入局域网访问码" if request.state.lan else "请从本机看板建立会话"
-                return JSONResponse({"detail": detail}, status_code=401, headers={"Cache-Control": "no-store"})
+            public = (
+                {"/api/health", "/api/lan/login", "/api/lan/pair"}
+                if request.state.lan
+                else {"/api/bootstrap", "/api/health"}
+            )
+            if path not in public:
+                cookie_val = request.cookies.get("signaldesk_session", "")
+                if request.state.lan:
+                    peer = request.client.host if request.client else ""
+                    dev_id = lan_auth.verify_token(cookie_val, client_ip=peer)
+                    if not dev_id:
+                        return JSONResponse(
+                            {"detail": "请输入本机配对码完成设备配对"},
+                            status_code=401,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                    request.state.lan_device_id = dev_id
+                elif not secrets.compare_digest(cookie_val, token):
+                    return JSONResponse(
+                        {"detail": "请从本机看板建立会话"},
+                        status_code=401,
+                        headers={"Cache-Control": "no-store"},
+                    )
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -182,17 +274,88 @@ def create_app(directory: Path | None = None, background: bool = True, *, lan: b
 
     @app.get("/api/health")
     async def health():
-        return {"app": "SignalDesk", "version": __version__, "status": monitor.status, "lan": lan}
+        return {"app": "SignalDesk", "version": __version__, "status": monitor.status, "lan": is_lan_enabled()}
+
+    async def _handle_lan_pair(request: Request, value: LanLogin):
+        if not request.state.lan:
+            raise HTTPException(404, "请从局域网地址访问")
+        peer = request.client.host if request.client else ""
+        ua = request.headers.get("user-agent", "")
+        raw_token, device, status_code, err = lan_auth.pair_with_code(
+            value.code,
+            client_ip=peer,
+            user_agent=ua,
+            device_name=value.device_name,
+        )
+        if not raw_token or device is None:
+            raise HTTPException(status_code, err or "配对码不正确")
+        response = JSONResponse({"ok": True, "device": device})
+        response.set_cookie(
+            "signaldesk_session",
+            raw_token,
+            max_age=DEVICE_TTL_SECONDS,
+            path="/",
+            httponly=True,
+            samesite="strict",
+        )
+        return response
 
     @app.post("/api/lan/login")
     async def login(request: Request, value: LanLogin):
+        return await _handle_lan_pair(request, value)
+
+    @app.post("/api/lan/pair")
+    async def pair_device(request: Request, value: LanLogin):
+        return await _handle_lan_pair(request, value)
+
+    @app.get("/api/lan/session")
+    async def lan_session_info(request: Request):
         if not request.state.lan:
-            raise HTTPException(404, "请从局域网地址访问")
-        if not secrets.compare_digest(value.code.strip().encode(), lan_code.encode()):
-            raise HTTPException(401, "访问码不正确")
-        response = JSONResponse({"ok": True})
-        response.set_cookie("signaldesk_session", lan_token, httponly=True, samesite="strict")
-        return response
+            return {"lan": False, "paired": True}
+        dev_id = getattr(request.state, "lan_device_id", None)
+        dev = next((d for d in lan_auth.list_devices() if d["id"] == dev_id), None)
+        return {"lan": True, "paired": dev is not None, "device": dev}
+
+    @app.get("/api/lan/status")
+    async def lan_status():
+        return lan_status_payload()
+
+    @app.put("/api/lan/enabled")
+    async def set_lan_enabled(value: LanEnabledRequest):
+        nonlocal lan_runtime_override
+        updated = monitor.settings.model_copy(deep=True)
+        updated.lan.enabled = bool(value.enabled)
+        if value.port is not None:
+            updated.lan.port = value.port
+        monitor.update_settings(updated)
+        lan_runtime_override = bool(value.enabled)
+        await sync_lan_listener()
+        return lan_status_payload()
+
+    @app.post("/api/lan/pair-code")
+    async def create_lan_pair_code():
+        if not is_lan_enabled():
+            raise HTTPException(400, "请先启用局域网只读访问开关，再生成配对码")
+        lan_auth.issue_pair_code()
+        return lan_status_payload()
+
+    @app.patch("/api/lan/devices/{device_id}")
+    async def rename_lan_device(device_id: str, value: LanDeviceRenameRequest):
+        device = lan_auth.rename_device(device_id, value.name)
+        if device is None:
+            raise HTTPException(404, "未找到该已配对设备")
+        return {"device": device, "lan": lan_status_payload()}
+
+    @app.delete("/api/lan/devices/{device_id}")
+    async def revoke_lan_device(device_id: str):
+        if not lan_auth.revoke_device(device_id):
+            raise HTTPException(404, "未找到该已配对设备")
+        return {"revoked": device_id, "lan": lan_status_payload()}
+
+    @app.delete("/api/lan/devices")
+    async def revoke_all_lan_devices():
+        count = lan_auth.revoke_all()
+        return {"revoked_count": count, "lan": lan_status_payload()}
 
     @app.get("/api/bootstrap")
     async def bootstrap(request: Request):
@@ -264,7 +427,7 @@ def create_app(directory: Path | None = None, background: bool = True, *, lan: b
     @app.get("/api/settings")
     async def settings():
         return {
-            "lan": {"enabled": lan, "code": lan_code},
+            "lan": lan_status_payload(),
             "settings": monitor.settings.model_dump(),
             "credentials": {service: monitor.vault.configured(service) for service in ["longport", "qq"]},
             "broker_platform": monitor.vault.load("longport").get("platform", "longport"),
@@ -275,7 +438,13 @@ def create_app(directory: Path | None = None, background: bool = True, *, lan: b
 
     @app.put("/api/settings")
     async def update_settings(value: Settings):
+        nonlocal lan_runtime_override
+        prev_lan_enabled = monitor.settings.lan.enabled
+        prev_lan_port = monitor.settings.lan.port
         monitor.update_settings(value)
+        if value.lan.enabled != prev_lan_enabled or value.lan.port != prev_lan_port:
+            lan_runtime_override = bool(value.lan.enabled)
+            await sync_lan_listener()
         # Recalculate scores under the new versioned weights; no replayed notifications.
         for item in monitor.portfolio():
             await asyncio.to_thread(monitor.rebuild, item.symbol, True)
@@ -406,10 +575,20 @@ def create_app(directory: Path | None = None, background: bool = True, *, lan: b
     @app.websocket("/api/stream")
     async def stream(socket: WebSocket):
         scope = access_scope(socket)
-        expected = lan_token if scope == "lan" else token
+        cookie_val = socket.cookies.get("signaldesk_session", "")
+        lan_device_id: str | None = None
         if scope is None or not local_origin(
             socket.headers.get("origin"), socket.headers.get("host")
-        ) or not secrets.compare_digest(socket.cookies.get("signaldesk_session", ""), expected):
+        ):
+            await socket.close(code=1008)
+            return
+        if scope == "lan":
+            peer = socket.client.host if socket.client else ""
+            lan_device_id = lan_auth.verify_token(cookie_val, client_ip=peer)
+            if not lan_device_id:
+                await socket.close(code=1008)
+                return
+        elif not secrets.compare_digest(cookie_val, token):
             await socket.close(code=1008)
             return
         await socket.accept()
@@ -417,6 +596,13 @@ def create_app(directory: Path | None = None, background: bool = True, *, lan: b
         last_sent = 0.0
         try:
             while True:
+                if scope == "lan" and (
+                    not is_lan_enabled()
+                    or not lan_device_id
+                    or not lan_auth.is_device_active(lan_device_id)
+                ):
+                    await socket.close(code=1008)
+                    return
                 payload = await monitor.snapshot()
                 payload = _sanitize_json(_for_lan(payload) if scope == "lan" else payload)
                 digest = _snapshot_fingerprint(payload)

@@ -332,6 +332,22 @@ export type RatingFactor = {
   score: number | null;
   detail: string;
 };
+export type LossProfile = {
+  is_unprofitable: boolean;
+  tier: "growth_observing" | "distressed" | string;
+  label: string;
+  short_label?: string;
+  tone: "warning" | "danger" | string;
+  severe?: boolean;
+  pe_ttm: number | null;
+  pb: number | null;
+  market_cap: number | null;
+  high_52w_ratio: number | null;
+  alt_score: number;
+  alt_weight: number;
+  detail: string;
+  caution: string;
+};
 export type StockRating = {
   available: boolean;
   code: "strong_buy" | "buy" | "hold" | "reduce" | "sell" | "unavailable" | string;
@@ -343,6 +359,7 @@ export type StockRating = {
   summary: string;
   factors: RatingFactor[];
   guardrails: string[];
+  loss_profile?: LossProfile | null;
   disclaimer: string;
 };
 export type PriceLevels = {
@@ -497,6 +514,91 @@ export type MacroPillar = {
   summary: string;
   details: { label: string; value: string }[];
 };
+export type MacroSectorItem = {
+  symbol: string;
+  ticker: string;
+  name: string;
+  group: "offensive" | "cyclical" | "defensive" | string;
+  group_label: string;
+  core: boolean;
+  available: boolean;
+  as_of: string | null;
+  close: number | null;
+  ret_1d_pct: number | null;
+  ret_5d_pct: number | null;
+  ret_20d_pct: number | null;
+  ret_60d_pct: number | null;
+  rs_20d_pct: number | null;
+  rs_60d_pct: number | null;
+  above_ma50: boolean | null;
+  above_ma200: boolean | null;
+  ma50_gap_pct: number | null;
+  rvol: number | null;
+  trend_state: string;
+  tone: "positive" | "warning" | "danger" | "neutral" | "muted" | string;
+};
+export type MacroSectors = {
+  available: boolean;
+  as_of: string | null;
+  source: string;
+  summary: string;
+  breadth: {
+    available_core_count: number;
+    total_core_count: number;
+    ma50_ready_count: number;
+    above_ma50_count: number;
+    above_ma50_pct: number | null;
+    ma200_ready_count: number;
+    above_ma200_count: number;
+    beat_spy_20d_count: number;
+    narrow_leadership: boolean;
+  };
+  style: {
+    code: "risk_on" | "mixed" | "risk_off" | "unavailable" | string;
+    label: string;
+    tone: "positive" | "warning" | "danger" | "neutral" | "muted" | string;
+    xly_xlp_20d_pct: number | null;
+    xly_xlp_60d_pct: number | null;
+    xlk_xlu_20d_pct: number | null;
+    xlk_xlu_60d_pct: number | null;
+    hyg_ief_63d_pct: number | null;
+  };
+  leaders: MacroSectorItem[];
+  laggards: MacroSectorItem[];
+  items: MacroSectorItem[];
+};
+export type LanDevice = {
+  id: string;
+  name: string;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string;
+  last_ip: string;
+};
+export type LanPairCode = {
+  code: string;
+  formatted: string;
+  expires_at: string;
+  remaining_seconds: number;
+  urls: string[];
+};
+export type LanStatus = {
+  enabled: boolean;
+  cli_forced: boolean;
+  code: string;
+  pair: LanPairCode | null;
+  devices: LanDevice[];
+  device_count: number;
+  listener: {
+    listening: boolean;
+    main_binds_all: boolean;
+    port: number;
+    ips: string[];
+    urls: string[];
+    error: string;
+  };
+  preferred_port: number | null;
+};
 export type MacroRegime = {
   available: boolean;
   rule_version: string;
@@ -532,6 +634,7 @@ export type MacroRegime = {
     change_21d_bp: number | null;
   };
   pillars: MacroPillar[];
+  sectors?: MacroSectors;
   disclaimer: string;
 };
 export type ThemeMode = "light" | "dark" | "system";

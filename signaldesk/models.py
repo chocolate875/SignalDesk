@@ -84,12 +84,18 @@ class RuleSettings(StrictModel):
     cooldown_minutes: int = Field(default=30, ge=1, le=1440)
     max_extended_spread: float = Field(default=0.005, gt=0, le=0.1)
     min_extended_turnover: float = Field(default=1_000_000, ge=0)
+    allow_unprofitable_growth_buy: bool = False
 
     @model_validator(mode="after")
     def weights_sum(self):
         if abs(self.trend_weight + self.momentum_weight + self.volume_weight - 1) > 1e-6:
             raise ValueError("三个维度权重之和必须为1")
         return self
+
+
+class LanSettings(StrictModel):
+    enabled: bool = False
+    port: int | None = Field(default=None, ge=1024, le=65535)
 
 
 class QQSettings(StrictModel):
@@ -123,6 +129,7 @@ class Settings(StrictModel):
     sync_watchlist: bool = True
     default_agent: AgentProviderId = "codex"
     rules: RuleSettings = Field(default_factory=RuleSettings)
+    lan: LanSettings = Field(default_factory=LanSettings)
     qq: QQSettings = Field(default_factory=QQSettings)
     codex: CodexSettings = Field(default_factory=CodexSettings)
     antigravity: AntigravitySettings = Field(default_factory=AntigravitySettings)

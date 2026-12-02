@@ -48,14 +48,51 @@ FRED_SERIES_IDS: tuple[str, ...] = (
     "T10Y3M",        # 10Y − 3M 美债利差（%，日频，用于核对近6个月倒挂解除状态）
 )
 
-# 全市场趋势与广度只读基准 ETF（独立缓存分区，不混入用户自选列表）
-MACRO_BENCHMARK_SYMBOLS: tuple[str, ...] = (
+# 全市场核心趋势与广度只读基准 ETF（独立缓存分区，不混入用户自选列表）
+MACRO_CORE_BENCHMARK_SYMBOLS: tuple[str, ...] = (
     "SPY.US",
     "QQQ.US",
     "RSP.US",
     "IWM.US",
     "HYG.US",
     "IEF.US",
+)
+
+# 美股 11 大 GICS 一级行业 ETF + 半导体景气前瞻（core=True 计入 11 板块上涨广度）
+MACRO_SECTOR_ETFS: tuple[dict[str, Any], ...] = (
+    {"symbol": "XLK.US", "name": "科技", "group": "offensive", "group_label": "进攻", "core": True},
+    {"symbol": "XLY.US", "name": "可选消费", "group": "offensive", "group_label": "进攻", "core": True},
+    {"symbol": "XLC.US", "name": "通信服务", "group": "offensive", "group_label": "进攻", "core": True},
+    {"symbol": "XLF.US", "name": "金融", "group": "cyclical", "group_label": "周期", "core": True},
+    {"symbol": "XLI.US", "name": "工业", "group": "cyclical", "group_label": "周期", "core": True},
+    {"symbol": "XLE.US", "name": "能源", "group": "cyclical", "group_label": "周期", "core": True},
+    {"symbol": "XLB.US", "name": "材料", "group": "cyclical", "group_label": "周期", "core": True},
+    {"symbol": "XLRE.US", "name": "房地产", "group": "cyclical", "group_label": "周期", "core": True},
+    {"symbol": "XLV.US", "name": "医疗保健", "group": "defensive", "group_label": "防御", "core": True},
+    {"symbol": "XLP.US", "name": "必选消费", "group": "defensive", "group_label": "防御", "core": True},
+    {"symbol": "XLU.US", "name": "公用事业", "group": "defensive", "group_label": "防御", "core": True},
+    {"symbol": "SOXX.US", "name": "半导体", "group": "offensive", "group_label": "景气前瞻", "core": False},
+)
+
+# 预留港股/沪深行业代表 ETF 映射，供后续跨市场板块热力扩展
+REGIONAL_SECTOR_BENCHMARKS: dict[str, tuple[dict[str, str], ...]] = {
+    "HK": (
+        {"symbol": "03033.HK", "name": "恒生科技"},
+        {"symbol": "02800.HK", "name": "恒生指数"},
+        {"symbol": "02828.HK", "name": "恒生国企"},
+    ),
+    "CN": (
+        {"symbol": "510300.SH", "name": "沪深300"},
+        {"symbol": "512480.SH", "name": "半导体"},
+        {"symbol": "512010.SH", "name": "医药"},
+        {"symbol": "512800.SH", "name": "银行"},
+    ),
+}
+
+MACRO_BENCHMARK_SYMBOLS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        [*MACRO_CORE_BENCHMARK_SYMBOLS, *(item["symbol"] for item in MACRO_SECTOR_ETFS)]
+    )
 )
 
 # 仅保留近 11.5 年原始观测用于 10 年滚动分位与 13 周变化，控制 SQLite 缓存体积
@@ -288,22 +325,237 @@ def _compute_spy_hv20(closes: list[float]) -> float | None:
     return round(val, 2) if val is not None else None
 
 
-def _compute_ratio_change_63d(
-    dates_a: list[str], closes_a: list[float], dates_b: list[str], closes_b: list[float]
+def _compute_ratio_change_nd(
+    dates_a: list[str],
+    closes_a: list[float],
+    dates_b: list[str],
+    closes_b: list[float],
+    window: int,
 ) -> dict[str, Any]:
-    """严格按两只 ETF 的共同交易日交集计算比值及 63 日（约 13 周）变化%，不前向填充。"""
+    """严格按两只 ETF 共同交易日交集计算比值及 N 日变化%，绝不前向填充。"""
     map_b = dict(zip(dates_b, closes_b))
     ratios: list[tuple[str, float]] = []
     for d, ca in zip(dates_a, closes_a):
         cb = map_b.get(d)
         if cb is not None and cb > 0 and ca > 0:
             ratios.append((d, ca / cb))
-    if len(ratios) < 64:
-        return {"available": False, "latest": None, "change_63d_pct": None, "as_of": ratios[-1][0] if ratios else None}
+    if len(ratios) < window + 1:
+        return {"available": False, "latest": None, "change_pct": None, "as_of": ratios[-1][0] if ratios else None}
     latest_d, latest_r = ratios[-1]
-    prior_r = ratios[-64][1]
+    prior_r = ratios[-(window + 1)][1]
     chg = round((latest_r / prior_r - 1.0) * 100.0, 2)
-    return {"available": True, "latest": round(latest_r, 4), "change_63d_pct": chg, "as_of": latest_d}
+    return {"available": True, "latest": round(latest_r, 4), "change_pct": chg, "as_of": latest_d}
+
+
+def _compute_ratio_change_63d(
+    dates_a: list[str], closes_a: list[float], dates_b: list[str], closes_b: list[float]
+) -> dict[str, Any]:
+    """严格按两只 ETF 的共同交易日交集计算比值及 63 日（约 13 周）变化%，不前向填充。"""
+    res = _compute_ratio_change_nd(dates_a, closes_a, dates_b, closes_b, 63)
+    return {
+        "available": res["available"],
+        "latest": res["latest"],
+        "change_63d_pct": res["change_pct"],
+        "as_of": res["as_of"],
+    }
+
+
+def _pct_return(closes: list[float], lag: int) -> float | None:
+    if len(closes) <= lag or closes[-(lag + 1)] <= 0:
+        return None
+    val = finite((closes[-1] / closes[-(lag + 1)] - 1.0) * 100.0)
+    return round(val, 2) if val is not None else None
+
+
+def compute_sector_rotation(
+    benchmark_frames: dict[str, pd.DataFrame] | None,
+    spy_dates: list[str],
+    spy_closes: list[float],
+    hyg_ief: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """基于美股 11 大 GICS 行业 ETF + 半导体前瞻计算严格因果板块热力与风格轮动。"""
+    bm = benchmark_frames or {}
+    items: list[dict[str, Any]] = []
+    etf_series: dict[str, tuple[list[str], list[float]]] = {}
+
+    for meta in MACRO_SECTOR_ETFS:
+        sym = str(meta["symbol"])
+        frame = bm.get(sym)
+        dates, closes = _extract_etf_close_map(frame)
+        etf_series[sym] = (dates, closes)
+        available = len(closes) >= 2
+        ret_1d = _pct_return(closes, 1) if available else None
+        ret_5d = _pct_return(closes, 5) if available else None
+        ret_20d = _pct_return(closes, 20) if available else None
+        ret_60d = _pct_return(closes, 60) if available else None
+
+        rs_20 = _compute_ratio_change_nd(dates, closes, spy_dates, spy_closes, 20) if (available and spy_closes) else {"available": False, "change_pct": None}
+        rs_60 = _compute_ratio_change_nd(dates, closes, spy_dates, spy_closes, 60) if (available and spy_closes) else {"available": False, "change_pct": None}
+
+        above_ma50: bool | None = None
+        ma50_gap_pct: float | None = None
+        if len(closes) >= 50:
+            ma50 = float(np.mean(closes[-50:]))
+            if ma50 > 0:
+                above_ma50 = closes[-1] >= ma50
+                ma50_gap_pct = round((closes[-1] / ma50 - 1.0) * 100.0, 2)
+
+        above_ma200: bool | None = None
+        if len(closes) >= 200:
+            ma200 = float(np.mean(closes[-200:]))
+            if ma200 > 0:
+                above_ma200 = closes[-1] >= ma200
+
+        rvol: float | None = None
+        if frame is not None and not frame.empty and "rvol" in frame.columns:
+            tail = _contiguous_regular_tail(frame)
+            if not tail.empty:
+                rv = finite(tail["rvol"].iloc[-1])
+                rvol = round(rv, 2) if rv is not None else None
+
+        rs_20d_pct = rs_20["change_pct"] if rs_20["available"] else None
+        rs_60d_pct = rs_60["change_pct"] if rs_60["available"] else None
+
+        if not available:
+            trend_state, tone = "待补齐", "muted"
+        elif above_ma50 is True and (rs_20d_pct is not None and rs_20d_pct >= 1.0):
+            trend_state, tone = "强势领涨", "positive"
+        elif above_ma50 is True and (ret_20d is None or ret_20d >= 0):
+            trend_state, tone = "温和走强", "positive"
+        elif above_ma50 is False and (rs_20d_pct is not None and rs_20d_pct <= -1.0):
+            trend_state, tone = "偏弱落后", "danger"
+        elif above_ma50 is False:
+            trend_state, tone = "回调承压", "warning"
+        else:
+            trend_state, tone = "震荡整理", "neutral"
+
+        items.append(
+            {
+                "symbol": sym,
+                "ticker": sym.replace(".US", ""),
+                "name": meta["name"],
+                "group": meta["group"],
+                "group_label": meta["group_label"],
+                "core": bool(meta["core"]),
+                "available": available,
+                "as_of": dates[-1] if dates else None,
+                "close": round(closes[-1], 2) if closes else None,
+                "ret_1d_pct": ret_1d,
+                "ret_5d_pct": ret_5d,
+                "ret_20d_pct": ret_20d,
+                "ret_60d_pct": ret_60d,
+                "rs_20d_pct": rs_20d_pct,
+                "rs_60d_pct": rs_60d_pct,
+                "above_ma50": above_ma50,
+                "above_ma200": above_ma200,
+                "ma50_gap_pct": ma50_gap_pct,
+                "rvol": rvol,
+                "trend_state": trend_state,
+                "tone": tone,
+            }
+        )
+
+    core_items = [item for item in items if item["core"]]
+    core_ready = [item for item in core_items if item["available"]]
+    ma50_ready = [item for item in core_items if item["above_ma50"] is not None]
+    ma200_ready = [item for item in core_items if item["above_ma200"] is not None]
+    rs20_ready = [item for item in core_items if item["rs_20d_pct"] is not None]
+
+    above_ma50_count = sum(1 for item in ma50_ready if item["above_ma50"])
+    above_ma200_count = sum(1 for item in ma200_ready if item["above_ma200"])
+    beat_spy_20d_count = sum(1 for item in rs20_ready if (item["rs_20d_pct"] or 0.0) > 0.0)
+    above_ma50_pct = (
+        round(above_ma50_count / len(ma50_ready) * 100.0, 1) if ma50_ready else None
+    )
+    narrow_leadership = bool(
+        len(ma50_ready) >= 8 and (above_ma50_count / len(ma50_ready)) <= 0.40
+    )
+
+    # 进攻 vs 防御风格比值：XLY/XLP（可选 vs 必选消费）与 XLK/XLU（科技 vs 公用事业）
+    xly_xlp_20 = _compute_ratio_change_nd(*etf_series["XLY.US"], *etf_series["XLP.US"], 20)
+    xly_xlp_60 = _compute_ratio_change_nd(*etf_series["XLY.US"], *etf_series["XLP.US"], 60)
+    xlk_xlu_20 = _compute_ratio_change_nd(*etf_series["XLK.US"], *etf_series["XLU.US"], 20)
+    xlk_xlu_60 = _compute_ratio_change_nd(*etf_series["XLK.US"], *etf_series["XLU.US"], 60)
+
+    style_votes = 0
+    style_available = 0
+    for sig in (xly_xlp_20, xlk_xlu_20):
+        if sig["available"] and sig["change_pct"] is not None:
+            style_available += 1
+            if sig["change_pct"] >= 1.0:
+                style_votes += 1
+            elif sig["change_pct"] <= -1.0:
+                style_votes -= 1
+    if hyg_ief and hyg_ief.get("available") and hyg_ief.get("change_63d_pct") is not None:
+        style_available += 1
+        if hyg_ief["change_63d_pct"] >= 0.5:
+            style_votes += 1
+        elif hyg_ief["change_63d_pct"] <= -0.5:
+            style_votes -= 1
+
+    if style_available == 0:
+        style_code, style_label, style_tone = "unavailable", "待补齐", "muted"
+    elif style_votes >= 2:
+        style_code, style_label, style_tone = "risk_on", "进攻扩散", "positive"
+    elif style_votes <= -2:
+        style_code, style_label, style_tone = "risk_off", "防御避险", "danger"
+    else:
+        style_code, style_label, style_tone = "mixed", "结构分化", "warning"
+
+    ranked = sorted(
+        [item for item in items if item["ret_20d_pct"] is not None],
+        key=lambda item: float(item["ret_20d_pct"]),
+        reverse=True,
+    )
+    leaders = ranked[:3]
+    laggards = list(reversed(ranked[-3:])) if len(ranked) >= 3 else list(reversed(ranked))
+    as_of_dates = [item["as_of"] for item in items if item.get("as_of")]
+    as_of = max(as_of_dates) if as_of_dates else None
+
+    if not core_ready:
+        summary_text = "正在补齐美股 11 大 GICS 行业 ETF 日线，完成后自动呈现板块热力与进攻/防御风格轮动。"
+    else:
+        lead_names = "、".join(item["name"] for item in leaders[:2]) if leaders else "—"
+        lag_names = "、".join(item["name"] for item in laggards[:2]) if laggards else "—"
+        breadth_note = (
+            f"11 大板块中 {above_ma50_count}/{len(ma50_ready)} 站上 MA50"
+            if ma50_ready
+            else f"已同步 {len(core_ready)}/11 个一级行业"
+        )
+        summary_text = (
+            f"{breadth_note}，风格呈「{style_label}」；近 20 日领涨 {lead_names}，偏弱 {lag_names}。"
+        )
+
+    return {
+        "available": len(core_ready) > 0,
+        "as_of": as_of,
+        "source": "全市场 11 大 GICS 行业 ETF（独立缓存，不混用自选池）",
+        "summary": summary_text,
+        "breadth": {
+            "available_core_count": len(core_ready),
+            "total_core_count": len(core_items),
+            "ma50_ready_count": len(ma50_ready),
+            "above_ma50_count": above_ma50_count,
+            "above_ma50_pct": above_ma50_pct,
+            "ma200_ready_count": len(ma200_ready),
+            "above_ma200_count": above_ma200_count,
+            "beat_spy_20d_count": beat_spy_20d_count,
+            "narrow_leadership": narrow_leadership,
+        },
+        "style": {
+            "code": style_code,
+            "label": style_label,
+            "tone": style_tone,
+            "xly_xlp_20d_pct": xly_xlp_20["change_pct"] if xly_xlp_20["available"] else None,
+            "xly_xlp_60d_pct": xly_xlp_60["change_pct"] if xly_xlp_60["available"] else None,
+            "xlk_xlu_20d_pct": xlk_xlu_20["change_pct"] if xlk_xlu_20["available"] else None,
+            "xlk_xlu_60d_pct": xlk_xlu_60["change_pct"] if xlk_xlu_60["available"] else None,
+            "hyg_ief_63d_pct": hyg_ief.get("change_63d_pct") if (hyg_ief and hyg_ief.get("available")) else None,
+        },
+        "leaders": leaders,
+        "laggards": laggards,
+        "items": items,
+    }
 
 
 def compute_macro_regime(
@@ -736,6 +988,10 @@ def compute_macro_regime(
     rsp_spy = _compute_ratio_change_63d(rsp_dates, rsp_closes, spy_dates, spy_closes)
     iwm_spy = _compute_ratio_change_63d(iwm_dates, iwm_closes, spy_dates, spy_closes)
     hyg_ief = _compute_ratio_change_63d(hyg_dates, hyg_closes, ief_dates, ief_closes)
+    sectors = compute_sector_rotation(bm, spy_dates, spy_closes, hyg_ief=hyg_ief)
+    sec_breadth = sectors["breadth"]
+    sec_style = sectors["style"]
+    narrow_leadership = bool(sec_breadth.get("narrow_leadership"))
 
     missing_bm = [
         sym.replace(".US", "")
@@ -756,7 +1012,8 @@ def compute_macro_regime(
         hyg_down = hyg_ief["available"] and hyg_ief["change_63d_pct"] < -0.5
         rsp_down = rsp_spy["available"] and rsp_spy["change_63d_pct"] < -1.0
         iwm_down = iwm_spy["available"] and iwm_spy["change_63d_pct"] < -1.0
-        breadth_diverging = rsp_down and iwm_down
+        breadth_diverging = (rsp_down and iwm_down) or narrow_leadership
+        defensive_tilt = sec_style.get("code") == "risk_off"
 
         if (not spy_above_ma200 and (hyg_down or qqq_above_ma200 is False)) or (
             not spy_above_ma200 and not hyg_ief["available"]
@@ -767,17 +1024,30 @@ def compute_macro_regime(
                 + ("且 HYG/IEF 风险偏好下行，大盘趋势承压。" if hyg_down else "且科技基准走弱，大盘趋势偏空。")
             )
             trend_axis = "down"
-        elif spy_above_ma200 and not breadth_diverging and not hyg_down:
+        elif spy_above_ma200 and not breadth_diverging and not hyg_down and not defensive_tilt:
             tb_light = "green"
-            tb_summary = f"SPY 站稳 200 日线（{spy_ma200_gap:+.1f}%），基准参与度与信用偏好同步健康。"
+            tb_summary = (
+                f"SPY 站稳 200 日线（{spy_ma200_gap:+.1f}%），基准参与度与板块风格同步健康。"
+                if sec_breadth.get("ma50_ready_count")
+                else f"SPY 站稳 200 日线（{spy_ma200_gap:+.1f}%），基准参与度与信用偏好同步健康。"
+            )
             trend_axis = "up"
         else:
             tb_light = "yellow"
             if not spy_above_ma200:
                 tb_summary = f"SPY 略低于 200 日线（{spy_ma200_gap:+.1f}%），处于多空拉锯观察期。"
                 trend_axis = "down"
+            elif narrow_leadership:
+                tb_summary = (
+                    f"SPY 虽在 200 日线上方（{spy_ma200_gap:+.1f}%），但仅 "
+                    f"{sec_breadth['above_ma50_count']}/{sec_breadth['ma50_ready_count']} 个一级板块站上 MA50，存在窄幅抱团背离。"
+                )
+                trend_axis = "up"
             elif breadth_diverging:
                 tb_summary = f"SPY 虽在 200 日线上方（{spy_ma200_gap:+.1f}%），但等权 RSP/SPY 与小盘 IWM/SPY 双双走弱，存在广度背离。"
+                trend_axis = "up"
+            elif defensive_tilt:
+                tb_summary = f"SPY 位于 200 日线上方（{spy_ma200_gap:+.1f}%），但消费与科技相对防御板块走弱，风格转向防御避险。"
                 trend_axis = "up"
             else:
                 tb_summary = f"SPY 位于 200 日线上方（{spy_ma200_gap:+.1f}%），但部分风险偏好或广度指标出现分化。"
@@ -790,10 +1060,23 @@ def compute_macro_regime(
         )
         tb_dir = "上行" if (spy_chg_63d or 0) > 2 else ("下行" if (spy_chg_63d or 0) < -2 else "震荡")
         caveat_bm = (
-            f"基于全市场基准 ETF 已确认日线（暂缺：{', '.join(missing_bm)}），不混用自选池。"
+            f"基于全市场基准与 11 大 GICS 板块 ETF 已确认日线（暂缺：{', '.join(missing_bm)}），不混用自选池。"
             if missing_bm
-            else "基于 SPY/QQQ/RSP/IWM/HYG/IEF 六只全市场基准 ETF 已确认日线，避免自选池选择偏差。"
+            else "基于 6 只大盘基准与 11 大 GICS 板块 ETF 已确认日线，避免自选池选择偏差。"
         )
+        sector_breadth_val = (
+            f"MA50 {sec_breadth['above_ma50_count']}/{sec_breadth['ma50_ready_count']} · "
+            f"跑赢SPY {sec_breadth['beat_spy_20d_count']}/{sec_breadth['total_core_count']}"
+            if sec_breadth.get("ma50_ready_count")
+            else "待补齐"
+        )
+        xly_xlp_val = sec_style.get("xly_xlp_20d_pct")
+        xlk_xlu_val = sec_style.get("xlk_xlu_20d_pct")
+        style_detail_parts = [sec_style.get("label", "待补齐")]
+        if xly_xlp_val is not None:
+            style_detail_parts.append(f"XLY/XLP {xly_xlp_val:+.1f}%")
+        if xlk_xlu_val is not None:
+            style_detail_parts.append(f"XLK/XLU {xlk_xlu_val:+.1f}%")
         p5 = {
             "key": "trend_breadth",
             "index": 5,
@@ -806,7 +1089,7 @@ def compute_macro_regime(
             "change_13w_text": f"SPY 13周 {spy_chg_63d:+.1f}%" if spy_chg_63d is not None else "13周待补",
             "as_of": tb_as_of,
             "released_at": None,
-            "source": "合成基准日线" if demo else "LongPort 基准 ETF",
+            "source": "合成基准日线" if demo else "LongPort 基准与板块 ETF",
             "fresh": tb_fresh,
             "caveat": caveat_bm,
             "summary": tb_summary,
@@ -817,6 +1100,8 @@ def compute_macro_regime(
                 {"label": "等权广度 RSP/SPY（13周）", "value": f"{rsp_spy['change_63d_pct']:+.1f}%" if rsp_spy["available"] else "待补齐"},
                 {"label": "小盘广度 IWM/SPY（13周）", "value": f"{iwm_spy['change_63d_pct']:+.1f}%" if iwm_spy["available"] else "待补齐"},
                 {"label": "风险偏好 HYG/IEF（13周）", "value": f"{hyg_ief['change_63d_pct']:+.1f}%" if hyg_ief["available"] else "待补齐"},
+                {"label": "11大板块广度（20日）", "value": sector_breadth_val},
+                {"label": "进攻/防御风格（20日）", "value": " · ".join(style_detail_parts)},
             ],
         }
     else:
@@ -1000,6 +1285,10 @@ def compute_macro_regime(
         alerts.append(f"货币市场隔夜融资利率高于准备金利率（SOFR−IORB {sofr_iorb_bp:+.1f}bp），关注短期资金管道紧张。")
     if currently_inverted or recent_inverted_6m:
         alerts.append("10Y−3M 曲线处于倒挂或近 6 个月内刚解除倒挂，历史经验提示「倒挂解除≠衰退风险解除」。")
+    if spy_above_ma200 and narrow_leadership:
+        alerts.append(
+            f"大盘虽在年线上方，但仅 {sec_breadth['above_ma50_count']}/{sec_breadth['ma50_ready_count']} 个标普一级板块站上 MA50，呈现窄幅抱团背离。"
+        )
 
     latest_dates = [p["as_of"] for p in pillars if p.get("as_of")]
     as_of = max(latest_dates) if latest_dates else None
@@ -1039,6 +1328,7 @@ def compute_macro_regime(
             "change_21d_bp": real_21d_bp,
         },
         "pillars": pillars,
+        "sectors": sectors,
         "disclaimer": MACRO_DISCLAIMER,
     }
 

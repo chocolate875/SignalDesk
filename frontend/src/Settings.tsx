@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   X,
   ShieldCheck,
@@ -10,8 +10,15 @@ import {
   CheckCircle2,
   ExternalLink,
   LoaderCircle,
+  Wifi,
+  Smartphone,
+  QrCode,
+  Copy,
+  Trash2,
+  RefreshCw,
 } from "lucide-react";
-import { api } from "./types";
+import { encodeQrMatrix, qrMatrixToSvgPath } from "./qr";
+import { api, time, type LanStatus } from "./types";
 
 type BrokerAuth = {
   method: "oauth" | "apikey" | null;
@@ -41,11 +48,144 @@ export default function SettingsPanel({
     app_secret: "",
     access_token: "",
   });
+  const [lanBusy, setLanBusy] = useState(false);
+  const [lanClock, setLanClock] = useState(() => Date.now());
+  const [selectedUrlIdx, setSelectedUrlIdx] = useState(0);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renamingText, setRenamingText] = useState("");
   useEffect(() => {
     api("/settings")
       .then(setData)
       .catch((e) => notify(e.message));
   }, []);
+  const lanInfo: LanStatus | null = data?.lan ?? null;
+  const pairExpiresMs = lanInfo?.pair?.expires_at ? Date.parse(lanInfo.pair.expires_at) : 0;
+  const pairRemainingSec = pairExpiresMs > 0 ? Math.max(0, Math.ceil((pairExpiresMs - lanClock) / 1000)) : 0;
+  const activePairUrl = useMemo(() => {
+    const urls = lanInfo?.pair?.urls ?? [];
+    if (!urls.length) return "";
+    return urls[Math.min(selectedUrlIdx, urls.length - 1)] ?? urls[0];
+  }, [lanInfo?.pair?.urls, selectedUrlIdx]);
+  const qrSvg = useMemo(() => {
+    if (!activePairUrl || pairRemainingSec <= 0) return null;
+    try {
+      return qrMatrixToSvgPath(encodeQrMatrix(activePairUrl));
+    } catch {
+      return null;
+    }
+  }, [activePairUrl, pairRemainingSec]);
+
+  useEffect(() => {
+    if (tab !== "lan" || !pairExpiresMs) return;
+    setLanClock(Date.now());
+    const id = window.setInterval(() => setLanClock(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [tab, pairExpiresMs]);
+
+  async function refreshLanStatus() {
+    const status = await api<LanStatus>("/lan/status");
+    setData((old: any) => (old ? { ...old, lan: status } : old));
+    return status;
+  }
+
+  async function toggleLanEnabled(nextEnabled: boolean) {
+    setLanBusy(true);
+    try {
+      const status = await api<LanStatus>("/lan/enabled", {
+        method: "PUT",
+        body: JSON.stringify({ enabled: nextEnabled }),
+      });
+      setData((old: any) =>
+        old
+          ? {
+              ...old,
+              lan: status,
+              settings: {
+                ...old.settings,
+                lan: { ...(old.settings.lan ?? {}), enabled: status.enabled },
+              },
+            }
+          : old,
+      );
+      if (status.listener?.error) {
+        notify(status.listener.error);
+      } else {
+        notify(status.enabled ? "局域网只读看板已启用" : "局域网只读看板已关闭");
+      }
+    } catch (e: any) {
+      notify(e.message);
+    } finally {
+      setLanBusy(false);
+    }
+  }
+
+  async function issuePairCode() {
+    setLanBusy(true);
+    try {
+      const status = await api<LanStatus>("/lan/pair-code", { method: "POST" });
+      setData((old: any) => (old ? { ...old, lan: status } : old));
+      setLanClock(Date.now());
+      notify("已生成一次性配对码（3 分钟有效），可用手机扫码或输入配对");
+    } catch (e: any) {
+      notify(e.message);
+    } finally {
+      setLanBusy(false);
+    }
+  }
+
+  async function copyText(text: string, label: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      notify(`已复制${label}`);
+    } catch {
+      notify(`复制失败，请手动选中复制${label}`);
+    }
+  }
+
+  async function revokeDevice(deviceId: string, name: string) {
+    setLanBusy(true);
+    try {
+      const res = await api<{ lan: LanStatus }>(`/lan/devices/${deviceId}`, { method: "DELETE" });
+      setData((old: any) => (old ? { ...old, lan: res.lan } : old));
+      notify(`已踢出设备「${name}」，其访问令牌立即失效`);
+    } catch (e: any) {
+      notify(e.message);
+    } finally {
+      setLanBusy(false);
+    }
+  }
+
+  async function revokeAllDevices() {
+    setLanBusy(true);
+    try {
+      const res = await api<{ revoked_count: number; lan: LanStatus }>("/lan/devices", { method: "DELETE" });
+      setData((old: any) => (old ? { ...old, lan: res.lan } : old));
+      notify(res.revoked_count ? `已吊销全部 ${res.revoked_count} 台设备` : "当前无已配对设备");
+    } catch (e: any) {
+      notify(e.message);
+    } finally {
+      setLanBusy(false);
+    }
+  }
+
+  async function saveDeviceName(deviceId: string) {
+    const clean = renamingText.trim();
+    if (!clean) return;
+    setLanBusy(true);
+    try {
+      const res = await api<{ lan: LanStatus }>(`/lan/devices/${deviceId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ name: clean }),
+      });
+      setData((old: any) => (old ? { ...old, lan: res.lan } : old));
+      setRenamingId(null);
+      notify("设备名称已更新");
+    } catch (e: any) {
+      notify(e.message);
+    } finally {
+      setLanBusy(false);
+    }
+  }
   const auth: BrokerAuth = data?.broker_auth ?? {
     method: data?.credentials?.longport ? "apikey" : null,
     pending: false,
@@ -162,6 +302,7 @@ export default function SettingsPanel({
   }
   const tabs = [
     ["general", "运行方式", Settings2],
+    ["lan", "局域网配对", Wifi],
     ["broker", "长桥数据", KeyRound],
     ["qq", "QQ官方机器人", Send],
     ["codex", "Agent 复核", Bot],
@@ -225,15 +366,27 @@ export default function SettingsPanel({
                     <p className="muted">
                       关闭看板后后台继续运行；从托盘可以完全退出。
                     </p>
-                    {data.lan?.enabled && (
-                      <details className="notice">
-                        <summary>局域网只读访问已启用</summary>
-                        <p>在同一局域网内，用主机内网 IP 和当前端口打开看板。重启后访问码会更新。</p>
-                        <label className="field">
-                          访问码
-                          <input aria-label="本次局域网访问码" value={data.lan.code} readOnly onFocus={(event) => event.target.select()} />
-                        </label>
-                      </details>
+                    {lanInfo?.enabled && (
+                      <div className="notice lan-quick-banner">
+                        <div>
+                          <b>局域网只读看板已启用</b>
+                          <span>
+                            {lanInfo.listener?.urls?.[0]
+                              ? ` · 地址 ${lanInfo.listener.urls[0]}`
+                              : ""}
+                            {lanInfo.device_count > 0
+                              ? ` · 已配对 ${lanInfo.device_count} 台设备`
+                              : ""}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="button secondary"
+                          onClick={() => setTab("lan")}
+                        >
+                          管理配对与设备
+                        </button>
+                      </div>
                     )}
                     <div className="setting-row">
                       <div>
@@ -304,6 +457,293 @@ export default function SettingsPanel({
                     <div className="notice">
                       演示模式不会自动向 QQ 或 Codex
                       发送事件。实盘数据与演示数据分开保存。
+                    </div>
+                  </>
+                )}
+                {tab === "lan" && (
+                  <>
+                    <div className="lan-header-row">
+                      <div>
+                        <h3>局域网只读看板与设备配对</h3>
+                        <p className="muted">
+                          同一 Wi-Fi / 局域网下的手机或平板扫码即可看盘，配对后自动记住设备 30 天，重启服务免重连。
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        className="icon-button"
+                        onClick={() => refreshLanStatus().catch((e) => notify(e.message))}
+                        disabled={lanBusy}
+                        title="刷新局域网监听与设备状态"
+                        aria-label="刷新局域网状态"
+                      >
+                        <RefreshCw size={16} className={lanBusy ? "spin" : ""} />
+                      </button>
+                    </div>
+
+                    <div className="setting-row lan-toggle-row">
+                      <div>
+                        <b>启用局域网只读访问</b>
+                        <small>
+                          {lanInfo?.cli_forced
+                            ? "当前由命令行 --lan 参数强制启动；关闭此开关后重启将恢复仅本机访问。"
+                            : lanInfo?.enabled && lanInfo.listener?.listening
+                              ? `已在私有局域网端口 ${lanInfo.listener.port} 实时监听，无需重启软件。`
+                              : "默认关闭，仅 127.0.0.1 本机可访问；开启后立即监听本机局域网网卡。"}
+                        </small>
+                      </div>
+                      <input
+                        type="checkbox"
+                        aria-label="启用局域网只读访问"
+                        checked={Boolean(lanInfo?.enabled)}
+                        disabled={lanBusy}
+                        onChange={(e) => toggleLanEnabled(e.target.checked)}
+                      />
+                    </div>
+
+                    {lanInfo?.listener?.error && (
+                      <div className="notice lan-error-notice" role="alert">
+                        {lanInfo.listener.error}
+                      </div>
+                    )}
+
+                    {lanInfo?.enabled && (
+                      <>
+                        <div className="lan-card">
+                          <div className="lan-card-head">
+                            <b>
+                              <Wifi size={15} />
+                              本机内网访问地址
+                            </b>
+                            <span
+                              className={`lan-state-pill ${
+                                lanInfo.listener?.listening ? "ok" : "warn"
+                              }`}
+                            >
+                              {lanInfo.listener?.listening
+                                ? `监听中 · 端口 ${lanInfo.listener.port}`
+                                : "未就绪"}
+                            </span>
+                          </div>
+                          {lanInfo.listener?.urls?.length ? (
+                            <div className="lan-url-list">
+                              {lanInfo.listener.urls.map((url, idx) => {
+                                const selected = idx === Math.min(selectedUrlIdx, lanInfo.listener.urls.length - 1);
+                                return (
+                                  <div
+                                    key={url}
+                                    className={`lan-url-row ${selected ? "selected" : ""}`}
+                                  >
+                                    <button
+                                      type="button"
+                                      className="lan-url-select"
+                                      onClick={() => setSelectedUrlIdx(idx)}
+                                      title="选中此内网地址用于生成配对二维码"
+                                    >
+                                      <code className="mono">{url}</code>
+                                      {lanInfo.listener.urls.length > 1 && selected && (
+                                        <span className="lan-url-tag">当前扫码</span>
+                                      )}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="button secondary lan-mini-btn"
+                                      onClick={() => copyText(url, "访问地址")}
+                                    >
+                                      <Copy size={13} />
+                                      复制
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <p className="muted">
+                              未检测到可用的私有局域网 IPv4（10.x / 172.16-31.x / 192.168.x），请确认电脑已接入 Wi-Fi 或路由器。
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="lan-card lan-pair-card">
+                          <div className="lan-card-head">
+                            <b>
+                              <QrCode size={15} />
+                              配对新设备（一次性短码 · 3 分钟有效）
+                            </b>
+                            <button
+                              type="button"
+                              className="button primary lan-mini-btn"
+                              disabled={lanBusy}
+                              onClick={issuePairCode}
+                            >
+                              {lanInfo.pair && pairRemainingSec > 0 ? "刷新配对码" : "生成配对码"}
+                            </button>
+                          </div>
+
+                          {lanInfo.pair && pairRemainingSec > 0 ? (
+                            <div className="lan-pair-body">
+                              {qrSvg && (
+                                <div className="lan-qr-box" aria-label="手机扫码配对二维码">
+                                  <svg
+                                    viewBox={`0 0 ${qrSvg.viewBox} ${qrSvg.viewBox}`}
+                                    shapeRendering="crispEdges"
+                                    role="img"
+                                    aria-label="局域网扫码配对二维码"
+                                  >
+                                    <rect width={qrSvg.viewBox} height={qrSvg.viewBox} fill="#ffffff" />
+                                    <path d={qrSvg.path} fill="#0f172a" />
+                                  </svg>
+                                  <small>手机扫码自动填码</small>
+                                </div>
+                              )}
+                              <div className="lan-pair-info">
+                                <span className="lan-code-label">6 位一次性配对码</span>
+                                <div className="lan-code-value mono" aria-live="polite">
+                                  {lanInfo.pair.formatted}
+                                </div>
+                                <div className="lan-code-meta">
+                                  <span>
+                                    剩余{" "}
+                                    <b className="mono">
+                                      {Math.floor(pairRemainingSec / 60)}:
+                                      {String(pairRemainingSec % 60).padStart(2, "0")}
+                                    </b>
+                                  </span>
+                                  <span>·</span>
+                                  <span>配对成功即焚</span>
+                                </div>
+                                <div className="lan-pair-actions">
+                                  <button
+                                    type="button"
+                                    className="button secondary lan-mini-btn"
+                                    onClick={() => copyText(lanInfo.pair!.code, "配对码")}
+                                  >
+                                    <Copy size={13} />
+                                    复制短码
+                                  </button>
+                                  {activePairUrl && (
+                                    <button
+                                      type="button"
+                                      className="button secondary lan-mini-btn"
+                                      onClick={() => copyText(activePairUrl, "扫码配对链接")}
+                                    >
+                                      <Copy size={13} />
+                                      复制直连链接
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          ) : (
+                            <p className="muted lan-pair-empty">
+                              点击右上角「生成配对码」，用手机相机扫描二维码或在手机浏览器打开上方地址并输入 6 位配对码即可完成绑定。
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="lan-card">
+                          <div className="lan-card-head">
+                            <b>
+                              <Smartphone size={15} />
+                              已配对设备（{lanInfo.devices?.length ?? 0}）
+                            </b>
+                            {(lanInfo.devices?.length ?? 0) > 0 && (
+                              <button
+                                type="button"
+                                className="button danger-ghost lan-mini-btn"
+                                disabled={lanBusy}
+                                onClick={revokeAllDevices}
+                              >
+                                <Trash2 size={13} />
+                                全部吊销
+                              </button>
+                            )}
+                          </div>
+                          {lanInfo.devices?.length ? (
+                            <div className="lan-device-list">
+                              {lanInfo.devices.map((dev) => {
+                                const editing = renamingId === dev.id;
+                                return (
+                                  <div key={dev.id} className="lan-device-row">
+                                    <div className="lan-device-main">
+                                      {editing ? (
+                                        <form
+                                          className="lan-rename-form"
+                                          onSubmit={(e) => {
+                                            e.preventDefault();
+                                            saveDeviceName(dev.id);
+                                          }}
+                                        >
+                                          <input
+                                            value={renamingText}
+                                            onChange={(e) => setRenamingText(e.target.value)}
+                                            maxLength={48}
+                                            autoFocus
+                                            aria-label="修改设备备注名"
+                                          />
+                                          <button
+                                            type="submit"
+                                            className="button primary lan-mini-btn"
+                                            disabled={lanBusy || !renamingText.trim()}
+                                          >
+                                            保存
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="button secondary lan-mini-btn"
+                                            onClick={() => setRenamingId(null)}
+                                          >
+                                            取消
+                                          </button>
+                                        </form>
+                                      ) : (
+                                        <div className="lan-device-title">
+                                          <b>{dev.name}</b>
+                                          <span className="lan-device-ip mono">{dev.last_ip || "内网"}</span>
+                                        </div>
+                                      )}
+                                      <small className="lan-device-meta">
+                                        最近活跃 {time(dev.last_seen_at)} · 有效期至 {time(dev.expires_at)}
+                                      </small>
+                                    </div>
+                                    {!editing && (
+                                      <div className="lan-device-actions">
+                                        <button
+                                          type="button"
+                                          className="button secondary lan-mini-btn"
+                                          disabled={lanBusy}
+                                          onClick={() => {
+                                            setRenamingId(dev.id);
+                                            setRenamingText(dev.name);
+                                          }}
+                                        >
+                                          改名
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="button danger-ghost lan-mini-btn"
+                                          disabled={lanBusy}
+                                          onClick={() => revokeDevice(dev.id, dev.name)}
+                                        >
+                                          踢出
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <p className="muted lan-pair-empty">
+                              还没有已记住的设备。配对成功后会在此展示设备型号与活跃时间，可随时单台踢出或全部吊销。
+                            </p>
+                          )}
+                        </div>
+                      </>
+                    )}
+
+                    <div className="notice">
+                      安全边界：仅接受私有局域网 IPv4 访问且完全只读，自动隐藏持仓股数、成本价、资产金额、券商凭据与所有设置/写接口；后端仅存设备令牌 SHA-256 哈希，连续输错 5 次配对码自动限流 5 分钟。
                     </div>
                   </>
                 )}
@@ -653,6 +1093,28 @@ export default function SettingsPanel({
                           {o.name}
                         </span>
                       ))}
+                    </div>
+                    <div className="setting-row">
+                      <div>
+                        <b>允许大市值强趋势未盈利标的评至「建议买入」</b>
+                        <small>
+                          默认关闭（PE≤0 亏损公司最高「继续持有」）。开启后，仅对净资产为正、高流动、趋势偏强且尾部波动可控的成长型未盈利标的放宽至「建议买入」，仍永不输出「强烈买入」。
+                        </small>
+                      </div>
+                      <input
+                        type="checkbox"
+                        aria-label="允许成长型未盈利标的评至建议买入"
+                        checked={Boolean(
+                          data.settings.rules?.allow_unprofitable_growth_buy,
+                        )}
+                        onChange={(e) =>
+                          patch(
+                            "rules",
+                            "allow_unprofitable_growth_buy",
+                            e.target.checked,
+                          )
+                        }
+                      />
                     </div>
                     <div className="setting-row">
                       <div>

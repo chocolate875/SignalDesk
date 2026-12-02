@@ -14,7 +14,7 @@ from .codex_bridge import CodexBridge
 from .events import EventEngine
 from .extended_hours import summarize_extended_hours
 from .factors import compute_academic_factors
-from .forecast import compute_forecast
+from .forecast import classify_unprofitable_profile, compute_forecast
 from .indicators import chart_rows, enrich, summarize
 from .instruments import ASIAN_REFERENCE_NAMES, classify_instrument, compute_fund_metrics
 from .macro import (
@@ -650,6 +650,8 @@ class Monitor:
             instrument.get("is_inverse"),
             research["valuation"].get("fresh"),
             research["valuation"].get("pe_ttm"),
+            research["valuation"].get("pb"),
+            research["valuation"].get("market_cap"),
             research["valuation"].get("dividend_yield_pct"),
             research["curve"].get("fresh"),
             research["curve"].get("as_of"),
@@ -657,6 +659,7 @@ class Monitor:
             research["curve"].get("ten_change_bp"),
             research.get("yield_gap_pp"),
             research.get("real_yield_gap_pp"),
+            self.settings.rules.allow_unprofitable_growth_buy,
         )
         if cached_fc is not None and cached_fc[0] == forecast_sig:
             forecast = cached_fc[1]
@@ -671,6 +674,7 @@ class Monitor:
                 factors=factors,
                 wave_trend=wave_trend,
                 macro=macro_data,
+                allow_unprofitable_growth_buy=self.settings.rules.allow_unprofitable_growth_buy,
             )
             with self.frame_lock:
                 self.forecast_cache[(mode, allocation.symbol)] = (forecast_sig, forecast)
@@ -822,6 +826,10 @@ class Monitor:
             plan_status, plan_tone = "未设计划价", "muted"
             plan_detail = "点击「编辑计划」设置失效价与目标价"
 
+        loss_profile = (
+            ((forecast or {}).get("rating") or {}).get("loss_profile")
+            or (classify_unprofitable_profile(summary, val, factors) if company_valuation else None)
+        )
         # Second pillar: 个股看估值利率，ETF/基金看回撤分位与波动率
         if is_fund:
             second_label = "杠杆波动" if is_leveraged else "回撤波动"
@@ -857,9 +865,14 @@ class Monitor:
                 val_status = "估值待更新"
                 val_tone = "muted"
                 val_detail = f"最近 PE {pe:.1f}x（超过4天未更新）" if pe is not None else "暂无有效券商估值"
-            elif pe is not None and pe <= 0:
-                val_status, val_tone = "盈利为负", "danger"
-                val_detail = f"PE {pe:.1f}x · 需复核亏损与现金流"
+            elif loss_profile is not None:
+                if loss_profile["tier"] == "growth_observing":
+                    second_label = "未盈利替代"
+                    val_status, val_tone = "未盈利·观察", "warning"
+                    val_detail = str(loss_profile["detail"])
+                else:
+                    val_status, val_tone = "盈利为负", "danger"
+                    val_detail = f"PE {pe:.1f}x · 需复核亏损与现金流"
             elif gap is not None and pe is not None and ey is not None:
                 val_tone = "positive" if gap >= 1.0 else ("warning" if gap < -1.0 else "neutral")
                 val_status = f"利差 {gap:+.2f}pp"
@@ -994,11 +1007,22 @@ class Monitor:
             action_meaning = type_label
             headline = inst.get("risk_notice") or "证券类型待确认，可查看行情与技术指标。"
             next_step = ""
-        elif company_valuation and val_fresh and pe is not None and pe <= 0:
-            action, tone, priority = "亏损警示", "danger", 3
-            action_meaning = "滚动市盈率 PE ≤ 0，说明公司当前处于亏损或估值异常，暂不建议盲目买入"
-            headline = f"滚动市盈率为负（PE {pe:.1f}x），公司当前盈利承压或估值异常，长期安全边际需重新确认。"
-            next_step = "复核最新财报与现金流状况，并确认当前失效价保护是否充足。"
+        elif company_valuation and loss_profile is not None:
+            if loss_profile["tier"] == "growth_observing":
+                action, tone, priority = "未盈利·观察", "warning", 5
+                action_meaning = (
+                    "公司尚未盈利（滚动 PE ≤ 0），但体量、流动性与趋势结构相对稳健，按替代估值口径审慎观察"
+                )
+                headline = (
+                    f"未盈利但趋势结构尚可（PE {pe:.1f}x 失效，已切替代估值口径）："
+                    f"{loss_profile['detail']}。"
+                )
+                next_step = "重点核对财报营收增速、经营现金流与增发稀释风险，严守止损防守位。"
+            else:
+                action, tone, priority = "亏损警示", "danger", 3
+                action_meaning = "滚动市盈率 PE ≤ 0 且叠加弱势结构、低流动性或高波动，存在较高基本面与回撤风险"
+                headline = f"滚动市盈率为负（PE {pe:.1f}x），公司当前盈利与趋势承压，长期安全边际需重新确认。"
+                next_step = "复核最新财报、现金跑道与亏损原因，并确认当前失效价保护是否充足。"
         elif not confirmed or not valid or score is None:
             action, tone, priority = "数据不足", "muted", 9
             action_meaning = "已确认日线样本不足 200 根或最新收盘待确认，暂无法给出强弱判断"
@@ -1476,6 +1500,7 @@ class Monitor:
             factors=prov_factors,
             wave_trend=prov_wave_trend,
             macro=macro_data,
+            allow_unprofitable_growth_buy=self.settings.rules.allow_unprofitable_growth_buy,
         )
         prov_verdict = self._build_verdict(
             allocation,
