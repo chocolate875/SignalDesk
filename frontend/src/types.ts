@@ -93,8 +93,12 @@ export type TugOfWarSummary = {
 export type AcademicFactors = {
   available: boolean;
   window_days: number;
+  yang_zhang_hv10_pct?: number | null;
   yang_zhang_hv20_pct: number | null;
   yang_zhang_hv60_pct: number | null;
+  vol_accel_ratio?: number | null;
+  vol_regime_shift?: boolean;
+  ret_5d_pct?: number | null;
   high_52w: number | null;
   low_52w?: number | null;
   high_52w_ratio: number | null;
@@ -348,6 +352,14 @@ export type LossProfile = {
   detail: string;
   caution: string;
 };
+export type CoolingOffInfo = {
+  active: boolean;
+  reasons: string[];
+  vol_accel_ratio: number | null;
+  vol_regime_shift: boolean;
+  max_drop_atr_3d: number | null;
+  macro_shock_code: string | null;
+};
 export type StockRating = {
   available: boolean;
   code: "strong_buy" | "buy" | "hold" | "reduce" | "sell" | "unavailable" | string;
@@ -360,6 +372,7 @@ export type StockRating = {
   factors: RatingFactor[];
   guardrails: string[];
   loss_profile?: LossProfile | null;
+  cooling_off?: CoolingOffInfo | null;
   disclaimer: string;
 };
 export type PriceLevels = {
@@ -599,6 +612,123 @@ export type LanStatus = {
   };
   preferred_port: number | null;
 };
+export type VixTermStructure = {
+  vix: number | null;
+  vix3m: number | null;
+  ratio: number | null;
+  spread: number | null;
+  state: "inverted" | "flat" | "contango" | "unavailable" | string;
+  label: string;
+  inverted: boolean;
+};
+export type CrossAssetItem = {
+  symbol: string;
+  ticker: string;
+  name: string;
+  role: string;
+  role_label: string;
+  available: boolean;
+  as_of: string | null;
+  close: number | null;
+  ret_1d_pct: number | null;
+  ret_5d_pct: number | null;
+  ret_20d_pct: number | null;
+  ret_60d_pct: number | null;
+  hv10_pct: number | null;
+  hv60_pct: number | null;
+  vol_accel_ratio: number | null;
+  vol_regime_shift: boolean;
+};
+export type CrossAssetCorrPair = {
+  key: string;
+  label: string;
+  corr_20d: number | null;
+  corr_60d: number | null;
+  delta: number | null;
+  spike: boolean;
+  hint: string;
+};
+export type CrossAssetAnchors = {
+  btc?: {
+    label: string;
+    ret_5d_pct: number | null;
+    ret_20d_pct: number | null;
+    vol_accel_ratio: number | null;
+    corr_spy_60d: number | null;
+    net_liquidity_dir: string;
+    note: string;
+  };
+  ai?: {
+    label: string;
+    ret_5d_pct: number | null;
+    ret_20d_pct: number | null;
+    rs_vs_spy_20d_pct: number | null;
+    vol_accel_ratio: number | null;
+    real_rate_21d_bp: number | null;
+    note: string;
+  };
+  gold?: {
+    label: string;
+    ret_5d_pct: number | null;
+    ret_20d_pct: number | null;
+    gld_spy_20d_pct: number | null;
+    gld_copx_20d_pct: number | null;
+    real_ten_year: number | null;
+    real_rate_linkage: string;
+    note: string;
+  };
+};
+export type CrossAssetShock = {
+  available: boolean;
+  as_of: string | null;
+  source: string;
+  shock: {
+    code:
+      | "liquidity_crunch"
+      | "risk_off_flight"
+      | "reflation_rate_shock"
+      | "crowded_unwind"
+      | "calm"
+      | "unavailable"
+      | string;
+    label: string;
+    tone: "positive" | "warning" | "danger" | "neutral" | "muted" | string;
+    summary: string;
+    action_hint: string;
+    triggers: string[];
+  };
+  absorption: {
+    ratio_20d: number | null;
+    ratio_60d: number | null;
+    delta: number | null;
+    fragile: boolean;
+    label: string;
+  };
+  correlations: CrossAssetCorrPair[];
+  anchors: CrossAssetAnchors;
+  items: CrossAssetItem[];
+};
+export type PortfolioRiskCluster = {
+  symbol_a: string;
+  symbol_b: string;
+  name_a: string;
+  name_b: string;
+  corr: number;
+};
+export type PortfolioRisk = {
+  available: boolean;
+  window_days: number;
+  symbol_count: number;
+  effective_factors: number | null;
+  concentration_ratio: number | null;
+  avg_pair_corr: number | null;
+  max_pair_corr: number | null;
+  level: "high" | "elevated" | "diversified" | "unavailable" | string;
+  label: string;
+  tone: "positive" | "warning" | "danger" | "neutral" | "muted" | string;
+  summary: string;
+  clusters: PortfolioRiskCluster[];
+};
 export type MacroRegime = {
   available: boolean;
   rule_version: string;
@@ -633,8 +763,10 @@ export type MacroRegime = {
     fresh: boolean;
     change_21d_bp: number | null;
   };
+  vix_term?: VixTermStructure;
   pillars: MacroPillar[];
   sectors?: MacroSectors;
+  cross_asset?: CrossAssetShock;
   disclaimer: string;
 };
 export type ThemeMode = "light" | "dark" | "system";
@@ -667,6 +799,7 @@ export type Dashboard = {
   curve: Stock["research"]["curve"];
   gold?: ComexGold;
   macro?: MacroRegime;
+  portfolio_risk?: PortfolioRisk;
   rules?: Record<string, number>;
   mode: string;
   status: string;

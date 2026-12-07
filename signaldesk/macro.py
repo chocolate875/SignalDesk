@@ -19,18 +19,19 @@ import numpy as np
 import pandas as pd
 
 from .calendar import NY
+from .factors import compute_yang_zhang_hv
 from .forecast import _contiguous_regular_tail
 from .indicators import finite
 from .research import nyfed_recession_prob_pct
 
-MACRO_RULE_VERSION = "macro-1.0.0"
+MACRO_RULE_VERSION = "macro-1.2.0"
 MACRO_DISCLAIMER = (
-    "宏观水位与市场大势仅刻画市场整体风险环境底色，不预测指数涨跌点位，不构成择时或投资建议；当前阶段仅展示，不自动干预个股评级。"
+    "宏观水位、板块轮动与跨资产冲击诊断仅刻画市场整体风险环境底色，不预测指数涨跌点位，不构成择时或投资建议。"
 )
 
 FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
 
-# 经 2026-11-23 实测验证免 Key 可用的 FRED 公开序列清单
+# 经实测验证免 Key 可用的 FRED 公开序列清单
 FRED_SERIES_IDS: tuple[str, ...] = (
     "WALCL",         # 联储总资产（百万美元，H.4.1 周三观测 / 周四 16:30 ET 发布）
     "WTREGEN",       # 财政部 TGA 一般账户（百万美元，H.4.1 周三观测 / 周四 16:30 ET 发布）
@@ -43,6 +44,7 @@ FRED_SERIES_IDS: tuple[str, ...] = (
     "BAMLH0A0HYM2",  # ICE BofA 美国高收益债 OAS（%，FRED 授权约近3年）
     "BAA10Y",        # Moody's Baa 企债 − 10Y 美债利差（%，40年完整历史）
     "VIXCLS",        # CBOE 波动率指数 VIX（日频，滞后1日）
+    "VXVCLS",        # CBOE 3 个月波动率指数 VIX3M（日频，与 VIX 构成波动率期限结构）
     "DTWEXBGS",      # 广义贸易加权美元指数（日频）
     "DFII10",        # 10 年期 TIPS 实际利率（%，日频）
     "T10Y3M",        # 10Y − 3M 美债利差（%，日频，用于核对近6个月倒挂解除状态）
@@ -56,6 +58,17 @@ MACRO_CORE_BENCHMARK_SYMBOLS: tuple[str, ...] = (
     "IWM.US",
     "HYG.US",
     "IEF.US",
+)
+
+# 跨大类黑天鹅冲击诊断只读基准 ETF（严格独立于用户自选池）
+MACRO_CROSS_ASSET_ETFS: tuple[dict[str, Any], ...] = (
+    {"symbol": "SPY.US", "name": "美股大盘", "role": "equity", "role_label": "风险锚", "in_matrix": True},
+    {"symbol": "SOXX.US", "name": "AI 算力链", "role": "ai", "role_label": "高久期成长", "in_matrix": True},
+    {"symbol": "IBIT.US", "name": "比特币 ETF", "role": "btc", "role_label": "高Beta流动性", "in_matrix": True},
+    {"symbol": "GLD.US", "name": "现货黄金", "role": "gold", "role_label": "避险/信用锚", "in_matrix": True},
+    {"symbol": "TLT.US", "name": "20年+美债", "role": "bond", "role_label": "利率/避险锚", "in_matrix": True},
+    {"symbol": "HYG.US", "name": "高收益信用", "role": "credit", "role_label": "信用风险锚", "in_matrix": True},
+    {"symbol": "COPX.US", "name": "铜矿周期", "role": "copper", "role_label": "工业周期锚", "in_matrix": False},
 )
 
 # 美股 11 大 GICS 一级行业 ETF + 半导体景气前瞻（core=True 计入 11 板块上涨广度）
@@ -91,7 +104,11 @@ REGIONAL_SECTOR_BENCHMARKS: dict[str, tuple[dict[str, str], ...]] = {
 
 MACRO_BENCHMARK_SYMBOLS: tuple[str, ...] = tuple(
     dict.fromkeys(
-        [*MACRO_CORE_BENCHMARK_SYMBOLS, *(item["symbol"] for item in MACRO_SECTOR_ETFS)]
+        [
+            *MACRO_CORE_BENCHMARK_SYMBOLS,
+            *(item["symbol"] for item in MACRO_SECTOR_ETFS),
+            *(item["symbol"] for item in MACRO_CROSS_ASSET_ETFS),
+        ]
     )
 )
 
@@ -558,6 +575,407 @@ def compute_sector_rotation(
     }
 
 
+def _frame_vol_accel(frame: pd.DataFrame | None) -> tuple[float | None, float | None, float | None]:
+    """基于 Yang-Zhang 波动率计算单只基准 ETF 的 (HV10, HV60, HV10/HV60) 严格因果加速比。"""
+    tail = _contiguous_regular_tail(frame)
+    if len(tail) < 12 or "open" not in tail.columns:
+        return None, None, None
+    opens = tail["open"].to_numpy(dtype=float)
+    highs = tail["high"].to_numpy(dtype=float)
+    lows = tail["low"].to_numpy(dtype=float)
+    closes = tail["close"].to_numpy(dtype=float)
+    hv10 = compute_yang_zhang_hv(opens, highs, lows, closes, 10)
+    hv60 = compute_yang_zhang_hv(opens, highs, lows, closes, 60)
+    ratio = round(hv10 / hv60, 2) if (hv10 is not None and hv60 is not None and hv60 > 0.5) else None
+    return hv10, hv60, ratio
+
+
+def _aligned_returns_matrix(
+    series_map: dict[str, tuple[list[str], list[float]]],
+    symbols: list[str],
+    window: int,
+) -> tuple[list[str], np.ndarray] | None:
+    """按共同交易日交集构造严格对齐的简单收益率矩阵（行=交易日，列=资产），绝不前向填充。"""
+    valid_syms = [s for s in symbols if s in series_map and len(series_map[s][1]) >= window + 1]
+    if len(valid_syms) < 2:
+        return None
+    common_dates: set[str] | None = None
+    maps: dict[str, dict[str, float]] = {}
+    for sym in valid_syms:
+        dates, closes = series_map[sym]
+        m = {d: c for d, c in zip(dates, closes) if c > 0 and math.isfinite(c)}
+        maps[sym] = m
+        common_dates = set(m.keys()) if common_dates is None else (common_dates & set(m.keys()))
+    if not common_dates or len(common_dates) < window + 1:
+        return None
+    ordered = sorted(common_dates)[-(window + 1) :]
+    mat = np.zeros((window, len(valid_syms)), dtype=float)
+    for col, sym in enumerate(valid_syms):
+        prices = np.array([maps[sym][d] for d in ordered], dtype=float)
+        rets = np.diff(prices) / prices[:-1]
+        if not np.isfinite(rets).all():
+            return None
+        mat[:, col] = rets
+    return valid_syms, mat
+
+
+def _pairwise_corr(
+    series_map: dict[str, tuple[list[str], list[float]]],
+    sym_a: str,
+    sym_b: str,
+    window: int,
+) -> float | None:
+    """计算两只跨资产基准在最近 window 个共同交易日内的皮尔逊相关系数。"""
+    aligned = _aligned_returns_matrix(series_map, [sym_a, sym_b], window)
+    if aligned is None:
+        return None
+    _, mat = aligned
+    if float(np.std(mat[:, 0])) <= 1e-12 or float(np.std(mat[:, 1])) <= 1e-12:
+        return None
+    corr = finite(float(np.corrcoef(mat[:, 0], mat[:, 1])[0, 1]))
+    return round(corr, 2) if corr is not None else None
+
+
+def _absorption_ratio(mat: np.ndarray, n_components: int = 2) -> float | None:
+    """计算 Kritzman et al. (2011) 主成分吸收率（标准化相关矩阵前 k 特征值占比）。"""
+    if mat.ndim != 2 or mat.shape[1] < 3 or mat.shape[0] < 10:
+        return None
+    stds = np.std(mat, axis=0, ddof=1)
+    if not np.all(stds > 1e-12):
+        return None
+    z = (mat - np.mean(mat, axis=0)) / stds
+    corr = np.corrcoef(z, rowvar=False)
+    if not np.isfinite(corr).all():
+        return None
+    eigvals = np.linalg.eigvalsh(corr)
+    eigvals = np.clip(eigvals, 0.0, None)
+    total = float(np.sum(eigvals))
+    if total <= 1e-12:
+        return None
+    k = min(n_components, len(eigvals))
+    ratio = float(np.sum(eigvals[-k:]) / total)
+    val = finite(ratio)
+    return round(val, 3) if val is not None else None
+
+
+def compute_cross_asset_shock(
+    benchmark_frames: dict[str, pd.DataFrame] | None,
+    *,
+    dxy: list[tuple[str, float, datetime]] | None = None,
+    vix_now: float | None = None,
+    vix_term_ratio: float | None = None,
+    real_21d_bp: float | None = None,
+    real_10y: float | None = None,
+    net_liq_dir: str | None = None,
+    credit_light: str = "unavailable",
+    rsp_spy_63d: float | None = None,
+) -> dict[str, Any]:
+    """基于跨大类资产（SPY/SOXX/IBIT/GLD/TLT/HYG/DXY）执行严格因果黑天鹅冲击诊断与相关性脆弱度监测。"""
+    bm = benchmark_frames or {}
+    series_map: dict[str, tuple[list[str], list[float]]] = {}
+    items: list[dict[str, Any]] = []
+    by_sym: dict[str, dict[str, Any]] = {}
+
+    for meta in MACRO_CROSS_ASSET_ETFS:
+        sym = str(meta["symbol"])
+        frame = bm.get(sym)
+        dates, closes = _extract_etf_close_map(frame)
+        series_map[sym] = (dates, closes)
+        available = len(closes) >= 2
+        ret_1d = _pct_return(closes, 1) if available else None
+        ret_5d = _pct_return(closes, 5) if available else None
+        ret_20d = _pct_return(closes, 20) if available else None
+        ret_60d = _pct_return(closes, 60) if available else None
+        hv10, hv60, vol_accel = _frame_vol_accel(frame)
+        regime_shift = bool(vol_accel is not None and vol_accel >= 1.6)
+        entry = {
+            "symbol": sym,
+            "ticker": sym.replace(".US", ""),
+            "name": str(meta["name"]),
+            "role": str(meta["role"]),
+            "role_label": str(meta["role_label"]),
+            "available": available,
+            "as_of": dates[-1] if dates else None,
+            "close": round(closes[-1], 2) if closes else None,
+            "ret_1d_pct": ret_1d,
+            "ret_5d_pct": ret_5d,
+            "ret_20d_pct": ret_20d,
+            "ret_60d_pct": ret_60d,
+            "hv10_pct": hv10,
+            "hv60_pct": hv60,
+            "vol_accel_ratio": vol_accel,
+            "vol_regime_shift": regime_shift,
+        }
+        by_sym[sym] = entry
+        if meta.get("in_matrix", True):
+            items.append(entry)
+
+    # 补充广义美元 DTWEXBGS 作为外汇流动性参照行
+    dxy_vals = [v for _, v, _ in (dxy or [])]
+    dxy_dates = [d for d, _, _ in (dxy or [])]
+    dxy_ret_5d = _pct_return(dxy_vals, 5) if len(dxy_vals) >= 6 else None
+    dxy_ret_20d = _pct_return(dxy_vals, 20) if len(dxy_vals) >= 21 else None
+    dxy_ret_60d = _pct_return(dxy_vals, 60) if len(dxy_vals) >= 61 else None
+    dxy_ret_1d = _pct_return(dxy_vals, 1) if len(dxy_vals) >= 2 else None
+    if dxy_vals:
+        items.append(
+            {
+                "symbol": "DTWEXBGS",
+                "ticker": "DXY*",
+                "name": "广义美元",
+                "role": "fx",
+                "role_label": "美元流动性锚",
+                "available": True,
+                "as_of": dxy_dates[-1],
+                "close": round(dxy_vals[-1], 2),
+                "ret_1d_pct": dxy_ret_1d,
+                "ret_5d_pct": dxy_ret_5d,
+                "ret_20d_pct": dxy_ret_20d,
+                "ret_60d_pct": dxy_ret_60d,
+                "hv10_pct": None,
+                "hv60_pct": None,
+                "vol_accel_ratio": None,
+                "vol_regime_shift": False,
+            }
+        )
+
+    # 1. 吸收率（Absorption Ratio，20日 vs 60日）评估跨资产是否坍缩为同涨同跌脆弱态
+    matrix_syms = ["SPY.US", "SOXX.US", "IBIT.US", "GLD.US", "TLT.US", "HYG.US"]
+    aligned_20 = _aligned_returns_matrix(series_map, matrix_syms, 20)
+    aligned_60 = _aligned_returns_matrix(series_map, matrix_syms, 60)
+    ar_20 = _absorption_ratio(aligned_20[1], n_components=2) if (aligned_20 and len(aligned_20[0]) >= 4) else None
+    ar_60 = _absorption_ratio(aligned_60[1], n_components=2) if (aligned_60 and len(aligned_60[0]) >= 4) else None
+    ar_delta = round(ar_20 - ar_60, 3) if (ar_20 is not None and ar_60 is not None) else None
+    fragile = bool(
+        (ar_20 is not None and ar_20 >= 0.80)
+        or (ar_delta is not None and ar_delta >= 0.12 and (ar_20 or 0.0) >= 0.72)
+    )
+
+    # 2. 四组关键跨资产 20日 vs 60日滚动相关性
+    pair_specs = (
+        ("SPY.US", "GLD.US", "美股 ↔ 黄金", "常态低相关；急升至高位常对应流动性同抛"),
+        ("SPY.US", "IBIT.US", "美股 ↔ 比特币", "衡量加密与美股风险偏好的共振紧密度"),
+        ("SPY.US", "TLT.US", "美股 ↔ 长债", "转正时意味着股债双杀（通胀/利率主导）"),
+        ("SOXX.US", "IBIT.US", "AI算力 ↔ 比特币", "高 Beta 流动性资产同源拥挤度"),
+    )
+    corr_pairs: list[dict[str, Any]] = []
+    for sa, sb, label, hint in pair_specs:
+        c20 = _pairwise_corr(series_map, sa, sb, 20)
+        c60 = _pairwise_corr(series_map, sa, sb, 60)
+        delta = round(c20 - c60, 2) if (c20 is not None and c60 is not None) else None
+        spike = bool(delta is not None and delta >= 0.25 and (c20 or 0.0) >= 0.55)
+        corr_pairs.append(
+            {
+                "key": f"{sa.replace('.US', '')}_{sb.replace('.US', '')}",
+                "label": label,
+                "corr_20d": c20,
+                "corr_60d": c60,
+                "delta": delta,
+                "spike": spike,
+                "hint": hint,
+            }
+        )
+
+    # 3. 三类高波动大类资产专属“叙事锚”
+    spy_item = by_sym["SPY.US"]
+    soxx_item = by_sym["SOXX.US"]
+    ibit_item = by_sym["IBIT.US"]
+    gld_item = by_sym["GLD.US"]
+    tlt_item = by_sym["TLT.US"]
+
+    soxx_spy_20 = _compute_ratio_change_nd(*series_map["SOXX.US"], *series_map["SPY.US"], 20)
+    gld_spy_20 = _compute_ratio_change_nd(*series_map["GLD.US"], *series_map["SPY.US"], 20)
+    gld_copx_20 = _compute_ratio_change_nd(*series_map["GLD.US"], *series_map["COPX.US"], 20)
+    spy_ibit_60 = next((p["corr_60d"] for p in corr_pairs if p["key"] == "SPY_IBIT"), None)
+
+    gold_20 = gld_item["ret_20d_pct"]
+    if gold_20 is not None and real_21d_bp is not None:
+        if real_21d_bp >= 15.0 and gold_20 >= 2.0:
+            gold_real_state = "央行/地缘溢价主导（逆实际利率走强，谨防高振幅回撤）"
+        elif real_21d_bp <= -15.0 and gold_20 >= 1.5:
+            gold_real_state = "实际利率下行共振利好黄金"
+        elif real_21d_bp >= 15.0 and gold_20 <= -1.5:
+            gold_real_state = "实际利率上行压制金价"
+        else:
+            gold_real_state = "与实际利率节奏温和匹配"
+    else:
+        gold_real_state = "等待黄金与 10Y TIPS 同步补齐"
+
+    anchors = {
+        "btc": {
+            "label": "比特币（IBIT）流动性晴雨表",
+            "ret_5d_pct": ibit_item["ret_5d_pct"],
+            "ret_20d_pct": ibit_item["ret_20d_pct"],
+            "vol_accel_ratio": ibit_item["vol_accel_ratio"],
+            "corr_spy_60d": spy_ibit_60,
+            "net_liquidity_dir": net_liq_dir or "待确认",
+            "note": (
+                "7×24 加密市场常领先美股高 Beta 风险偏好 1–3 日；周末大幅异动可作周一美股盘前温度计，绝不混入正式日线评分。"
+            ),
+        },
+        "ai": {
+            "label": "AI 算力链（SOXX）久期与景气锚",
+            "ret_5d_pct": soxx_item["ret_5d_pct"],
+            "ret_20d_pct": soxx_item["ret_20d_pct"],
+            "rs_vs_spy_20d_pct": soxx_spy_20["change_pct"] if soxx_spy_20["available"] else None,
+            "vol_accel_ratio": soxx_item["vol_accel_ratio"],
+            "real_rate_21d_bp": real_21d_bp,
+            "note": "长久期成长资产对 10Y TIPS 实际利率与大厂 CapEx 预期高度敏感，需叠加日夜拉锯与板块广度防拥挤踩踏。",
+        },
+        "gold": {
+            "label": "黄金（GLD）避险与信用锚",
+            "ret_5d_pct": gld_item["ret_5d_pct"],
+            "ret_20d_pct": gld_item["ret_20d_pct"],
+            "gld_spy_20d_pct": gld_spy_20["change_pct"] if gld_spy_20["available"] else None,
+            "gld_copx_20d_pct": gld_copx_20["change_pct"] if gld_copx_20["available"] else None,
+            "real_ten_year": real_10y,
+            "real_rate_linkage": gold_real_state,
+            "note": "结合金股比（GLD/SPY）看资金避险撤离，结合金铜比（GLD/COPX）区分衰退避险与再通胀滞胀。",
+        },
+    }
+
+    # 4. 跨资产黑天鹅冲击类型严格因果定性
+    spy_5, soxx_5, ibit_5, gld_5, tlt_5 = (
+        spy_item["ret_5d_pct"],
+        soxx_item["ret_5d_pct"],
+        ibit_item["ret_5d_pct"],
+        gld_item["ret_5d_pct"],
+        tlt_item["ret_5d_pct"],
+    )
+    spy_20, soxx_20, ibit_20, gld_20, tlt_20 = (
+        spy_item["ret_20d_pct"],
+        soxx_item["ret_20d_pct"],
+        ibit_item["ret_20d_pct"],
+        gld_item["ret_20d_pct"],
+        tlt_item["ret_20d_pct"],
+    )
+    stress_vol = bool(
+        (vix_now is not None and vix_now >= 22.0)
+        or (vix_term_ratio is not None and vix_term_ratio > 1.0)
+        or fragile
+    )
+    triggers: list[str] = []
+
+    available_core = sum(1 for s in ("SPY.US", "SOXX.US", "IBIT.US", "GLD.US", "TLT.US") if by_sym[s]["available"])
+
+    all_three_down_5d = (
+        spy_5 is not None and gld_5 is not None and ibit_5 is not None
+        and spy_5 <= -2.0 and gld_5 <= -1.5 and ibit_5 <= -3.0
+    )
+    all_three_down_20d = (
+        spy_20 is not None and gld_20 is not None and ibit_20 is not None
+        and spy_20 <= -4.0 and gld_20 <= -2.5 and ibit_20 <= -6.0 and stress_vol
+    )
+    flight_to_safety = (
+        gld_5 is not None and tlt_5 is not None
+        and ((gld_5 >= 1.5 and tlt_5 >= 1.0) or ((gld_20 or 0.0) >= 3.0 and (tlt_20 or 0.0) >= 2.0))
+        and (
+            (spy_5 is not None and spy_5 <= -1.5)
+            or (soxx_5 is not None and soxx_5 <= -3.0)
+            or (ibit_5 is not None and ibit_5 <= -4.0)
+        )
+    )
+    rate_shock = (
+        ((real_21d_bp is not None and real_21d_bp >= 20.0) or (tlt_5 is not None and tlt_5 <= -2.5) or (tlt_20 is not None and tlt_20 <= -4.5))
+        and (
+            (soxx_5 is not None and soxx_5 <= -3.0)
+            or (soxx_20 is not None and soxx_20 <= -5.0)
+            or (spy_5 is not None and spy_5 <= -2.0)
+        )
+        and (gld_5 is None or gld_5 <= 0.5)
+    )
+    crowded_unwind = (
+        (
+            (soxx_5 is not None and soxx_5 <= -5.0)
+            or (ibit_5 is not None and ibit_5 <= -7.0)
+            or (soxx_item["vol_regime_shift"] and (soxx_5 or 0.0) < -1.5)
+            or (ibit_item["vol_regime_shift"] and (ibit_5 or 0.0) < -2.0)
+        )
+        and credit_light != "red"
+        and (rsp_spy_63d is None or rsp_spy_63d > -2.5)
+    )
+
+    if available_core < 3:
+        shock_code, shock_label, shock_tone = "unavailable", "基准待补齐", "muted"
+        shock_summary = "正在补齐 SPY / SOXX / IBIT / GLD / TLT 跨资产基准日线，完成后自动诊断黑天鹅冲击类型。"
+        action_hint = "等待跨资产独立基准缓存补齐。"
+    elif all_three_down_5d or all_three_down_20d:
+        shock_code, shock_label, shock_tone = "liquidity_crunch", "全面流动性挤兑", "danger"
+        triggers.append(
+            f"股/币/金同步下挫（5日 SPY {spy_5:+.1f}% · IBIT {ibit_5:+.1f}% · GLD {gld_5:+.1f}%）"
+            if spy_5 is not None and ibit_5 is not None and gld_5 is not None
+            else "跨资产出现无差别同步抛售"
+        )
+        if vix_term_ratio is not None and vix_term_ratio > 1.0:
+            triggers.append(f"期权波动率期限倒挂（VIX/VIX3M {vix_term_ratio:.2f}）")
+        if fragile and ar_20 is not None:
+            triggers.append(f"跨资产吸收率升至 {ar_20 * 100:.0f}%（同涨同跌高脆弱态）")
+        shock_summary = "美股、比特币与黄金同步承压，典型指向机构被动去杠杆或保证金挤兑（连避险黄金亦遭抛售变现）。"
+        action_hint = "最高级别防守：暂停机械抄底与激进加仓，待 VIX 期限倒挂修复与黄金/美债企稳后再行复核。"
+    elif flight_to_safety:
+        shock_code, shock_label, shock_tone = "risk_off_flight", "避险 / 地缘或衰退冲击", "warning"
+        triggers.append(
+            f"黄金与长债同步走强（5日 GLD {gld_5:+.1f}% · TLT {tlt_5:+.1f}%），资金撤离高 Beta 风险资产"
+        )
+        shock_summary = "避险资产（黄金 + 长期美债）与高 Beta 风险资产明显背离，市场正在定价地缘冲突或增长放缓风险。"
+        action_hint = "紧盯 HYG/IEF 信用利差是否同步恶化；若未演变成长周期信用危机，优质标的待波动收窄再分批观察。"
+    elif rate_shock:
+        shock_code, shock_label, shock_tone = "reflation_rate_shock", "再通胀 / 利率杀估值", "warning"
+        if real_21d_bp is not None and real_21d_bp >= 20.0:
+            triggers.append(f"10Y TIPS 实际利率 21 日急升 {real_21d_bp:+.0f}bp")
+        if tlt_5 is not None and tlt_5 <= -2.5:
+            triggers.append(f"长债 TLT 5日跌 {tlt_5:+.1f}% 压制长久期资产估值")
+        shock_summary = "实际利率上行与美债抛售同步压制高久期 AI 科技与无息资产，核心矛盾在折现率抬升而非衰退。"
+        action_hint = "警惕高估值拥挤成长股杀估值风险，核对个股实际股债利差与自由现金流安全边际。"
+    elif crowded_unwind:
+        shock_code, shock_label, shock_tone = "crowded_unwind", "局部拥挤度踩踏 / 风格切换", "warning"
+        if soxx_5 is not None and soxx_5 <= -5.0:
+            triggers.append(f"AI 算力链 SOXX 5日急跌 {soxx_5:+.1f}%")
+        if ibit_5 is not None and ibit_5 <= -7.0:
+            triggers.append(f"比特币 ETF IBIT 5日急跌 {ibit_5:+.1f}%（关注是否向科技股外溢）")
+        if soxx_item["vol_regime_shift"]:
+            triggers.append(f"SOXX 短长波动率跃升（HV10/HV60 {soxx_item['vol_accel_ratio']:.2f}x）")
+        if ibit_item["vol_regime_shift"]:
+            triggers.append(f"IBIT 短长波动率跃升（HV10/HV60 {ibit_item['vol_accel_ratio']:.2f}x）")
+        shock_summary = "单一高 Beta 主线（AI 算力或加密资产）出现剧烈波动或去拥挤，但信用面与市场广度尚未失控。"
+        action_hint = "切勿与系统性崩盘混为一谈，但也应避开单日巨震接飞刀，优先用官方 Agent 核对基本面/CapEx 逻辑是否证伪。"
+    else:
+        shock_code, shock_label, shock_tone = "calm", "跨资产运行平稳", "positive"
+        if fragile and ar_20 is not None:
+            shock_tone = "warning"
+            triggers.append(f"跨资产 20 日吸收率偏高（{ar_20 * 100:.0f}%），市场脆弱度有所抬升")
+            shock_summary = "大类资产尚未触发明显黑天鹅踩踏，但跨资产相关性处于偏高区间，需防范突发消息引发共振。"
+            action_hint = "维持常规纪律，同时留意持仓是否过度集中在同一高 Beta 因子。"
+        else:
+            shock_summary = "美股、AI 算力链、比特币、黄金与美债各按自身基本面运行，未出现跨资产无差别挤兑信号。"
+            action_hint = "按个股趋势结构、点位赔率与个人计划纪律正常复核即可。"
+
+    as_of_list = [item["as_of"] for item in items if item.get("as_of")]
+    return {
+        "available": available_core >= 3,
+        "as_of": max(as_of_list) if as_of_list else None,
+        "source": "独立跨资产基准 ETF（SPY/SOXX/IBIT/GLD/TLT/HYG/COPX）+ FRED（绝不混入自选池）",
+        "shock": {
+            "code": shock_code,
+            "label": shock_label,
+            "tone": shock_tone,
+            "summary": shock_summary,
+            "action_hint": action_hint,
+            "triggers": triggers,
+        },
+        "absorption": {
+            "ratio_20d": ar_20,
+            "ratio_60d": ar_60,
+            "delta": ar_delta,
+            "fragile": fragile,
+            "label": "高脆弱共振" if fragile else ("常规分散" if ar_20 is not None else "待补齐"),
+        },
+        "correlations": corr_pairs,
+        "anchors": anchors,
+        "items": items,
+    }
+
+
 def compute_macro_regime(
     fred_bundle: dict | None,
     curve: dict | None,
@@ -584,6 +1002,7 @@ def compute_macro_regime(
     hy_oas = get_pub("BAMLH0A0HYM2")
     baa10y = get_pub("BAA10Y")
     vix = get_pub("VIXCLS")
+    vxv = get_pub("VXVCLS")
     dxy = get_pub("DTWEXBGS")
     dfii10 = get_pub("DFII10")
     t10y3m = get_pub("T10Y3M")
@@ -1126,12 +1545,38 @@ def compute_macro_regime(
         }
 
     # ================= ⑥ 波动与美元 =================
-    if vix or dxy:
+    vix_now: float | None = None
+    vxv_now: float | None = None
+    vix_term_ratio: float | None = None
+    vix_term_spread: float | None = None
+    vix_term_state = "unavailable"
+    vix_term_label = "待补齐"
+    vix_inverted = False
+    if vix or dxy or vxv:
         vix_date, vix_now, vix_rel = vix[-1] if vix else (None, None, None)
+        vxv_date, vxv_now, vxv_rel = vxv[-1] if vxv else (None, None, None)
         dxy_date, dxy_now, dxy_rel = dxy[-1] if dxy else (None, None, None)
         vix_pct = causal_percentile([v for _, v, _ in vix], lookback=2520, min_samples=500) if vix else None
         vix_prior = _lookup_prior_by_days(vix, 91) if vix else None
         vix_chg_13w = round(vix_now - vix_prior[1], 2) if (vix_now is not None and vix_prior) else None
+
+        # 波动率期限结构 VIX / VIX3M：按同日交集优先匹配，严禁跨日错配
+        if vix and vxv:
+            vxv_map = {d: val for d, val, _ in vxv if val > 0}
+            for d_v, val_v, _ in reversed(vix):
+                val_3m = vxv_map.get(d_v)
+                if val_3m is not None and val_3m > 0:
+                    vix_term_ratio = round(val_v / val_3m, 3)
+                    vix_term_spread = round(val_v - val_3m, 2)
+                    break
+        if vix_term_ratio is not None:
+            if vix_term_ratio > 1.0:
+                vix_inverted = True
+                vix_term_state, vix_term_label = "inverted", "恐慌倒挂"
+            elif vix_term_ratio >= 0.95:
+                vix_term_state, vix_term_label = "flat", "趋平警戒"
+            else:
+                vix_term_state, vix_term_label = "contango", "正常升水"
 
         dxy_prior = _lookup_prior_by_days(dxy, 91) if dxy else None
         dxy_chg_13w_pct = (
@@ -1147,29 +1592,38 @@ def compute_macro_regime(
             vrp_var = round(vix_now * vix_now - spy_hv20 * spy_hv20, 1)
             vrp_vol_diff = round(vix_now - spy_hv20, 1)
 
-        vf_as_of = vix_date or dxy_date
+        vf_as_of = vix_date or vxv_date or dxy_date
         vf_fresh = _fresh_within(vf_as_of, now, 10)
-        if (vix_now is not None and vix_now > 25.0) or (vrp_var is not None and vrp_var < 0.0):
+        if (
+            (vix_now is not None and vix_now > 25.0)
+            or (vrp_var is not None and vrp_var < 0.0)
+            or vix_inverted
+        ):
             vf_light = "red"
-            if vix_now is not None and vix_now > 25.0 and vrp_var is not None and vrp_var < 0.0:
+            if vix_inverted and vix_term_ratio is not None:
+                vf_summary = f"波动率期限结构倒挂（VIX/VIX3M {vix_term_ratio:.2f} > 1.0），近月恐慌挤兑显著升温，警惕黑天鹅踩踏。"
+            elif vix_now is not None and vix_now > 25.0 and vrp_var is not None and vrp_var < 0.0:
                 vf_summary = f"VIX 升至 {vix_now:.1f}（> 25）且方差溢价转负（VRP {vrp_var:+.0f}），市场处于高波动冲击态。"
             elif vix_now is not None and vix_now > 25.0:
                 vf_summary = f"VIX 升至 {vix_now:.1f}（高于 25 警戒线），避险情绪升温、组合回撤风险加大。"
             else:
                 vf_summary = f"实际波动超过隐含波动（VRP {vrp_var:+.0f} < 0），市场短期波动冲击偏剧烈。"
-        elif (dxy_chg_13w_pct is not None and dxy_chg_13w_pct >= 5.0) or (
-            vix_now is not None and vix_now >= 20.0
+        elif (
+            (dxy_chg_13w_pct is not None and dxy_chg_13w_pct >= 5.0)
+            or (vix_now is not None and vix_now >= 20.0)
+            or vix_term_state == "flat"
         ):
             vf_light = "yellow"
-            vf_summary = (
-                f"广义美元 13 周急涨 {dxy_chg_13w_pct:+.1f}%（≥ +5%），对全球美元流动性构成边际收紧压力。"
-                if (dxy_chg_13w_pct is not None and dxy_chg_13w_pct >= 5.0)
-                else f"VIX 处于 {vix_now:.1f}（20–25 偏高区间），市场波动率有所抬升。"
-            )
+            if vix_term_state == "flat" and vix_term_ratio is not None:
+                vf_summary = f"波动率期限结构趋平（VIX/VIX3M {vix_term_ratio:.2f}），近月避险溢价抬升，留意突发波动。"
+            elif dxy_chg_13w_pct is not None and dxy_chg_13w_pct >= 5.0:
+                vf_summary = f"广义美元 13 周急涨 {dxy_chg_13w_pct:+.1f}%（≥ +5%），对全球美元流动性构成边际收紧压力。"
+            else:
+                vf_summary = f"VIX 处于 {vix_now:.1f}（20–25 偏高区间），市场波动率有所抬升。"
         else:
             vf_light = "green"
             vf_summary = (
-                f"VIX 为 {vix_now:.1f}（< 20）且美元走势温和，波动与汇率环境平稳。"
+                f"VIX 为 {vix_now:.1f}（< 20，期限{vix_term_label}）且美元走势温和，波动与汇率环境平稳。"
                 if vix_now is not None
                 else "美元指数变动温和，汇率压力偏低。"
             )
@@ -1184,18 +1638,30 @@ def compute_macro_regime(
             "percentile_10y": vix_pct,
             "direction_13w": vf_dir,
             "change_13w_text": (
-                f"美元13周 {dxy_chg_13w_pct:+.1f}%"
-                if dxy_chg_13w_pct is not None
-                else (f"VIX 13周 {vix_chg_13w:+.1f}" if vix_chg_13w is not None else "待补")
+                f"VIX/3M {vix_term_ratio:.2f}（{vix_term_label}）"
+                if vix_term_ratio is not None
+                else (
+                    f"美元13周 {dxy_chg_13w_pct:+.1f}%"
+                    if dxy_chg_13w_pct is not None
+                    else (f"VIX 13周 {vix_chg_13w:+.1f}" if vix_chg_13w is not None else "待补")
+                )
             ),
             "as_of": vf_as_of,
-            "released_at": (vix_rel or dxy_rel).isoformat() if (vix_rel or dxy_rel) else None,
-            "source": "合成数据" if demo else "FRED VIXCLS + DTWEXBGS",
+            "released_at": (vix_rel or vxv_rel or dxy_rel).isoformat() if (vix_rel or vxv_rel or dxy_rel) else None,
+            "source": "合成数据" if demo else "FRED VIXCLS + VXVCLS + DTWEXBGS",
             "fresh": vf_fresh,
-            "caveat": "VRP ≈ VIX² − (SPY 20日年化波动)²，转负说明实际波动已击穿期权隐含预期（Bollerslev et al. 2009）。",
+            "caveat": "VRP ≈ VIX² − (SPY HV20)² 转负说明实际波动击穿期权预期；VIX/VIX3M > 1.0 为近月期权恐慌倒挂信号。",
             "summary": vf_summary,
             "details": [
                 {"label": "CBOE VIX 恐慌指数", "value": f"{vix_now:.2f}（{vix_date}）" if vix_now is not None else "—"},
+                {
+                    "label": "期限结构 VIX / VIX3M",
+                    "value": (
+                        f"{vix_term_ratio:.2f} · {vix_term_label}（VIX3M {vxv_now:.2f}）"
+                        if vix_term_ratio is not None and vxv_now is not None
+                        else "待补齐"
+                    ),
+                },
                 {"label": "SPY 20日年化波动 HV20", "value": f"{spy_hv20:.1f}%" if spy_hv20 is not None else "—"},
                 {
                     "label": "方差溢价 VRP（VIX²−HV20²）",
@@ -1222,10 +1688,22 @@ def compute_macro_regime(
             "released_at": None,
             "source": "FRED",
             "fresh": False,
-            "caveat": "VIX 恐慌指数、方差风险溢价与广义美元指数。",
+            "caveat": "VIX 恐慌指数、期限结构 VIX/VIX3M、方差风险溢价与广义美元指数。",
             "summary": "尚未获取到已发布的 VIX 与美元指数数据。",
             "details": [],
         }
+
+    cross_asset = compute_cross_asset_shock(
+        bm,
+        dxy=dxy,
+        vix_now=vix_now,
+        vix_term_ratio=vix_term_ratio,
+        real_21d_bp=real_21d_bp,
+        real_10y=real_10y,
+        net_liq_dir=p1.get("direction_13w"),
+        credit_light=p3["light"],
+        rsp_spy_63d=rsp_spy["change_63d_pct"] if rsp_spy["available"] else None,
+    )
 
     pillars = [p1, p2, p3, p4, p5, p6]
     available_count = sum(1 for p in pillars if p["light"] != "unavailable")
@@ -1289,6 +1767,19 @@ def compute_macro_regime(
         alerts.append(
             f"大盘虽在年线上方，但仅 {sec_breadth['above_ma50_count']}/{sec_breadth['ma50_ready_count']} 个标普一级板块站上 MA50，呈现窄幅抱团背离。"
         )
+    if vix_inverted and vix_term_ratio is not None:
+        alerts.append(
+            f"波动率期限结构倒挂（VIX/VIX3M {vix_term_ratio:.2f} > 1.0），期权市场近月避险溢价剧升，防范短期恐慌踩踏。"
+        )
+    shock_info = cross_asset["shock"]
+    if shock_info["code"] == "liquidity_crunch":
+        alerts.append(
+            f"跨资产触发「{shock_info['label']}」红灯：{shock_info['summary']}"
+        )
+    elif cross_asset["absorption"]["fragile"] and cross_asset["absorption"]["ratio_20d"] is not None:
+        alerts.append(
+            f"跨资产 20 日吸收率升至 {cross_asset['absorption']['ratio_20d'] * 100:.0f}%，大类资产趋于同涨同跌，市场脆弱度偏高。"
+        )
 
     latest_dates = [p["as_of"] for p in pillars if p.get("as_of")]
     as_of = max(latest_dates) if latest_dates else None
@@ -1327,8 +1818,18 @@ def compute_macro_regime(
             "fresh": real_10y_fresh,
             "change_21d_bp": real_21d_bp,
         },
+        "vix_term": {
+            "vix": vix_now,
+            "vix3m": vxv_now,
+            "ratio": vix_term_ratio,
+            "spread": vix_term_spread,
+            "state": vix_term_state,
+            "label": vix_term_label,
+            "inverted": vix_inverted,
+        },
         "pillars": pillars,
         "sectors": sectors,
+        "cross_asset": cross_asset,
         "disclaimer": MACRO_DISCLAIMER,
     }
 
@@ -1372,6 +1873,8 @@ def demo_fred_bundle(now: datetime) -> dict:
 
     vix_vals = np.clip(18.5 + np.sin(np.linspace(0, 18, d_len)) * 6.0 + rng.normal(0, 1.2, d_len), 11.0, 48.0)
     vix_vals[-25:] = np.linspace(17.8, 16.4, 25)
+    vxv_vals = np.clip(vix_vals + 2.3 + np.cos(np.linspace(0, 14, d_len)) * 0.6, 13.0, 45.0)
+    vxv_vals[-25:] = np.linspace(19.9, 19.1, 25)
     dxy_vals = 108.0 + np.linspace(0, 11.0, d_len) + np.sin(np.linspace(0, 8, d_len)) * 4.0
     dxy_vals[-65:] = np.linspace(118.2, 119.1, 65)
     dfii_vals = np.clip(1.4 + np.linspace(0, 0.65, d_len) + np.sin(np.linspace(0, 7, d_len)) * 0.45, -0.8, 3.2)
@@ -1394,6 +1897,7 @@ def demo_fred_bundle(now: datetime) -> dict:
             "BAMLH0A0HYM2": [[d, round(float(v), 2)] for d, v in zip(days_str[-len(hy_vals):], hy_vals)],
             "BAA10Y": [[d, round(float(v), 2)] for d, v in zip(days_str, baa_vals)],
             "VIXCLS": [[d, round(float(v), 2)] for d, v in zip(days_str, vix_vals)],
+            "VXVCLS": [[d, round(float(v), 2)] for d, v in zip(days_str, vxv_vals)],
             "DTWEXBGS": [[d, round(float(v), 3)] for d, v in zip(days_str, dxy_vals)],
             "DFII10": [[d, round(float(v), 2)] for d, v in zip(days_str, dfii_vals)],
             "T10Y3M": [[d, round(float(v), 2)] for d, v in zip(days_str, t10y3m_vals)],

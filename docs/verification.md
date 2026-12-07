@@ -1,5 +1,17 @@
 # 版本验收记录
 
+## 2026-12-07 阶段 1.5（`v1.1.5` / `macro-1.2.0`）：跨资产黑天鹅冲击诊断、波动率期限与状态切换、防接飞刀冷静期与组合隐形同源风险
+
+- **后端因果引擎与白名单脱敏升级**
+  - **跨资产共振雷达与 VIX 期限结构（[macro.py](../signaldesk/macro.py)、[demo.py](../signaldesk/demo.py)）**：`MACRO_RULE_VERSION` 升至 `macro-1.2.0`；FRED 序列扩至 15 条，新增 `VXVCLS`（`VIX3M`）并在第 ⑥ 项「波动与美元」接入 `VIX / VIX3M` 期权期限结构（`> 1.0` 倒挂红灯与警报、`>= 0.95` 趋平黄灯）；独立基准分区 `macro-live-fwd-v3` 扩展 `IBIT.US`、`TLT.US`、`GLD.US`、`COPX.US`（严禁混入自选池）；实现 `compute_cross_asset_shock()`（严格按共同交易日交集对齐，计算 1/5/20/60 日联动矩阵、Kritzman 20/60 日主成分吸收率 Absorption Ratio、4 组滚动相关性突变、BTC/AI/黄金专属叙事锚及 4 类黑天鹅冲击指纹定性）。
+  - **波动率跃升、防接飞刀冷静期与组合同源风险（[factors.py](../signaldesk/factors.py)、[forecast.py](../signaldesk/forecast.py)、[service.py](../signaldesk/service.py)）**：`compute_academic_factors()` 新增 `yang_zhang_hv10_pct`、`vol_accel_ratio`（`HV10/HV60`）与 `vol_regime_shift`（`>= 1.6`）；新增 `compute_portfolio_correlation_risk()` 基于 60 日前复权收益率相关性矩阵特征值测算有效独立风险因子数 $N_{\text{eff}}$ 与高相关聚簇配对（零股数/成本隐私输入）；`compute_forecast()` 新增极端波动 `cooling_off` 冷静期护栏（近 3 日单日暴跌 `>= 3.0×前日ATR14` 且未反包、`vol_regime_shift` 叠加 5 日跌 `<= -4%` 或全市场 `liquidity_crunch` 时仅封顶评级 `hold` 并追加护栏说明，绝不篡改客观 `score` 与参考买卖价位），左栏同步透出 `巨震冷静` 行动标签。
+  - **定量触发 + 官方 Agent 归因分工（[security.py](../signaldesk/security.py)、[agent_bridge.py](../signaldesk/agent_bridge.py)）**：`safe_snapshot()` 白名单透传脱敏后的 `vix_term`、`cross_asset`、`vol_accel_ratio` 与 `cooling_off`；`build_analysis_prompt()` 增加引导 Antigravity ACP / Codex exec 聚焦辨析「一次性流动性/情绪错杀 vs 破坏盈利/CapEx/货币信用假设的范式拐点」的归因提示，纯手动触发与零隐私边界不变。
+- **前端界面升级**
+  - [MacroRegimePanel.tsx](../frontend/src/MacroRegimePanel.tsx) 新增第 3 页签「跨资产冲击与共振」（顶栏危机态自动警示、冲击定性双卡、吸收率进度条与 `VIX/VIX3M` 3 格、跨资产联动矩阵可横滑表、4 组相关性突变卡、BTC/AI/黄金三列叙事锚、组合隐形同源风险卡与聚簇标的点击跳转）并完善「口径与学术依据」第三节；[StockInspector.tsx](../frontend/src/StockInspector.tsx) 新增「防接飞刀冷静期生效」警示条（附一键切至「AI 复核」归因按钮）与波动跃升角标；[WatchlistRail.tsx](../frontend/src/WatchlistRail.tsx) 补齐「巨震冷静」标签图例。
+- **自动化门禁与四视口浏览器实测（含实测缺陷即修即验）**
+  - 新增 VIX 期限结构倒挂/趋平、4 类跨资产冲击定性、吸收率、`HV10/HV60` 跃升、组合高同源 vs 独立分散、单日 `3×ATR` / 短波急跌 / 流动性挤兑冷静期（并同步修正单日暴跌 ATR 取暴跌前一日基线的因果细节）及 Agent 脱敏归因专项单测；全量门禁全部通过：`ruff check signaldesk tests` 0 告警、CSS 最小字号审计 **`366` 处全达标（`min=12.0px, bad=0`）**、前端 `tsc -b && vite build` 零错误构建、全量 `pytest -q` **156 passed**。
+  - 在隔离演示目录启动无界面服务，使用浏览器实测 **`1440×810`、`1280×720` 桌面 16:9** 与 **`390×844`、`360×640` 手机竖屏** 四种视口：首轮实测捕获 `.wt-modal-tabs` 在高受限视口下因缺少 `flex-shrink: 0` 出现垂直压缩裁切（`1280×720` 为 `22.30px`、`390×844` 为 `15.38px`），立即为 `.wt-modal-tabs` 补齐 `flex-shrink: 0; overflow-y: hidden;` 及 `.macro-modal-body` `flex: 1 1 auto; min-height: 0;` 后重建复核：`1280×720` 恢复 `49.80px`、`390×844` 恢复 `47.80px`，4 个页签按钮稳定 `38.80px` 无任何裁切，四视口零横向溢出，表格容器横滑顺畅，全程 **Console errors = 0、Page errors = 0、HTTP >= 400 = 0**。
+
 ## 2026-12-02 阶段 1（`v1.1.0`）：手机竖屏适配、设置页局域网配对记忆、亏损分层估值、11 大 GICS 板块热力与三市场标签统一
 
 - **后端与安全架构升级**

@@ -148,8 +148,12 @@ def compute_academic_factors(
     empty: dict[str, Any] = {
         "available": False,
         "window_days": 0,
+        "yang_zhang_hv10_pct": None,
         "yang_zhang_hv20_pct": None,
         "yang_zhang_hv60_pct": None,
+        "vol_accel_ratio": None,
+        "vol_regime_shift": False,
+        "ret_5d_pct": None,
         "high_52w": None,
         "low_52w": None,
         "high_52w_ratio": None,
@@ -191,9 +195,21 @@ def compute_academic_factors(
     if close_now is None or close_now <= 0:
         return empty
 
-    # 1. Yang-Zhang 无偏波动率
+    # 1. Yang-Zhang 无偏波动率与短长波动率加速比（HV10 / HV60 状态切换监测）
+    yz10 = compute_yang_zhang_hv(opens, highs, lows, closes, 10) if opens is not None else None
     yz20 = compute_yang_zhang_hv(opens, highs, lows, closes, 20) if opens is not None else None
     yz60 = compute_yang_zhang_hv(opens, highs, lows, closes, 60) if opens is not None else None
+    vol_accel_ratio = (
+        round(yz10 / yz60, 2)
+        if (yz10 is not None and yz60 is not None and yz60 > 0.5)
+        else None
+    )
+    vol_regime_shift = bool(vol_accel_ratio is not None and vol_accel_ratio >= 1.6)
+    ret_5d_pct = (
+        round((closes[-1] / closes[-6] - 1.0) * 100.0, 2)
+        if len(closes) >= 6 and closes[-6] > 0
+        else None
+    )
 
     # 2. 全标的统一 52 周高点锚定（George & Hwang 2004）
     win_52w = tail.tail(252)
@@ -395,8 +411,12 @@ def compute_academic_factors(
     return {
         "available": True,
         "window_days": min(len(tail), 252),
+        "yang_zhang_hv10_pct": yz10,
         "yang_zhang_hv20_pct": yz20,
         "yang_zhang_hv60_pct": yz60,
+        "vol_accel_ratio": vol_accel_ratio,
+        "vol_regime_shift": vol_regime_shift,
+        "ret_5d_pct": ret_5d_pct,
         "high_52w": high_52w,
         "low_52w": low_52w,
         "high_52w_ratio": high_52w_ratio,
@@ -424,4 +444,142 @@ def compute_academic_factors(
         "turnover_rate_pct": turnover_rate_pct,
         "market_cap": market_cap,
         "high_turnover_flag": high_turnover_flag,
+    }
+
+
+def compute_portfolio_correlation_risk(
+    frames_by_symbol: dict[str, pd.DataFrame | None],
+    names_by_symbol: dict[str, str] | None = None,
+    *,
+    window: int = 60,
+    min_overlap: int = 35,
+    high_corr_threshold: float = 0.72,
+    max_symbols: int = 24,
+) -> dict[str, Any]:
+    """基于近 60 个交易日收益率相关性矩阵测算组合/观察池的隐形同源风险（去伪分散）。
+
+    严格零隐私边界：仅使用证券代码、名称与前复权日线收盘价，绝不读取股数、成本价或持仓金额。
+    """
+    names = names_by_symbol or {}
+    empty: dict[str, Any] = {
+        "available": False,
+        "window_days": window,
+        "symbol_count": 0,
+        "effective_factors": None,
+        "concentration_ratio": None,
+        "avg_pair_corr": None,
+        "max_pair_corr": None,
+        "level": "unavailable",
+        "label": "样本待补齐",
+        "tone": "muted",
+        "summary": "至少需要 3 只具备 60 日有效前复权日线的标的才可评估组合同源相关性。",
+        "clusters": [],
+    }
+    ret_series: dict[str, dict[Any, float]] = {}
+    ordered_syms: list[str] = []
+    for sym, frame in frames_by_symbol.items():
+        if len(ordered_syms) >= max_symbols:
+            break
+        tail = _contiguous_regular_tail(frame)
+        if len(tail) < min_overlap + 1:
+            continue
+        tail_win = tail.tail(window + 1)
+        dates = _trading_dates_series(tail_win)
+        if dates is None or len(dates) < min_overlap + 1:
+            continue
+        closes = tail_win["close"].to_numpy(dtype=float)
+        rets = np.diff(closes) / closes[:-1]
+        d_arr = dates.iloc[1:].to_numpy()
+        series_map = {
+            d: float(r)
+            for d, r in zip(d_arr, rets)
+            if math.isfinite(float(r))
+        }
+        if len(series_map) >= min_overlap:
+            ret_series[sym] = series_map
+            ordered_syms.append(sym)
+
+    n = len(ordered_syms)
+    if n < 3:
+        return empty
+
+    corr_mat = np.eye(n, dtype=float)
+    pair_corrs: list[float] = []
+    clusters: list[dict[str, Any]] = []
+    for i in range(n):
+        sa = ordered_syms[i]
+        ma = ret_series[sa]
+        for j in range(i + 1, n):
+            sb = ordered_syms[j]
+            mb = ret_series[sb]
+            common = sorted(set(ma.keys()) & set(mb.keys()))
+            if len(common) < min_overlap:
+                continue
+            xa = np.array([ma[d] for d in common[-window:]], dtype=float)
+            xb = np.array([mb[d] for d in common[-window:]], dtype=float)
+            if float(np.std(xa)) <= 1e-12 or float(np.std(xb)) <= 1e-12:
+                continue
+            c = finite(float(np.corrcoef(xa, xb)[0, 1]))
+            if c is None:
+                continue
+            c = float(np.clip(c, -1.0, 1.0))
+            corr_mat[i, j] = corr_mat[j, i] = c
+            pair_corrs.append(c)
+            if c >= high_corr_threshold:
+                clusters.append(
+                    {
+                        "symbol_a": sa,
+                        "symbol_b": sb,
+                        "name_a": names.get(sa, sa),
+                        "name_b": names.get(sb, sb),
+                        "corr": round(c, 2),
+                    }
+                )
+
+    if not pair_corrs:
+        return empty
+
+    eigvals = np.linalg.eigvalsh(corr_mat)
+    eigvals = np.clip(eigvals, 0.0, None)
+    sum_l = float(np.sum(eigvals))
+    sum_l2 = float(np.sum(eigvals * eigvals))
+    eff_factors = round((sum_l * sum_l) / sum_l2, 2) if sum_l2 > 1e-12 else None
+    conc_ratio = round(max(0.0, min(1.0, 1.0 - (eff_factors / n))), 3) if eff_factors is not None else None
+    avg_corr = round(float(np.mean(pair_corrs)), 2)
+    max_corr = round(float(np.max(pair_corrs)), 2)
+    clusters.sort(key=lambda item: item["corr"], reverse=True)
+    top_clusters = clusters[:6]
+
+    if (eff_factors is not None and eff_factors <= max(2.2, n * 0.35)) or avg_corr >= 0.55:
+        level, label, tone = "high", "高度同源聚簇", "danger"
+        summary = (
+            f"纳入 {n} 只标的，但有效独立风险因子仅 {eff_factors:.1f} 个（平均相关 {avg_corr:.2f}），"
+            "黑天鹅下存在明显同涨同跌隐形集中风险。"
+        )
+    elif (eff_factors is not None and eff_factors <= n * 0.55) or avg_corr >= 0.38 or len(top_clusters) >= 3:
+        level, label, tone = "elevated", "联动偏高", "warning"
+        summary = (
+            f"纳入 {n} 只标的，有效独立风险因子约 {eff_factors:.1f} 个（平均相关 {avg_corr:.2f}），"
+            f"发现 {len(clusters)} 组高相关配对（≥ {high_corr_threshold:.2f}），注意同类高 Beta 仓位叠加。"
+        )
+    else:
+        level, label, tone = "diversified", "跨因子较分散", "positive"
+        summary = (
+            f"纳入 {n} 只标的，有效独立风险因子约 {eff_factors:.1f} 个（平均相关 {avg_corr:.2f}），"
+            "跨标的分散度较好。"
+        )
+
+    return {
+        "available": True,
+        "window_days": window,
+        "symbol_count": n,
+        "effective_factors": eff_factors,
+        "concentration_ratio": conc_ratio,
+        "avg_pair_corr": avg_corr,
+        "max_pair_corr": max_corr,
+        "level": level,
+        "label": label,
+        "tone": tone,
+        "summary": summary,
+        "clusters": top_clusters,
     }

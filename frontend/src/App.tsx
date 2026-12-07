@@ -1898,6 +1898,11 @@ export default function App() {
         <MacroRegimeModal
           macro={data?.macro}
           stocks={data?.stocks ?? []}
+          portfolioRisk={data?.portfolio_risk}
+          onSelectSymbol={(sym) => {
+            handleSelectSymbol(sym);
+            setMacroOpen(false);
+          }}
           onClose={() => setMacroOpen(false)}
         />
       )}

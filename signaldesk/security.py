@@ -251,6 +251,16 @@ def safe_snapshot(
                     if rating.get("loss_profile")
                     else {}
                 ),
+                **(
+                    {
+                        "cooling_off": {
+                            k: (rating.get("cooling_off") or {}).get(k)
+                            for k in ("active", "reasons", "vol_accel_ratio", "vol_regime_shift", "max_drop_atr_3d", "macro_shock_code")
+                        }
+                    }
+                    if rating.get("cooling_off")
+                    else {}
+                ),
             },
             "levels": {
                 k: levels.get(k)
@@ -314,8 +324,12 @@ def safe_snapshot(
             for k in (
                 "available",
                 "window_days",
+                "yang_zhang_hv10_pct",
                 "yang_zhang_hv20_pct",
                 "yang_zhang_hv60_pct",
+                "vol_accel_ratio",
+                "vol_regime_shift",
+                "ret_5d_pct",
                 "high_52w",
                 "high_52w_ratio",
                 "drawdown_52w_pct",
@@ -436,6 +450,14 @@ def safe_snapshot(
                     k: (macro.get("real_rate") or {}).get(k)
                     for k in ("ten_year_real", "as_of", "fresh", "change_21d_bp")
                 },
+                "vix_term": (
+                    {
+                        k: (macro.get("vix_term") or {}).get(k)
+                        for k in ("vix", "vix3m", "ratio", "spread", "state", "label", "inverted")
+                    }
+                    if macro.get("vix_term")
+                    else {}
+                ),
                 "pillars": [
                     {
                         k: p.get(k)
@@ -470,6 +492,21 @@ def safe_snapshot(
                         ],
                     }
                     if macro.get("sectors")
+                    else {}
+                ),
+                "cross_asset": (
+                    {
+                        "available": bool((macro.get("cross_asset") or {}).get("available")),
+                        "as_of": (macro.get("cross_asset") or {}).get("as_of"),
+                        "shock": (macro.get("cross_asset") or {}).get("shock"),
+                        "absorption": (macro.get("cross_asset") or {}).get("absorption"),
+                        "anchors": (macro.get("cross_asset") or {}).get("anchors"),
+                        "correlations": [
+                            {k: item.get(k) for k in ("label", "corr_20d", "corr_60d", "delta", "spike")}
+                            for item in ((macro.get("cross_asset") or {}).get("correlations") or [])
+                        ],
+                    }
+                    if macro.get("cross_asset")
                     else {}
                 ),
             }

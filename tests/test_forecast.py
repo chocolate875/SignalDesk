@@ -343,3 +343,94 @@ def test_unprofitable_tiered_valuation_and_growth_switch():
     )
     assert snap["forecast"]["rating"]["loss_profile"]["tier"] == "growth_observing"
     assert "broker_quantity" not in snap and "cost_price" not in snap
+
+
+def test_cooling_off_guardrail_for_atr_shock_vol_shift_and_liquidity_crunch():
+    from signaldesk.agent_bridge import build_analysis_prompt
+    from signaldesk.security import safe_snapshot
+
+    now = datetime(2026, 11, 19, 22, 0, tzinfo=timezone.utc)
+    bars = make_bars("NVDA.US", "day", now)
+    _, frame, summary, research, plan = _build_context(bars, "NVDA.US", pe_ttm=22.0)
+    strong_summary = {
+        **summary,
+        "score": 88.0,
+        "state": "strong",
+        "dimensions": {**summary["dimensions"], "trend": 85.0, "momentum": 84.0},
+    }
+    calm_factors = {
+        "available": True,
+        "yang_zhang_hv10_pct": 28.0,
+        "yang_zhang_hv60_pct": 30.0,
+        "vol_accel_ratio": 0.93,
+        "vol_regime_shift": False,
+        "ret_5d_pct": 2.4,
+        "high_52w_ratio": 0.94,
+        "residual_mom_z": 1.1,
+    }
+
+    # 基线：无极端冲击时正常给出买入类评级
+    fc_base = compute_forecast(frame, strong_summary, research, plan, factors=calm_factors)
+    assert fc_base["rating"]["cooling_off"]["active"] is False
+    assert TIER_ORDER.index(fc_base["rating"]["code"]) >= TIER_ORDER.index("buy")
+
+    # 1) 宏观触发全面流动性挤兑：冷静期封顶 hold，但绝不篡改客观 score 与买卖价位
+    crunch_macro = {"risk_gauge": {"red_count": 4}, "cross_asset": {"shock": {"code": "liquidity_crunch"}}}
+    fc_crunch = compute_forecast(frame, strong_summary, research, plan, factors=calm_factors, macro=crunch_macro)
+    assert fc_crunch["rating"]["cooling_off"]["active"] is True
+    assert fc_crunch["rating"]["cooling_off"]["macro_shock_code"] == "liquidity_crunch"
+    assert TIER_ORDER.index(fc_crunch["rating"]["code"]) <= TIER_ORDER.index("hold")
+    assert fc_crunch["rating"]["score"] == fc_base["rating"]["score"]
+    assert fc_crunch["levels"]["buy_low"] == fc_base["levels"]["buy_low"]
+
+    # 2) 短长波动率跃升切换 + 近 5 日急跌 <= -4%：触发冷静期封顶 hold
+    shift_factors = {**calm_factors, "vol_accel_ratio": 1.85, "vol_regime_shift": True, "ret_5d_pct": -6.2}
+    fc_shift = compute_forecast(frame, strong_summary, research, plan, factors=shift_factors)
+    assert fc_shift["rating"]["cooling_off"]["active"] is True
+    assert TIER_ORDER.index(fc_shift["rating"]["code"]) <= TIER_ORDER.index("hold")
+    assert any("HV10/HV60" in g for g in fc_shift["rating"]["guardrails"])
+
+    # 3) 近 3 日单日暴跌 >= 3.0×ATR14 且尚未反包：触发防接飞刀冷静期封顶 hold
+    shock_bars = [dict(b) for b in bars]
+    atr_est = float(frame["atr"].iloc[-2])
+    prev_c = float(shock_bars[-2]["close"])
+    crash_c = round(max(1.0, prev_c - 3.6 * atr_est), 2)
+    shock_bars[-1] = {
+        **shock_bars[-1],
+        "open": round(prev_c * 0.99, 2),
+        "high": round(prev_c * 0.995, 2),
+        "low": round(crash_c * 0.99, 2),
+        "close": crash_c,
+    }
+    shock_frame = enrich(shock_bars, "day", now, RuleSettings())
+    shock_plan = {**plan, "close": crash_c}
+    fc_atr = compute_forecast(shock_frame, {**strong_summary, "close": crash_c}, research, shock_plan, factors=calm_factors)
+    assert fc_atr["rating"]["cooling_off"]["active"] is True
+    assert (fc_atr["rating"]["cooling_off"]["max_drop_atr_3d"] or 0.0) >= 3.0
+    assert TIER_ORDER.index(fc_atr["rating"]["code"]) <= TIER_ORDER.index("hold")
+
+    # 4) 白名单脱敏透传与 Agent 事件归因提示词校验
+    snap = safe_snapshot(
+        {
+            "symbol": "NVDA.US",
+            "name": "英伟达",
+            "broker_quantity": 200,
+            "cost_price": 120.5,
+            "market": {"code": "US", "name": "美股"},
+            "academic_factors": shift_factors,
+            "forecast": fc_crunch,
+        },
+        "live",
+        macro={
+            "available": True,
+            "vix_term": {"ratio": 1.08, "inverted": True, "label": "倒挂·近月恐慌"},
+            "cross_asset": {"available": True, "shock": {"code": "liquidity_crunch", "label": "全面流动性挤兑"}},
+        },
+    )
+    assert snap["forecast"]["rating"]["cooling_off"]["active"] is True
+    assert snap["academic_factors"]["vol_accel_ratio"] == 1.85
+    assert snap["macro_regime"]["vix_term"]["inverted"] is True
+    assert snap["macro_regime"]["cross_asset"]["shock"]["code"] == "liquidity_crunch"
+    prompt = build_analysis_prompt(snap)
+    assert "防接飞刀" in prompt or "范式拐点" in prompt
+    assert "120.5" not in prompt and "broker_quantity" not in prompt

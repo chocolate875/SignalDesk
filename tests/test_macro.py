@@ -338,3 +338,107 @@ def test_sector_heatmap_breadth_narrow_leadership_and_style_rotation(tmp_path):
         assert snap["macro_regime"]["sectors"]["available"] is True
         assert "breadth" in snap["macro_regime"]["sectors"]
         assert "style" in snap["macro_regime"]["sectors"]
+
+
+def test_vix_term_structure_inversion_and_cross_asset_shock_regimes(tmp_path):
+    from signaldesk.macro import MACRO_RULE_VERSION, compute_cross_asset_shock
+
+    assert MACRO_RULE_VERSION == "macro-1.2.0"
+    now = datetime(2026, 11, 23, 12, 0, tzinfo=NY)
+    easy_fred = demo_fred_bundle(now)
+    curve = curve_summary({"2026-11-20": (3.8, 4.2, 3.9)})
+    rules = Settings().rules
+
+    def _override_tail_returns(
+        overrides: dict[str, tuple[float, float]],
+    ) -> dict[str, pd.DataFrame]:
+        """按 (近20日日均收益率, 近5日日均收益率) 构造确定性跨资产基准。"""
+        out = {}
+        for sym in MACRO_BENCHMARK_SYMBOLS:
+            bars = make_benchmark_bars(sym, now)
+            if sym in overrides:
+                r20, r5 = overrides[sym]
+                n = len(bars)
+                px = float(bars[n - 21]["close"])
+                for idx in range(n - 20, n):
+                    daily_r = r5 if idx >= n - 5 else r20
+                    px = round(max(1.0, px * (1.0 + daily_r)), 3)
+                    bars[idx]["open"] = round(px * 0.999, 3)
+                    bars[idx]["close"] = px
+                    bars[idx]["high"] = round(px * 1.005, 3)
+                    bars[idx]["low"] = round(px * 0.995, 3)
+            out[sym] = enrich(bars, "day", now, rules)
+        return out
+
+    # 1) VIX / VIX3M 期限结构倒挂 (>1.0 红灯 + 警报) 与趋平 (0.97 黄灯)
+    base_frames = _make_trend_frames(now, uptrend=True)
+    inv_series = {k: [row[:] for row in v] for k, v in easy_fred["series"].items()}
+    inv_series["VIXCLS"][-1][1] = 21.5
+    inv_series["VXVCLS"][-1][1] = 19.2
+    r_inv = compute_macro_regime({**easy_fred, "series": inv_series}, curve, base_frames, now, demo=True)
+    assert r_inv["vix_term"]["inverted"] is True
+    assert r_inv["vix_term"]["state"] == "inverted"
+    assert r_inv["vix_term"]["ratio"] > 1.0
+    vol_pillar = next(p for p in r_inv["pillars"] if p["key"] == "volatility_fx")
+    assert vol_pillar["light"] == "red"
+    assert any("期限结构倒挂" in a and "VIX/VIX3M" in a for a in r_inv["alerts"])
+
+    flat_series = {k: [row[:] for row in v] for k, v in easy_fred["series"].items()}
+    flat_series["VIXCLS"][-1][1] = 17.5
+    flat_series["VXVCLS"][-1][1] = 18.0
+    r_flat = compute_macro_regime({**easy_fred, "series": flat_series}, curve, base_frames, now, demo=True)
+    assert r_flat["vix_term"]["inverted"] is False
+    assert r_flat["vix_term"]["state"] == "flat"
+    vol_flat = next(p for p in r_flat["pillars"] if p["key"] == "volatility_fx")
+    assert vol_flat["light"] == "yellow"
+
+    # 2) 四种跨资产黑天鹅冲击场景定性
+    # 2a. 全面流动性挤兑：股/币/金 5 日同跌
+    crunch_frames = _override_tail_returns(
+        {"SPY.US": (-0.002, -0.009), "IBIT.US": (-0.004, -0.016), "GLD.US": (-0.001, -0.006)}
+    )
+    ca_crunch = compute_cross_asset_shock(crunch_frames, vix_now=28.0, vix_term_ratio=1.08)
+    assert ca_crunch["available"] is True
+    assert ca_crunch["shock"]["code"] == "liquidity_crunch"
+    assert ca_crunch["absorption"]["ratio_20d"] is not None
+    assert ca_crunch["absorption"]["ratio_60d"] is not None
+    assert {"btc", "ai", "gold"} <= set(ca_crunch["anchors"].keys())
+
+    # 2b. 避险 / 地缘衰退冲击：黄金与长债同步走强，风险资产回撤
+    flight_frames = _override_tail_returns(
+        {"SPY.US": (-0.001, -0.006), "SOXX.US": (-0.002, -0.011), "GLD.US": (0.002, 0.006), "TLT.US": (0.002, 0.005)}
+    )
+    ca_flight = compute_cross_asset_shock(flight_frames)
+    assert ca_flight["shock"]["code"] == "risk_off_flight"
+
+    # 2c. 再通胀 / 利率杀估值：实际利率急升 + TLT 下跌 + SOXX 承压，黄金未避险大涨
+    rate_frames = _override_tail_returns(
+        {"SPY.US": (-0.001, -0.006), "SOXX.US": (-0.002, -0.012), "TLT.US": (-0.002, -0.008), "GLD.US": (0.0, -0.001)}
+    )
+    ca_rate = compute_cross_asset_shock(rate_frames, real_21d_bp=28.0)
+    assert ca_rate["shock"]["code"] == "reflation_rate_shock"
+
+    # 2d. 局部拥挤度踩踏：SOXX / IBIT 局部急跌且信用未亮红灯
+    unwind_frames = _override_tail_returns(
+        {"SPY.US": (0.0005, -0.001), "SOXX.US": (-0.001, -0.015), "IBIT.US": (-0.002, -0.022), "GLD.US": (0.0, 0.001), "TLT.US": (0.0, 0.001)}
+    )
+    ca_unwind = compute_cross_asset_shock(unwind_frames, credit_light="green", rsp_spy_63d=0.5)
+    assert ca_unwind["shock"]["code"] == "crowded_unwind"
+
+    # 3) 跨资产基准绝不混入自选池；API 返回 portfolio_risk 且脱敏快照透传 vix_term/cross_asset 无隐私泄露
+    app = create_app(tmp_path, background=False)
+    with TestClient(app) as client:
+        boot = client.get("/api/bootstrap").json()
+        user_syms = {s["symbol"] for s in boot["stocks"]}
+        for bm_sym in ("IBIT.US", "TLT.US", "GLD.US", "COPX.US"):
+            assert bm_sym not in user_syms
+        assert boot["macro"]["vix_term"]["ratio"] is not None
+        assert boot["macro"]["cross_asset"]["available"] is True
+        assert boot["portfolio_risk"]["available"] is True
+        assert boot["portfolio_risk"]["effective_factors"] is not None
+
+        snap = client.get("/api/analysis/preview/NVDA.US").json()
+        assert snap["macro_regime"]["vix_term"]["ratio"] is not None
+        assert snap["macro_regime"]["cross_asset"]["available"] is True
+        for secret in ("broker_quantity", "cost_price", "net_assets"):
+            assert secret not in str(snap)

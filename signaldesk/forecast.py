@@ -1127,6 +1127,66 @@ def compute_forecast(
         cap_tier("buy")
         guardrails.append("属于高倍杠杆交易型基金，存在每日复利波动损耗，仅适合波段跟踪并须严守止损")
 
+    # 极端波动「防接飞刀」冷静期护栏（严格因果：不修改客观 score 与买卖价位，仅封顶评级上限并标注原因）
+    cooling_reasons: list[str] = []
+    max_drop_atr_3d: float | None = None
+    shock_day_unrecovered = False
+    if len(tail) >= 5:
+        closes_tail = tail["close"].to_numpy(dtype=float)
+        highs_tail = tail["high"].to_numpy(dtype=float)
+        atr_col = tail["atr"].to_numpy(dtype=float) if "atr" in tail.columns else None
+        for idx in range(max(1, len(tail) - 3), len(tail)):
+            prev_c = finite(closes_tail[idx - 1])
+            curr_c = finite(closes_tail[idx])
+            # 严格因果：使用暴跌前一日常态 ATR14 作为分母，避免暴跌当日自身真波幅稀释倍数
+            pre_atr = finite(atr_col[idx - 1]) if atr_col is not None else None
+            day_atr = finite(atr_col[idx]) if atr_col is not None else None
+            eff_atr = (
+                pre_atr
+                if (pre_atr is not None and pre_atr > 0)
+                else (day_atr if (day_atr is not None and day_atr > 0) else atr)
+            )
+            if prev_c and curr_c and eff_atr and eff_atr > 0 and curr_c < prev_c:
+                drop_mult = (prev_c - curr_c) / eff_atr
+                if max_drop_atr_3d is None or drop_mult > max_drop_atr_3d:
+                    max_drop_atr_3d = round(drop_mult, 2)
+                if drop_mult >= 3.0:
+                    shock_hi = finite(highs_tail[idx])
+                    if shock_hi is None or close < shock_hi:
+                        shock_day_unrecovered = True
+
+    if shock_day_unrecovered and max_drop_atr_3d is not None:
+        cooling_reasons.append(
+            f"近3日出现单日巨震下跌（{max_drop_atr_3d:.1f}×ATR14 ≥ 3.0×ATR14）且尚未企稳反包，进入防接飞刀冷静期"
+        )
+
+    vol_accel_val = finite(fac.get("vol_accel_ratio"))
+    ret_5d_val = finite(fac.get("ret_5d_pct"))
+    if fac.get("vol_regime_shift") and ret_5d_val is not None and ret_5d_val <= -4.0:
+        cooling_reasons.append(
+            f"短期波动跃升切换（HV10/HV60 {vol_accel_val:.2f}x）叠加近5日下跌 {ret_5d_val:+.1f}%，原有支撑位有效率下降"
+            if vol_accel_val is not None
+            else f"短期波动状态切换叠加近5日下跌 {ret_5d_val:+.1f}%，暂缓低吸提示"
+        )
+
+    macro_shock_code = str(((macro or {}).get("cross_asset") or {}).get("shock", {}).get("code") or "")
+    if macro_shock_code == "liquidity_crunch":
+        cooling_reasons.append("全市场触发「全面流动性挤兑」红灯（股/币/金同跌），防接飞刀冷静期暂不给出买入提示")
+
+    cooling_active = bool(cooling_reasons)
+    if cooling_active:
+        cap_tier("hold")
+        for reason in cooling_reasons:
+            guardrails.append(reason)
+    cooling_off = {
+        "active": cooling_active,
+        "reasons": cooling_reasons,
+        "vol_accel_ratio": vol_accel_val,
+        "vol_regime_shift": bool(fac.get("vol_regime_shift")),
+        "max_drop_atr_3d": max_drop_atr_3d,
+        "macro_shock_code": macro_shock_code or None,
+    }
+
     if is_fund:
         fund_ready = bool(fm.get("available") and fm.get("range_position_pct") is not None)
         if fund_ready and curve_fresh and not stale_risk and len(risks) < 3 and not is_leveraged:
@@ -1210,6 +1270,7 @@ def compute_forecast(
             "factors": rating_factors,
             "guardrails": guardrails,
             "loss_profile": loss_profile,
+            "cooling_off": cooling_off,
             "disclaimer": ETF_DISCLAIMER if is_fund else DISCLAIMER,
         },
         "risk_budget": risk_budget,

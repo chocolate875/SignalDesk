@@ -419,9 +419,11 @@ function ExtendedHoursCard({ stock }: { stock: Stock }) {
 function ForecastCard({
   stock,
   onApplyForecastLevels,
+  onOpenAgentReview,
 }: {
   stock: Stock;
   onApplyForecastLevels: (stopLoss: number, sellLow?: number | null) => void;
+  onOpenAgentReview?: () => void;
 }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const detailsId = useId();
@@ -557,6 +559,33 @@ function ForecastCard({
                 </span>
                 <em>{vp.position_label}</em>
               </div>
+            </div>
+          )}
+
+          {rating?.cooling_off?.active && (
+            <div
+              className="cooling-off-banner"
+              role="note"
+              aria-label="极端波动防接飞刀冷静期警示"
+            >
+              <TriangleAlert size={15} />
+              <div className="cooling-off-body">
+                <b>防接飞刀冷静期生效（暂不给买入评级）</b>
+                <span>
+                  {rating.cooling_off.reasons?.[0] ??
+                    "短期波动剧烈放大，原有支撑位有效率下降，建议等待波动收窄后再复核。"}
+                </span>
+              </div>
+              {onOpenAgentReview && (
+                <button
+                  type="button"
+                  className="cooling-off-btn"
+                  onClick={onOpenAgentReview}
+                  title="切换至 AI 复核页，用官方本地 Agent 辨析错杀还是范式拐点"
+                >
+                  AI归因
+                </button>
+              )}
             </div>
           )}
 
@@ -832,14 +861,21 @@ function DailyScoreCard({
             </strong>
           </div>
           <div
-            className="acad-cell"
-            title={`Yang-Zhang 60日年化波动率（20日 ${fmt(academicFactors.yang_zhang_hv20_pct, 1)}%）：融合隔夜跳空与日内振幅的高效真实波动估计`}
+            className={`acad-cell ${academicFactors.vol_regime_shift ? "warn" : ""}`}
+            title={`Yang-Zhang 60日年化波动率（10日 ${fmt(academicFactors.yang_zhang_hv10_pct, 1)}% · 20日 ${fmt(academicFactors.yang_zhang_hv20_pct, 1)}%${
+              academicFactors.vol_accel_ratio != null
+                ? ` · 短长加速比 HV10/HV60 ${fmt(academicFactors.vol_accel_ratio, 2)}x`
+                : ""
+            }）：融合隔夜跳空与日内振幅的高效真实波动估计`}
           >
-            <span>Yang-Zhang波动</span>
+            <span>
+              {academicFactors.vol_regime_shift ? "波动跃升切换" : "Yang-Zhang波动"}
+            </span>
             <strong
               className={
-                academicFactors.yang_zhang_hv60_pct != null &&
-                academicFactors.yang_zhang_hv60_pct >= 55
+                academicFactors.vol_regime_shift ||
+                (academicFactors.yang_zhang_hv60_pct != null &&
+                  academicFactors.yang_zhang_hv60_pct >= 55)
                   ? "amber-text"
                   : ""
               }
@@ -847,6 +883,13 @@ function DailyScoreCard({
               {academicFactors.yang_zhang_hv60_pct != null
                 ? `${fmt(academicFactors.yang_zhang_hv60_pct, 1)}%`
                 : "—"}
+              {academicFactors.vol_regime_shift &&
+                academicFactors.vol_accel_ratio != null && (
+                  <small className="vol-shift-tag">
+                    {" "}
+                    · {fmt(academicFactors.vol_accel_ratio, 2)}x
+                  </small>
+                )}
             </strong>
           </div>
           <div
@@ -1534,6 +1577,7 @@ export default function StockInspector({
           <ForecastCard
             stock={stock}
             onApplyForecastLevels={onApplyForecastLevels}
+            onOpenAgentReview={() => onTabChange("codex")}
           />
         );
       case "wave_trend":

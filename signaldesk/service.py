@@ -13,7 +13,7 @@ from .calendar import NY, bar_end, calendar, latest_expected_end, session_for
 from .codex_bridge import CodexBridge
 from .events import EventEngine
 from .extended_hours import summarize_extended_hours
-from .factors import compute_academic_factors
+from .factors import compute_academic_factors, compute_portfolio_correlation_risk
 from .forecast import classify_unprofitable_profile, compute_forecast
 from .indicators import chart_rows, enrich, summarize
 from .instruments import ASIAN_REFERENCE_NAMES, classify_instrument, compute_fund_metrics
@@ -107,6 +107,7 @@ class Monitor:
         self.demo_fred = {}
         self.macro_frames = {}
         self.macro_cache = None
+        self.portfolio_risk_cache = None
         self.watchlist_groups = store.get("watchlist-groups:live", [])
         self.watchlist_unsupported = []
         self.watchlist_sync_error = ""
@@ -659,6 +660,7 @@ class Monitor:
             research["curve"].get("ten_change_bp"),
             research.get("yield_gap_pp"),
             research.get("real_yield_gap_pp"),
+            ((macro_data or {}).get("cross_asset") or {}).get("shock", {}).get("code"),
             self.settings.rules.allow_unprofitable_growth_buy,
         )
         if cached_fc is not None and cached_fc[0] == forecast_sig:
@@ -748,6 +750,13 @@ class Monitor:
         downside_beta = factors.get("downside_beta")
         if not is_fund and downside_beta is not None and downside_beta >= 1.5:
             extra_risks.append(f"大盘下跌敏感度高（下行Beta {downside_beta:.2f}）")
+        if factors.get("vol_regime_shift"):
+            accel = factors.get("vol_accel_ratio")
+            extra_risks.append(
+                f"短期波动跃升切换（HV10/HV60 {accel:.2f}x）"
+                if accel is not None
+                else "短期波动状态切换（HV10/HV60 偏高）"
+            )
         if factors.get("illiquid_flag"):
             extra_risks.append("流动性偏弱（冲击成本偏高）")
         risks = summary.setdefault("risks", [])
@@ -1054,7 +1063,15 @@ class Monitor:
                 else ""
             )
 
-            if held and (state == "weak" or len(risks) >= 2):
+            cooling = ((forecast or {}).get("rating") or {}).get("cooling_off") or {}
+            cooling_active = bool(cooling.get("active"))
+            if cooling_active and not held:
+                action, tone, priority = "巨震冷静", "warning", 4
+                action_meaning = "标的触发单日巨震、波动跃升或全市场流动性挤兑，防接飞刀冷静期暂不提示低吸"
+                c_reason = (cooling.get("reasons") or ["近期波动剧烈"])[0]
+                headline = f"防接飞刀冷静期：{c_reason}（{val_brief}）。"
+                next_step = f"暂缓机械低吸，等待连续 2–3 日不破新低或短波回落，并结合官方 Agent 核对事件归因。{exp_note}"
+            elif held and (state == "weak" or len(risks) >= 2):
                 action, tone, priority = "转弱警惕", "warning", 4
                 action_meaning = "持仓标的当前日线结构走弱或技术风险提示较多，需关注回撤防守"
                 risk_brief = "；".join(risks[:2]) if risks else "趋势与动能走弱"
@@ -1162,12 +1179,41 @@ class Monitor:
             for key in [k for k in self.live_eval_cache if k[0] == target_mode]:
                 self.live_eval_cache.pop(key, None)
 
+    def portfolio_correlation_risk(self, mode: str | None = None) -> dict:
+        """测算当前观察池/持仓标的的 60 日隐形同源相关性风险（仅用代码、名称与前复权日线，零隐私泄露）。"""
+        target_mode = mode or self.settings.mode
+        items = self.portfolio(target_mode)
+        # 优先纳入持仓与收藏标的，避免海量自选下丢失核心关注标的
+        ordered = sorted(
+            items,
+            key=lambda a: (0 if a.broker_quantity > 0 else (1 if a.favorite else 2), a.symbol),
+        )[:24]
+        frames_map: dict[str, object] = {}
+        names_map: dict[str, str] = {}
+        sigs: list[tuple[str, int, int]] = []
+        with self.frame_lock:
+            for item in ordered:
+                frame = self.frames.get((target_mode, item.symbol, "day"))
+                if frame is not None and not frame.empty:
+                    frames_map[item.symbol] = frame
+                    names_map[item.symbol] = item.name or item.symbol
+                    sigs.append((item.symbol, id(frame), len(frame)))
+            cached = self.portfolio_risk_cache
+        sig = (target_mode, tuple(sigs))
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        result = compute_portfolio_correlation_risk(frames_map, names_map)
+        with self.frame_lock:
+            self.portfolio_risk_cache = (sig, result)
+        return result
+
     def _snapshot_sync_part(self) -> dict:
         """在工作线程中聚合同步快照数据，避免大自选池下阻塞主 asyncio 事件循环。"""
         macro = self.macro_regime()
         real_rate = macro.get("real_rate") or {}
         gold = self.gold_snapshot(macro=macro)
         stocks = self.stocks(macro=macro)
+        portfolio_risk = self.portfolio_correlation_risk()
         scores = [s["primary"]["score"] for s in stocks if s["primary"].get("valid")]
         # Split a dual-sleeve position proportionally, never count it twice.
         weights = {
@@ -1193,6 +1239,7 @@ class Monitor:
             )["curve"],
             "gold": gold,
             "macro": macro,
+            "portfolio_risk": portfolio_risk,
             "mode": self.settings.mode,
             "status": self.status,
             "detail": self.detail,
