@@ -141,14 +141,14 @@ const PARAM_LABELS: Record<
   string,
   { label: string; min: number; max: number; step: number; suffix?: string }
 > = {
-  channel_buy_pct: { label: "通道低吸分位上限", min: 10, max: 60, step: 5, suffix: "%" },
-  channel_sell_pct: { label: "通道止盈分位阈值", min: 70, max: 110, step: 2, suffix: "%" },
-  atr_stop_mult: { label: "移动止损 ATR 倍数", min: 1.5, max: 4.5, step: 0.25, suffix: "×" },
-  min_entry_rr: { label: "买点最低盈亏比", min: 1.0, max: 3.5, step: 0.1, suffix: ":1" },
-  buy_score: { label: "买入融合分阈值", min: 55, max: 85, step: 2, suffix: "分" },
-  sell_score: { label: "卖出融合分阈值", min: 15, max: 45, step: 2, suffix: "分" },
-  rsi_buy: { label: "超跌买入 RSI 上限", min: 18, max: 42, step: 2 },
-  rsi_sell: { label: "反弹止盈 RSI 下限", min: 55, max: 82, step: 2 },
+  channel_buy_pct: { label: "通道低吸分位上限", min: 10, max: 70, step: 5, suffix: "%" },
+  channel_sell_pct: { label: "通道止盈分位阈值", min: 70, max: 120, step: 5, suffix: "%" },
+  atr_stop_mult: { label: "移动止损 ATR 倍数", min: 1.5, max: 6.0, step: 0.25, suffix: "×" },
+  min_entry_rr: { label: "买点最低盈亏比", min: 0.5, max: 3.5, step: 0.1, suffix: ":1" },
+  buy_score: { label: "买入融合分阈值", min: 45, max: 85, step: 1, suffix: "分" },
+  sell_score: { label: "卖出融合分阈值", min: 15, max: 45, step: 1, suffix: "分" },
+  rsi_buy: { label: "超跌买入 RSI 上限", min: 18, max: 55, step: 1 },
+  rsi_sell: { label: "反弹止盈 RSI 下限", min: 55, max: 85, step: 1 },
   max_hold_days: { label: "最长持仓交易日", min: 5, max: 60, step: 5, suffix: "天" },
   entry_window: { label: "突破回看窗口", min: 10, max: 60, step: 5, suffix: "日" },
   exit_window: { label: "离场回看窗口", min: 5, max: 30, step: 5, suffix: "日" },
@@ -2242,7 +2242,20 @@ export function StrategyLab({
 
               {activeStrategy && Object.keys(activeStrategy.default_params).length > 0 && (
                 <div className="bt-param-block">
-                  <h4>当前策略参数</h4>
+                  <div className="bt-param-head">
+                    <h4>当前策略参数（保留稳健默认，可手动调实验档）</h4>
+                    {Object.entries(activeStrategy.default_params).some(
+                      ([k, defVal]) => strategyParams[k] !== undefined && strategyParams[k] !== defVal,
+                    ) && (
+                      <button
+                        type="button"
+                        className="bt-link-btn"
+                        onClick={() => setStrategyParams({ ...activeStrategy.default_params })}
+                      >
+                        恢复默认
+                      </button>
+                    )}
+                  </div>
                   {Object.entries(activeStrategy.default_params).map(([key, defVal]) => {
                     if (typeof defVal === "boolean") {
                       return (

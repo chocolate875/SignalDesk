@@ -759,6 +759,9 @@ function DailyScoreCard({
           {labels[activeSummary?.state ?? "unavailable"]}
         </span>
       </div>
+      <p className="insp-score-note">
+        状态分仅反映当前趋势强弱，高分可能已偏热，不代表未来上涨概率
+      </p>
 
       <div className="dim-list">
         {Object.entries(dimensionNames).map(([key, label]) => {

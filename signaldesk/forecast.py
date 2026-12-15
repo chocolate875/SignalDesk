@@ -887,7 +887,7 @@ def compute_forecast(
     )
     h52_adj = 2.5 if (not is_fund and h52_ratio is not None and h52_ratio >= 0.88) else 0.0
     tech_score = float(np.clip(base_tech_score + res_adj + id_adj + h52_adj, 5.0, 98.0))
-    tech_parts = [f"日线 {base_tech_score:.1f}（{state_label}）"]
+    tech_parts = [f"状态分 {base_tech_score:.1f}（{state_label}）"]
     if res_mom is not None:
         tech_parts.append(f"残差动量 {res_mom:+.2f}")
     if id_label:

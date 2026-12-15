@@ -11836,3 +11836,17 @@ html.theme-switching *::after {
     animation: none;
   }
 }
+
+.insp-score-note {
+  margin: 0 0 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.bt-param-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
