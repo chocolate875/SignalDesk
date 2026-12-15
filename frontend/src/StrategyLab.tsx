@@ -83,6 +83,19 @@ const WORKBENCH_ACTION_LABELS: Record<string, string> = {
   load_portfolio: "加载组合",
 };
 
+const SPLIT_STATUS_LABELS: Record<string, string> = {
+  consistent: "近期延续稳健",
+  improving: "近期表现增强",
+  softening: "近期有所转弱",
+  degraded: "近期明显转弱",
+  neutral: "近期平稳观察",
+  insufficient: "区间偏短 · 暂不拆段",
+};
+
+function shortBenchmarkName(label: string): string {
+  return label.replace(/（[^）]*）|\([^)]*\)/g, "").trim() || label;
+}
+
 function fmtClockTime(iso: string): string {
   try {
     const d = new Date(iso);
@@ -1953,7 +1966,7 @@ export function StrategyLab({
                 <div className="bt-script-head">
                   <div className="bt-script-title">
                     <Code2 size={15} aria-hidden="true" />
-                    <strong>脚本表达式（安全 AST · 零 eval · T+1 执行）</strong>
+                    <strong>自定义规则脚本</strong>
                   </div>
                   <button
                     type="button"
@@ -2458,37 +2471,47 @@ export function StrategyLab({
 
                   {/* 首屏 4 张大白话成绩单卡 */}
                   <div className="bt-kpi-grid">
-                    <article className="bt-kpi-card">
-                      <div className="bt-kpi-label">赚了多少</div>
+                    <article
+                      className="bt-kpi-card"
+                      title={`策略累计 ${fmtPct(result.headline.total_return_pct, 1)}；相对一直持有 ${fmtPct(result.headline.excess_vs_buy_hold_pct, 1)}，相对 ${result.benchmark_label} ${fmtPct(result.headline.excess_vs_benchmark_pct, 1)}`}
+                    >
+                      <div className="bt-kpi-label">策略累计收益</div>
                       <div className={`bt-kpi-value tabular ${toneClass(result.headline.total_return_pct)}`}>
                         {fmtPct(result.headline.total_return_pct, 1)}
                       </div>
                       <div className="bt-kpi-sub tabular">
                         <span>年化 {fmtPct(result.headline.cagr_pct, 1)}</span>
                         <span>·</span>
-                        <span>较一直持有 {fmtPct(result.headline.excess_vs_buy_hold_pct, 1)}</span>
+                        <span>一直持有 {fmtPct(result.headline.buy_hold_total_return_pct, 1)}</span>
                       </div>
                       <div className="bt-kpi-foot tabular">
-                        较 {result.benchmark_label} {fmtPct(result.headline.excess_vs_benchmark_pct, 1)}
+                        同期{shortBenchmarkName(result.benchmark_label)}{" "}
+                        {fmtPct(result.headline.benchmark_total_return_pct, 1)}
                       </div>
                     </article>
 
-                    <article className="bt-kpi-card">
-                      <div className="bt-kpi-label">过程稳不稳</div>
+                    <article
+                      className="bt-kpi-card"
+                      title="最大回撤：净值从高点回落到低点的最大跌幅；最长套牢：跌破前高到重新回本的最长交易日数；夏普越高代表每份波动换来的收益越高（>1 较优）"
+                    >
+                      <div className="bt-kpi-label">最大回撤</div>
                       <div className="bt-kpi-value tabular tone-text-danger">
                         {fmtPct(result.headline.max_drawdown_pct, 1, false)}
                       </div>
                       <div className="bt-kpi-sub tabular">
-                        <span>最长水下 {result.headline.max_underwater_days} 个交易日</span>
+                        <span>最长套牢 {result.headline.max_underwater_days} 个交易日</span>
                       </div>
                       <div className="bt-kpi-foot tabular">
-                        平均仓位 {result.trade_stats.avg_exposure_pct.toFixed(0)}% · Sharpe{" "}
+                        平均仓位 {result.trade_stats.avg_exposure_pct.toFixed(0)}% · 夏普{" "}
                         {fmtNum(result.metrics.sharpe, 2)}
                       </div>
                     </article>
 
-                    <article className="bt-kpi-card">
-                      <div className="bt-kpi-label">买卖准不准</div>
+                    <article
+                      className="bt-kpi-card"
+                      title={`胜率：盈利笔数占比；盈亏比：平均每笔盈利 ÷ 平均每笔亏损（>1.5 较佳）；手续费按单边 ${result.cost_bps} bps 估算`}
+                    >
+                      <div className="bt-kpi-label">买卖统计</div>
                       <div className="bt-kpi-value tabular">
                         {result.headline.trade_count}
                         <small> 笔</small>
@@ -2499,35 +2522,38 @@ export function StrategyLab({
                         <span>盈亏比 {fmtNum(result.headline.payoff_ratio, 2)}</span>
                       </div>
                       <div className="bt-kpi-foot tabular">
-                        平均持有{" "}
+                        平均持股{" "}
                         {result.headline.avg_hold_days != null
                           ? `${result.headline.avg_hold_days.toFixed(0)} 天`
                           : "—"}{" "}
-                        · 成本损耗 {result.trade_stats.cost_drag_pct.toFixed(2)}%
+                        · 手续费 {result.trade_stats.cost_drag_pct.toFixed(2)}%
                       </div>
                     </article>
 
-                    <article className="bt-kpi-card">
-                      <div className="bt-kpi-label">样本外灵不灵</div>
+                    <article
+                      className="bt-kpi-card"
+                      title={`将回测按时间分为前 2/3（早期）和后 1/3（近期）对比，检验策略是否近期失效。${result.split_diagnosis.summary || ""}`}
+                    >
+                      <div className="bt-kpi-label">近期是否依然有效</div>
                       <div className="bt-kpi-badge-wrap">
                         <span className={`bt-split-badge tone-${result.headline.split_tone}`}>
-                          {result.headline.split_label}
+                          {SPLIT_STATUS_LABELS[result.headline.split_status] ?? result.headline.split_label}
                         </span>
                       </div>
                       <div className="bt-kpi-sub">
-                        {result.split_diagnosis.out_sample ? (
+                        {result.split_diagnosis.in_sample && result.split_diagnosis.out_sample ? (
                           <span className="tabular">
-                            样本外年化 {fmtPct(result.split_diagnosis.out_sample.cagr_pct, 1)} · Sharpe{" "}
-                            {fmtNum(result.split_diagnosis.out_sample.sharpe, 2)}
+                            前段年化 {fmtPct(result.split_diagnosis.in_sample.cagr_pct, 1)} → 近段{" "}
+                            {fmtPct(result.split_diagnosis.out_sample.cagr_pct, 1)}
                           </span>
                         ) : (
-                          <span>样本偏短，暂不切分</span>
+                          <span>需满 90 个交易日才拆段对比</span>
                         )}
                       </div>
-                      <div className="bt-kpi-foot" title={result.split_diagnosis.summary}>
+                      <div className="bt-kpi-foot">
                         {result.split_diagnosis.split_date
-                          ? `切分日 ${result.split_diagnosis.split_date}`
-                          : "需 ≥ 90 个交易日"}
+                          ? `近段：${result.split_diagnosis.split_date} 起（后 1/3）`
+                          : "当前区间交易日不足"}
                       </div>
                     </article>
                   </div>
