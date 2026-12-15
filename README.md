@@ -83,6 +83,7 @@ SignalDesk/
 ├── scripts/
 │   └── setup.ps1            # 一键初始化 uv 锁定环境并构建前端静态资源
 ├── docs/
+│   ├── agent-workbench-api.md # 策略与回测工作台本机 Agent 操控接口使用指南与调用示例
 │   ├── signals.md           # 算子、fusion-2.0.0 公式、学术因子、宏观与多 Agent 口径字典
 │   ├── research.md          # 量化文献调研与本机 75 股 / 9,307 截面因果回放实证报告
 │   ├── research_todo.md     # 学术精简与高有效指标分阶段实施清单（已全部完成）
@@ -184,5 +185,6 @@ uv run signaldesk-replay --output .runtime\replay-demo.json
   - 工程规范与模块交接字典：[AGENTS.md](AGENTS.md)
   - 算子、公式与风控口径：[docs/signals.md](docs/signals.md)
   - 学术文献与因果回放实证：[docs/research.md](docs/research.md)
+  - 策略与回测工作台 Agent 操控接口指南：[docs/agent-workbench-api.md](docs/agent-workbench-api.md)
   - 测试与实盘验收记录：[docs/verification.md](docs/verification.md)
-  - 迭代归档与多工
+  - 迭代归档与路线图：[TODO.md](TODO.md)
