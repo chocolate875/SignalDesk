@@ -29,7 +29,14 @@ def server_config(app, port: int, host: str = "127.0.0.1"):
             },
         }
     return uvicorn.Config(
-        app, host=host, port=port, log_level="warning", access_log=False, proxy_headers=False, **options,
+        app,
+        host=host,
+        port=port,
+        log_level="warning",
+        access_log=False,
+        proxy_headers=False,
+        timeout_graceful_shutdown=5,
+        **options,
     )
 
 
@@ -54,7 +61,10 @@ class DesktopServer(uvicorn.Server):
         await super().main_loop()
 
     async def on_tick(self, counter):
-        if counter % 5 == 0 and self.stop_request.exists():
+        if counter % 2 == 0 and self.stop_request.exists():
+            begin = getattr(getattr(self.config.app, "state", None), "begin_shutdown", None)
+            if callable(begin):
+                begin()
             self.should_exit = True
         return await super().on_tick(counter)
 
@@ -117,6 +127,9 @@ def run_tray(app, server, listener, background):
         icon.update_menu()
 
     def quit_app(icon, item):
+        begin = getattr(getattr(app, "state", None), "begin_shutdown", None)
+        if callable(begin):
+            begin()
         server.should_exit = True
 
     icon = pystray.Icon(

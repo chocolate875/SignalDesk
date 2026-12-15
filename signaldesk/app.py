@@ -190,9 +190,13 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(application):
+        application.state.shutting_down = False
         await monitor.start(background)
         await sync_lan_listener()
         yield
+        application.state.shutting_down = True
+        shutdown_event.set()
+        await _close_active_sockets()
         if settings_rebuild_task is not None and not settings_rebuild_task.done():
             settings_rebuild_task.cancel()
             try:
@@ -201,14 +205,45 @@ def create_app(
                 pass
         controller = getattr(application.state, "lan_controller", None)
         if controller is not None:
-            await controller.stop()
-        await monitor.stop()
+            try:
+                await asyncio.wait_for(controller.stop(), timeout=5.0)
+            except BaseException:
+                pass
+        try:
+            await asyncio.wait_for(monitor.stop(), timeout=8.0)
+        except BaseException:
+            pass
+
+    active_sockets: set[WebSocket] = set()
+    shutdown_event = asyncio.Event()
+
+    async def _close_active_sockets():
+        sockets = list(active_sockets)
+        active_sockets.clear()
+        for ws in sockets:
+            try:
+                await asyncio.wait_for(ws.close(code=1001), timeout=1.0)
+            except BaseException:
+                pass
+
+    def begin_shutdown():
+        app.state.shutting_down = True
+        shutdown_event.set()
+        loop = monitor.loop
+        if loop is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(shutdown_event.set)
+                loop.call_soon_threadsafe(lambda: asyncio.create_task(_close_active_sockets()))
+            except RuntimeError:
+                pass
 
     settings_rebuild_task: asyncio.Task | None = None
     app = FastAPI(title="SignalDesk", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.monitor = monitor
     app.state.lan_auth = lan_auth
     app.state.lan_controller = None
+    app.state.shutting_down = False
+    app.state.begin_shutdown = begin_shutdown
 
     @app.middleware("http")
     async def local_session(request: Request, call_next):
@@ -739,11 +774,15 @@ def create_app(
         elif not secrets.compare_digest(cookie_val, token):
             await socket.close(code=1008)
             return
+        if app.state.shutting_down:
+            await socket.close(code=1001)
+            return
         await socket.accept()
+        active_sockets.add(socket)
         last_digest = ""
         last_sent = 0.0
         try:
-            while True:
+            while not app.state.shutting_down:
                 if scope == "lan" and (
                     not is_lan_enabled()
                     or not lan_device_id
@@ -752,6 +791,8 @@ def create_app(
                     await socket.close(code=1008)
                     return
                 payload = await monitor.snapshot()
+                if app.state.shutting_down:
+                    break
                 payload = _sanitize_json(_for_lan(payload) if scope == "lan" else payload)
                 digest = _snapshot_fingerprint(payload)
                 now_mono = time.monotonic()
@@ -761,9 +802,15 @@ def create_app(
                     await socket.send_text(text)
                     last_digest = digest
                     last_sent = now_mono
-                await asyncio.sleep(2)
-        except (WebSocketDisconnect, RuntimeError):
+                try:
+                    await asyncio.wait_for(shutdown_event.wait(), timeout=2.0)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+        except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
             return
+        finally:
+            active_sockets.discard(socket)
 
     frontend = Path(__file__).resolve().parent.parent / "frontend/dist"
     if (frontend / "assets").exists():
