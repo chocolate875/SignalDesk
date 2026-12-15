@@ -205,6 +205,13 @@ export type Stock = {
   weight_percent: number | null;
   pnl_percent: number | null;
   change_percent: number | null;
+  history_meta?: {
+    tier: "T0" | "T1" | "T2" | "T3" | string;
+    provider: string;
+    last_bar_date: string | null;
+    stale_frozen: boolean;
+    lazy_pending: boolean;
+  };
   quote: {
     last?: number;
     prev_close?: number;
@@ -1318,4 +1325,19 @@ export type BacktestCacheStats = {
   total_symbols: number;
   total_bytes_estimate: number;
   total_mb_estimate: number;
+};
+
+export type HistoryGovernanceStatus = {
+  version: string;
+  mode: string;
+  month: string;
+  longport_used_count: number;
+  monthly_new_soft_limit: number;
+  quota_blocked_count: number;
+  soft_limit_reached: boolean;
+  tier_counts: { T0: number; T1: number; T2: number; T3: number };
+  provider_counts: { longport: number; eastmoney: number; tencent: number };
+  tiered_budget_enabled: boolean;
+  public_fallback_enabled: boolean;
+  available_groups: string[];
 };

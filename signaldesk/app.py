@@ -444,6 +444,7 @@ def create_app(
             "broker_auth": monitor.oauth.status(),
             "startup": startup.state(),
             "operators": [op.metadata() for op in REGISTRY.values()],
+            "history_status": monitor.history_governance_status(),
         }
 
     @app.put("/api/settings")
@@ -697,6 +698,27 @@ def create_app(
     @app.post("/api/cache/backtest/clear")
     async def clear_backtest_cache_endpoint():
         return _sanitize_json(monitor.clear_backtest_cache())
+
+    # ------------------------------------------------------------------
+    # 阶段 2.5：历史 K 线额度治理、查看热度上报与 T2/T3 按需加载（本机专用）
+    # ------------------------------------------------------------------
+    @app.get("/api/history/status")
+    async def history_status_endpoint():
+        return _sanitize_json(monitor.history_governance_status())
+
+    @app.post("/api/stock/{symbol}/view")
+    async def record_stock_view_endpoint(symbol: str):
+        try:
+            return _sanitize_json(monitor.record_stock_view(symbol))
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+
+    @app.post("/api/stock/{symbol}/history/load")
+    async def load_stock_history_endpoint(symbol: str):
+        try:
+            return _sanitize_json(await monitor.load_stock_history_on_demand(symbol))
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
 
     @app.websocket("/api/stream")
     async def stream(socket: WebSocket):

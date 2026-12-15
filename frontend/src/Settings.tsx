@@ -14,11 +14,18 @@ import {
   Smartphone,
   QrCode,
   Copy,
+  Database,
   Trash2,
   RefreshCw,
 } from "lucide-react";
 import { encodeQrMatrix, qrMatrixToSvgPath } from "./qr";
-import { api, time, type BacktestCacheStats, type LanStatus } from "./types";
+import {
+  api,
+  time,
+  type BacktestCacheStats,
+  type HistoryGovernanceStatus,
+  type LanStatus,
+} from "./types";
 
 type BrokerAuth = {
   method: "oauth" | "apikey" | null;
@@ -320,10 +327,24 @@ export default function SettingsPanel({
     ["general", "运行方式", Settings2],
     ["lan", "局域网配对", Wifi],
     ["broker", "长桥数据", KeyRound],
+    ["history", "历史与额度", Database],
     ["qq", "QQ官方机器人", Send],
     ["codex", "Agent 复核", Bot],
     ["rules", "融合规则", SlidersHorizontal],
   ] as const;
+  const histStatus: HistoryGovernanceStatus | null = data?.history_status ?? null;
+  const histCfg = data?.settings?.history ?? {
+    tiered_budget_enabled: true,
+    hot_top_n: 25,
+    monthly_new_soft_limit: 80,
+    freeze_cross_month_cold: true,
+    auto_watchlist_groups: [] as string[],
+    public_fallback_enabled: true,
+    public_macro_benchmarks: true,
+    public_asian_history: true,
+    public_backtest_history: true,
+    us_core_provider: "longport",
+  };
   return (
     <div
       className="modal-shade"
@@ -888,6 +909,316 @@ export default function SettingsPanel({
                     </div>
                   </>
                 )}
+                {tab === "history" && (
+                  <>
+                    <h3>历史 K 线额度治理与免代理数据源</h3>
+                    <p className="muted">
+                      长桥 301607 按自然月去重标的数量计费；通过「四级常看分层 + 大陆免代理直连前复权源分流」根治额度瓶颈，且严守单标不跨源混拼红线。
+                    </p>
+
+                    {histStatus && (
+                      <div className="hist-quota-card">
+                        <div className="hist-quota-head">
+                          <div>
+                            <b>{histStatus.month} 长桥月度历史额度</b>
+                            <small>
+                              本月已用 {histStatus.longport_used_count} 只（软上限{" "}
+                              {histStatus.monthly_new_soft_limit} 只
+                              {histStatus.quota_blocked_count > 0
+                                ? ` · ${histStatus.quota_blocked_count} 只触发 301607 满额`
+                                : ""}
+                              ）
+                            </small>
+                          </div>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                            <span
+                              className={`bt-split-badge ${
+                                histStatus.quota_blocked_count > 0
+                                  ? "tone-danger"
+                                  : histStatus.soft_limit_reached
+                                    ? "tone-warning"
+                                    : "tone-positive"
+                              }`}
+                            >
+                              {histStatus.quota_blocked_count > 0
+                                ? "已触发满额降级"
+                                : histStatus.soft_limit_reached
+                                  ? "触及自动软上限"
+                                  : "额度健康"}
+                            </span>
+                            <button
+                              type="button"
+                              className="bt-link-btn"
+                              onClick={async () => {
+                                try {
+                                  const [hs, cs] = await Promise.all([
+                                    api<HistoryGovernanceStatus>("/history/status"),
+                                    api<BacktestCacheStats>("/cache/backtest"),
+                                  ]);
+                                  setData((old: any) =>
+                                    old ? { ...old, history_status: hs } : old,
+                                  );
+                                  setBtCache(cs);
+                                  setBtCacheErr(false);
+                                  notify("已刷新历史额度与缓存状态");
+                                } catch (e: any) {
+                                  notify(e.message || "刷新历史额度状态失败");
+                                }
+                              }}
+                            >
+                              <RefreshCw size={13} aria-hidden="true" />
+                              <span>刷新</span>
+                            </button>
+                          </div>
+                        </div>
+                        <div className="hist-meter" aria-hidden="true">
+                          <div
+                            className="hist-meter-fill"
+                            style={{
+                              width: `${Math.min(
+                                100,
+                                Math.round(
+                                  (histStatus.longport_used_count /
+                                    Math.max(1, histStatus.monthly_new_soft_limit)) *
+                                    100,
+                                ),
+                              )}%`,
+                            }}
+                          />
+                        </div>
+                        <div className="hist-stats-row tabular">
+                          <span>
+                            分层：T0 必保 {histStatus.tier_counts.T0} · T1 常看{" "}
+                            {histStatus.tier_counts.T1} · T2 懒加载{" "}
+                            {histStatus.tier_counts.T2} · T3 跨月冻结{" "}
+                            {histStatus.tier_counts.T3}
+                          </span>
+                          <span>
+                            缓存来源：长桥 {histStatus.provider_counts.longport} · 东方财富{" "}
+                            {histStatus.provider_counts.eastmoney} · 腾讯{" "}
+                            {histStatus.provider_counts.tencent}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="setting-row">
+                      <div>
+                        <b>启用四级常看分层预算（推荐）</b>
+                        <small>
+                          仅自动维护持仓/收藏/设价（T0）与常看 Top-N（T1）；普通自选（T2）仅实时报价、点开再加载历史。
+                        </small>
+                      </div>
+                      <input
+                        type="checkbox"
+                        aria-label="启用四级常看分层预算"
+                        checked={Boolean(histCfg.tiered_budget_enabled)}
+                        onChange={(e) =>
+                          patch("history", "tiered_budget_enabled", e.target.checked)
+                        }
+                      />
+                    </div>
+
+                    <div className="field-grid">
+                      <label className="field">
+                        T1 常看层热度上限（只）
+                        <input
+                          type="number"
+                          min={5}
+                          max={100}
+                          value={histCfg.hot_top_n}
+                          onChange={(e) =>
+                            patch("history", "hot_top_n", Number(e.target.value))
+                          }
+                        />
+                      </label>
+                      <label className="field">
+                        长桥月度自动拉新软上限（只）
+                        <input
+                          type="number"
+                          min={10}
+                          max={500}
+                          value={histCfg.monthly_new_soft_limit}
+                          onChange={(e) =>
+                            patch(
+                              "history",
+                              "monthly_new_soft_limit",
+                              Number(e.target.value),
+                            )
+                          }
+                        />
+                      </label>
+                    </div>
+
+                    <div className="setting-row">
+                      <div>
+                        <b>跨月冷标的只读冻结（T3）</b>
+                        <small>
+                          上月已缓存但本月未查看的普通自选，跨月后只读展示既有缓存，不自动消耗新月长桥名额。
+                        </small>
+                      </div>
+                      <input
+                        type="checkbox"
+                        aria-label="跨月冷标的只读冻结"
+                        checked={Boolean(histCfg.freeze_cross_month_cold)}
+                        onChange={(e) =>
+                          patch("history", "freeze_cross_month_cold", e.target.checked)
+                        }
+                      />
+                    </div>
+
+                    <div className="setting-row">
+                      <div>
+                        <b>启用免代理公开前复权历史源（东方财富主 + 腾讯热备）</b>
+                        <small>
+                          中国大陆直连无需代理；切源时自动执行整段原子替换，绝不混拼不同前复权口径。
+                        </small>
+                      </div>
+                      <input
+                        type="checkbox"
+                        aria-label="启用免代理公开前复权历史源"
+                        checked={Boolean(histCfg.public_fallback_enabled)}
+                        onChange={(e) =>
+                          patch("history", "public_fallback_enabled", e.target.checked)
+                        }
+                      />
+                    </div>
+
+                    {histCfg.public_fallback_enabled && (
+                      <>
+                        <div className="setting-row">
+                          <div>
+                            <b>22 只宏观基准 ETF 优先走免代理公开源</b>
+                            <small>直接省下 22 个长桥月度历史去重名额。</small>
+                          </div>
+                          <input
+                            type="checkbox"
+                            aria-label="宏观基准 ETF 优先走公开源"
+                            checked={Boolean(histCfg.public_macro_benchmarks)}
+                            onChange={(e) =>
+                              patch("history", "public_macro_benchmarks", e.target.checked)
+                            }
+                          />
+                        </div>
+                        <div className="setting-row">
+                          <div>
+                            <b>港股与沪深 A 股日线优先走免代理公开源</b>
+                            <small>长桥仍负责实时报价、自选同步与估值指标（不耗历史额）。</small>
+                          </div>
+                          <input
+                            type="checkbox"
+                            aria-label="港股与A股日线优先走公开源"
+                            checked={Boolean(histCfg.public_asian_history)}
+                            onChange={(e) =>
+                              patch("history", "public_asian_history", e.target.checked)
+                            }
+                          />
+                        </div>
+                        <div className="setting-row">
+                          <div>
+                            <b>策略回测临时标的优先走免代理公开源</b>
+                            <small>自由试测非自选代码时写入独立回测分区且不占用长桥月度额度。</small>
+                          </div>
+                          <input
+                            type="checkbox"
+                            aria-label="回测临时标的优先走公开源"
+                            checked={Boolean(histCfg.public_backtest_history)}
+                            onChange={(e) =>
+                              patch("history", "public_backtest_history", e.target.checked)
+                            }
+                          />
+                        </div>
+                        <label className="field">
+                          T0 / T1 核心美股历史源偏好
+                          <select
+                            value={histCfg.us_core_provider ?? "longport"}
+                            onChange={(e) =>
+                              patch("history", "us_core_provider", e.target.value)
+                            }
+                          >
+                            <option value="longport">长桥优先（满额自动无感降级东财/腾讯）</option>
+                            <option value="eastmoney">东方财富前复权优先（零耗长桥额度）</option>
+                            <option value="tencent">腾讯证券前复权优先（零耗长桥额度）</option>
+                          </select>
+                        </label>
+                      </>
+                    )}
+
+                    {(histStatus?.available_groups?.length ?? 0) > 0 && (
+                      <div className="hist-groups-box">
+                        <b>自动历史更新的自选分组白名单</b>
+                        <small className="muted">
+                          不勾选任何分组 = 全部自选按 T0/T1 规则维护；勾选指定分组后，仅这些分组参与后台自动历史更新（可排除吃灰大池）。
+                        </small>
+                        <div className="hist-group-chips">
+                          {(histStatus?.available_groups ?? []).map((gName) => {
+                            const selectedList: string[] = histCfg.auto_watchlist_groups ?? [];
+                            const active = selectedList.includes(gName);
+                            return (
+                              <button
+                                key={gName}
+                                type="button"
+                                className={`bt-chip-btn ${active ? "active" : ""}`}
+                                onClick={() => {
+                                  const next = active
+                                    ? selectedList.filter((x) => x !== gName)
+                                    : [...selectedList, gName];
+                                  patch("history", "auto_watchlist_groups", next);
+                                }}
+                              >
+                                {gName}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="setting-row">
+                      <div>
+                        <b>回测临时 K 线缓存管理</b>
+                        <small>
+                          {btCache
+                            ? `当前缓存 ${btCache.total_symbols} 只标的 · ${btCache.total_rows.toLocaleString()} 条日线（约 ${btCache.total_mb_estimate.toFixed(2)} MB）。清理仅释放回测临时分区，绝不影响自选持仓与分析归档。`
+                            : btCacheErr
+                              ? "暂时无法读取回测缓存统计，可重新打开设置重试。"
+                              : "正在统计回测临时缓存占用…"}
+                        </small>
+                      </div>
+                      <button
+                        type="button"
+                        className="button secondary"
+                        disabled={btCacheBusy || !btCache || btCache.total_rows === 0}
+                        onClick={async () => {
+                          setBtCacheBusy(true);
+                          try {
+                            const res = await api<{
+                              deleted_rows: number;
+                              stats: BacktestCacheStats;
+                            }>("/cache/backtest/clear", { method: "POST" });
+                            setBtCache(res.stats);
+                            try {
+                              const hs = await api<HistoryGovernanceStatus>("/history/status");
+                              setData((old: any) =>
+                                old ? { ...old, history_status: hs } : old,
+                              );
+                            } catch {
+                              // 忽略治理状态刷新异常
+                            }
+                            notify(`已清理 ${res.deleted_rows.toLocaleString()} 条回测临时缓存`);
+                          } catch (e: any) {
+                            notify(e.message || "清理回测缓存失败");
+                          } finally {
+                            setBtCacheBusy(false);
+                          }
+                        }}
+                      >
+                        <Trash2 size={14} aria-hidden="true" />
+                        <span>{btCacheBusy ? "清理中…" : "清理回测缓存"}</span>
+                      </button>
+                    </div>
+                  </>
+                )}
                 {tab === "qq" && (
                   <>
                     <h3>QQ 官方机器人</h3>
@@ -1150,41 +1481,6 @@ export default function SettingsPanel({
                         }}
                       >
                         恢复推荐权重
-                      </button>
-                    </div>
-                    <div className="setting-row">
-                      <div>
-                        <b>回测临时 K 线缓存管理</b>
-                        <small>
-                          {btCache
-                            ? `当前缓存 ${btCache.total_symbols} 只标的 · ${btCache.total_rows.toLocaleString()} 条日线（约 ${btCache.total_mb_estimate.toFixed(2)} MB）。清理仅释放回测临时分区，绝不影响自选持仓与分析归档。`
-                            : btCacheErr
-                              ? "暂时无法读取回测缓存统计，可重新打开设置重试。"
-                              : "正在统计回测临时缓存占用…"}
-                        </small>
-                      </div>
-                      <button
-                        type="button"
-                        className="button secondary"
-                        disabled={btCacheBusy || !btCache || btCache.total_rows === 0}
-                        onClick={async () => {
-                          setBtCacheBusy(true);
-                          try {
-                            const res = await api<{
-                              deleted_rows: number;
-                              stats: BacktestCacheStats;
-                            }>("/cache/backtest/clear", { method: "POST" });
-                            setBtCache(res.stats);
-                            notify(`已清理 ${res.deleted_rows.toLocaleString()} 条回测临时缓存`);
-                          } catch (e: any) {
-                            notify(e.message || "清理回测缓存失败");
-                          } finally {
-                            setBtCacheBusy(false);
-                          }
-                        }}
-                      >
-                        <Trash2 size={14} aria-hidden="true" />
-                        <span>{btCacheBusy ? "清理中…" : "清理回测缓存"}</span>
                       </button>
                     </div>
                     <p className="muted">

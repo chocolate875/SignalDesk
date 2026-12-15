@@ -8620,6 +8620,7 @@ p {
   .toast {
     left: 10px;
     right: 10px;
+    transform: none;
     bottom: calc(68px + env(safe-area-inset-bottom));
     max-width: none;
   }
@@ -9932,6 +9933,101 @@ html.theme-switching *::after {
   font-size: 12px;
   color: var(--muted);
   line-height: 1.55;
+}
+
+/* 阶段 2.5：历史 K 线额度治理与按需懒加载横幅 */
+.hist-status-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  padding: 6px 11px;
+  border-radius: 10px;
+  background: var(--soft-blue-bg);
+  border: 1px solid var(--soft-blue-bd);
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.hist-quota-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-cards);
+  background: var(--panel-alt);
+  border: 1px solid var(--line);
+}
+
+.hist-quota-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.hist-quota-head b {
+  display: block;
+  font-size: 13.5px;
+  color: var(--text);
+}
+
+.hist-quota-head small {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.hist-meter {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.hist-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 200ms ease-out;
+}
+
+.hist-stats-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--sub);
+}
+
+.hist-groups-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--panel-alt);
+}
+
+.hist-groups-box b {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.hist-groups-box small {
+  font-size: 12px;
+}
+
+.hist-group-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
 }
 
 /* 1280px 紧凑桌面适配 */

@@ -603,6 +603,7 @@ export default function App() {
   const [backtestMounted, setBacktestMounted] = useState<boolean>(
     () => readWorkspaceViewFromHash() === "backtest",
   );
+  const [loadingHistorySym, setLoadingHistorySym] = useState<string | null>(null);
   const [themeMode, setThemeMode] = useState<ThemeMode>(readInitialThemeMode);
   const [systemDark, setSystemDark] = useState<boolean>(() =>
     typeof window !== "undefined" &&
@@ -638,8 +639,11 @@ export default function App() {
   const [liveEvalBusy, setLiveEvalBusy] = useState(false);
   const [verdictExpanded, setVerdictExpanded] = useState(false);
   const lastLiveEvalAtRef = useRef<number>(0);
+  const selectedRef = useRef<string>(selected);
+  const viewReportedAtRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
+    selectedRef.current = selected;
     setVerdictExpanded(false);
   }, [selected]);
 
@@ -682,6 +686,28 @@ export default function App() {
       window.dispatchEvent(new Event("resize"));
     });
   }, []);
+
+  // 阶段 2.5：仅实盘可见页下、单标的停留 >= 2 秒才上报一次有效查看热度（60 秒前端节流防刷分）
+  useEffect(() => {
+    if (
+      !selected ||
+      lanView ||
+      workspaceView !== "monitor" ||
+      data?.mode !== "live"
+    ) {
+      return;
+    }
+    const sym = selected;
+    const timer = window.setTimeout(() => {
+      if (document.visibilityState !== "visible") return;
+      const nowMs = Date.now();
+      const prevMs = viewReportedAtRef.current[sym] ?? 0;
+      if (nowMs - prevMs < 60_000) return;
+      viewReportedAtRef.current[sym] = nowMs;
+      api(`/stock/${encodeURIComponent(sym)}/view`, { method: "POST" }).catch(() => {});
+    }, 2000);
+    return () => window.clearTimeout(timer);
+  }, [selected, lanView, workspaceView, data?.mode]);
 
   useEffect(() => {
     if (!isMobile || mobileTab !== "chart") return;
@@ -1620,6 +1646,62 @@ export default function App() {
                         )}
                     </div>
                   )}
+                  {stock.history_meta &&
+                    (stock.history_meta.lazy_pending || stock.history_meta.stale_frozen) && (
+                      <div className="hist-status-banner" role="status">
+                        <span>
+                          {stock.history_meta.lazy_pending
+                            ? `普通自选按需加载（${stock.history_meta.tier}，不自动占长桥历史月度名额）`
+                            : `本地缓存截至 ${stock.history_meta.last_bar_date ?? "上月"}（跨月冷标的免耗额冻结）`}
+                        </span>
+                        {!lanView && (
+                          <button
+                            type="button"
+                            className="bt-link-btn"
+                            disabled={loadingHistorySym === stock.symbol}
+                            onClick={async () => {
+                              const sym = stock.symbol;
+                              setLoadingHistorySym(sym);
+                              try {
+                                const r = await api<{ detail?: string }>(
+                                  `/stock/${encodeURIComponent(sym)}/history/load`,
+                                  { method: "POST", timeoutMs: 45000 },
+                                );
+                                notify(r?.detail || `已更新 ${ticker(sym)} 历史日线`);
+                                const d = await api<Detail>(
+                                  `/stock/${encodeURIComponent(sym)}?timeframe=day&session=regular`,
+                                );
+                                if (selectedRef.current === sym) {
+                                  setDetail(d);
+                                }
+                                if (d?.stock) {
+                                  setData((prev) =>
+                                    prev
+                                      ? {
+                                          ...prev,
+                                          stocks: prev.stocks.map((s) =>
+                                            s.symbol === sym ? d.stock : s,
+                                          ),
+                                        }
+                                      : prev,
+                                  );
+                                }
+                              } catch (e: any) {
+                                notify(e.message || "加载历史 K 线失败");
+                              } finally {
+                                setLoadingHistorySym((cur) => (cur === sym ? null : cur));
+                              }
+                            }}
+                          >
+                            {loadingHistorySym === stock.symbol
+                              ? "拉取中…"
+                              : stock.history_meta.lazy_pending
+                                ? "加载历史 K 线"
+                                : "点击更新"}
+                          </button>
+                        )}
+                      </div>
+                    )}
                   {stock.extended_hours?.available &&
                     stock.extended_hours.is_live_session &&
                     stock.extended_hours.price != null && (

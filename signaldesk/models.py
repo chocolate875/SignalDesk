@@ -118,6 +118,24 @@ class AntigravitySettings(StrictModel):
     timeout_seconds: int = Field(default=600, ge=15, le=900)
 
 
+HistoryProviderId = Literal["longport", "eastmoney", "tencent"]
+
+
+class HistorySettings(StrictModel):
+    """阶段 2.5（hist-1.0.0）长桥月度历史 K 线额度治理与免代理多源分流设置（向后兼容旧库）。"""
+
+    tiered_budget_enabled: bool = True
+    hot_top_n: int = Field(default=25, ge=5, le=100)
+    monthly_new_soft_limit: int = Field(default=80, ge=10, le=500)
+    freeze_cross_month_cold: bool = True
+    auto_watchlist_groups: list[str] = Field(default_factory=list, max_length=50)
+    public_fallback_enabled: bool = True
+    public_macro_benchmarks: bool = True
+    public_asian_history: bool = True
+    public_backtest_history: bool = True
+    us_core_provider: HistoryProviderId = "longport"
+
+
 class AnalyzeRequest(StrictModel):
     agent: AgentProviderId | None = None
 
@@ -133,6 +151,7 @@ class Settings(StrictModel):
     qq: QQSettings = Field(default_factory=QQSettings)
     codex: CodexSettings = Field(default_factory=CodexSettings)
     antigravity: AntigravitySettings = Field(default_factory=AntigravitySettings)
+    history: HistorySettings = Field(default_factory=HistorySettings)
 
 
 class AnalysisResult(StrictModel):

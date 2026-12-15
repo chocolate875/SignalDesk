@@ -23,6 +23,12 @@ from .events import EventEngine
 from .extended_hours import summarize_extended_hours
 from .factors import compute_academic_factors, compute_portfolio_correlation_risk
 from .forecast import classify_unprofitable_profile, compute_forecast
+from .history_sources import (
+    EastMoneyHistorySource,
+    HistoryBudgetManager,
+    TencentHistorySource,
+    last_bar_date_str,
+)
 from .indicators import chart_rows, enrich, summarize
 from .instruments import ASIAN_REFERENCE_NAMES, classify_instrument, compute_fund_metrics
 from .macro import (
@@ -112,6 +118,12 @@ class Monitor:
         self.subscription_target: tuple[str, ...] = ()
         self.history_retry_at: dict[str, float] = {}
         self.history_quota = store.get("history-quota:live", {})
+        self.history_budget = HistoryBudgetManager(store)
+        self.public_history_sources = {
+            "eastmoney": EastMoneyHistorySource(store),
+            "tencent": TencentHistorySource(store),
+        }
+        self._history_fetch_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self.next_history_request = 0.0
         self.next_history_check = 0.0
         self.broker_sync_lock = asyncio.Lock()
@@ -191,6 +203,7 @@ class Monitor:
         return target
 
     def update_settings(self, value: Settings):
+        prev_history = self.settings.history
         self.settings = value
         self.store.set("settings", value.model_dump())
         self.notifications.qq.configure(value.qq)
@@ -199,6 +212,9 @@ class Monitor:
         self.agents.update_settings(value)
         self.last_probe = 0
         self.watchlist_retry_at = 0
+        if value.history != prev_history:
+            self.history_retry_at.clear()
+            self.next_history_check = 0
 
     def _load_cached_macro_benchmarks(self, mode: str = "live"):
         """从独立 SQLite 分区加载宏观基准 ETF 日线，不触碰用户自选列表。"""
@@ -434,7 +450,13 @@ class Monitor:
             self.macro_cache = (sig, result)
         return result
 
-    def stock(self, allocation: Allocation, macro: dict | None = None) -> dict:
+    def stock(
+        self,
+        allocation: Allocation,
+        macro: dict | None = None,
+        *,
+        tiers: dict[str, str] | None = None,
+    ) -> dict:
         mode = self.settings.mode
         quote = dict(self.quotes.get((mode, allocation.symbol), {}))
         with self.frame_lock:
@@ -501,8 +523,10 @@ class Monitor:
         }
         summary = {**default_summary, **summaries.get(primary, {})}
         summary["risks"] = list(summary.get("risks") or [])
+        with self.frame_lock:
+            quota_month = self.history_quota.get(allocation.symbol)
         if (mode == "live" and not summary.get("confirmed_price_available")
-                and self.history_quota.get(allocation.symbol) == now.astimezone(HK.timezone).strftime("%Y-%m")):
+                and quota_month == now.astimezone(HK.timezone).strftime("%Y-%m")):
             summary["risks"].insert(0, "长桥本月历史 K 线标的额度已满")
         quote_stale = False
         if mode == "live":
@@ -748,8 +772,87 @@ class Monitor:
             "change_percent": ((last / quote["prev_close"] - 1) * 100)
             if last and quote.get("prev_close")
             else None,
+            "history_meta": self._history_meta_for(
+                allocation,
+                frame,
+                mode,
+                now,
+                confirmed_fresh=bool(summary.get("confirmed_price_available")),
+                tiers=tiers,
+            ),
         }
         return result
+
+    @staticmethod
+    def _frame_last_date(frame, symbol: str) -> str | None:
+        if frame is None or frame.empty:
+            return None
+        try:
+            ts = frame["timestamp"].iloc[-1]
+            dt = ts.to_pydatetime() if hasattr(ts, "to_pydatetime") else datetime.fromisoformat(str(ts))
+            return dt.astimezone(market_for(symbol).timezone).date().isoformat()
+        except Exception:
+            return None
+
+    def _live_tier_map(
+        self,
+        now: datetime,
+        allocs: list[Allocation] | None = None,
+        mode: str = "live",
+    ) -> tuple[dict[str, str], dict[str, bool], dict[str, str | None]]:
+        items = allocs if allocs is not None else self.portfolio(mode)
+        local_map: dict[str, bool] = {}
+        local_last_dates: dict[str, str | None] = {}
+        with self.frame_lock:
+            for a in items:
+                f = self.frames.get((mode, a.symbol, "day"))
+                has_f = f is not None and not f.empty
+                local_map[a.symbol] = has_f
+                if has_f:
+                    local_last_dates[a.symbol] = self._frame_last_date(f, a.symbol)
+        tiers = self.history_budget.classify_allocations(
+            items,
+            self.settings.history,
+            has_local_bars=local_map,
+            local_last_dates=local_last_dates,
+            now=now,
+        )
+        return tiers, local_map, local_last_dates
+
+    def _history_meta_for(
+        self,
+        allocation: Allocation,
+        frame,
+        mode: str,
+        now: datetime,
+        *,
+        confirmed_fresh: bool = True,
+        tiers: dict[str, str] | None = None,
+    ) -> dict:
+        """生成零隐私的历史 K 线分层与来源元数据，供前端展示 T2 懒加载 / T3 跨月冻结提示。"""
+        if mode != "live":
+            return {
+                "tier": "T0",
+                "provider": "demo",
+                "last_bar_date": None,
+                "stale_frozen": False,
+                "lazy_pending": False,
+            }
+        has_bars = frame is not None and not frame.empty
+        if tiers is None:
+            tiers, _, _ = self._live_tier_map(now)
+        tier = tiers.get(allocation.symbol, "T2")
+        prov_rec = self.history_budget.provider_record("live", allocation.symbol) or {}
+        last_date = self._frame_last_date(frame, allocation.symbol) or prov_rec.get("last_bar_date") or None
+        # T3 跨月冻结，或 T2 标的虽有旧缓存但缺失最新应收盘日线，均保留「点击更新」入口防卡死
+        stale_frozen = has_bars and (tier == "T3" or (tier == "T2" and not confirmed_fresh))
+        return {
+            "tier": tier,
+            "provider": str(prov_rec.get("provider") or ("longport" if has_bars else "")),
+            "last_bar_date": last_date,
+            "stale_frozen": stale_frozen,
+            "lazy_pending": tier in {"T2", "T3"} and not has_bars,
+        }
 
     @staticmethod
     def _append_academic_risks(summary: dict, factors: dict | None, is_fund: bool) -> None:
@@ -1185,7 +1288,9 @@ class Monitor:
 
     def stocks(self, macro: dict | None = None) -> list[dict]:
         macro_data = macro if macro is not None else self.macro_regime()
-        return [self.stock(a, macro=macro_data) for a in self.portfolio()]
+        allocs = self.portfolio()
+        tiers = self._live_tier_map(utcnow(), allocs=allocs)[0] if self.settings.mode == "live" else None
+        return [self.stock(a, macro=macro_data, tiers=tiers) for a in allocs]
 
     def invalidate_forecast_caches(self, mode: str | None = None) -> None:
         """清空预测点位、评级与实时试算内存缓存，不重算底层 K 线技术指标。"""
@@ -1790,96 +1895,278 @@ class Monitor:
             await task
             raise
 
+    async def _fetch_and_persist_daily(
+        self,
+        symbol: str,
+        source: str,
+        *,
+        action: str = "full",
+        manual: bool = False,
+        reasons_out: dict[str, str] | None = None,
+    ) -> tuple[bool, str | None, bool]:
+        """统一多源只读历史日线拉取与落盘入口（严守同源红线：切源强制全量 replace_bars）。
+
+        返回 `(changed, provider_used, full_replaced)`。
+        """
+        sym = normalize_symbol(symbol)
+        lock_key = (self.store._bar_source(source), sym)
+        lock = self._history_fetch_locks.setdefault(lock_key, asyncio.Lock())
+        async with lock:
+            return await self._fetch_and_persist_daily_locked(
+                sym, source, action=action, manual=manual, reasons_out=reasons_out
+            )
+
+    async def _fetch_and_persist_daily_locked(
+        self,
+        sym: str,
+        source: str,
+        *,
+        action: str = "full",
+        manual: bool = False,
+        reasons_out: dict[str, str] | None = None,
+    ) -> tuple[bool, str | None, bool]:
+        venue = market_for(sym)
+        now = utcnow()
+        month = self.history_budget.month_key(now)
+        hist_cfg = self.settings.history
+
+        prev_rec = self.history_budget.provider_record(source, sym)
+        prev_provider = str(prev_rec.get("provider")) if (prev_rec and prev_rec.get("provider")) else None
+        # 取 >= 65 根以准确判断本地缓存是否已满足最小长度，避免 len(existing) < 60 恒为真
+        existing = self.store.bars(source, sym, "day", count=65)
+        prev_last_date = last_bar_date_str(existing, venue) if existing else None
+        if prev_provider is None and existing:
+            # 历史旧缓存（阶段 2.5 升级前）默认视作 longport 来源
+            prev_provider = "longport"
+
+        with self.frame_lock:
+            quota_snapshot = dict(self.history_quota)
+        lp_ok, lp_reason = self.history_budget.can_use_longport(
+            sym, hist_cfg, quota_snapshot, manual=manual, now=now
+        )
+        plan = self.history_budget.provider_plan(
+            sym,
+            source,
+            hist_cfg,
+            longport_allowed=lp_ok,
+            longport_available=(self.feed is not None),
+        )
+
+        last_err_msg = ""
+        for prov in plan:
+            switching = prev_provider is not None and prev_provider != prov
+            need_full = (action == "full") or switching or (len(existing) < 60)
+
+            bars: list[dict] = []
+            if prov == "longport":
+                feed = self.feed
+                if feed is None:
+                    continue
+                if time.monotonic() < self.history_retry_at.get(sym, 0) and not manual:
+                    continue
+                try:
+                    bars = await self._read_daily(feed, sym, full=need_full)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    code = getattr(error, "code", None)
+                    if code == 301606:
+                        self.next_history_request = time.monotonic() + 30
+                        self.next_history_check = self.next_history_request
+                        self.history_retry_at[sym] = time.monotonic() + 30
+                        last_err_msg = "触发长桥历史行情限流（301606），请约 30 秒后重试"
+                        # 301606 为 30 秒级临时限流，直接中止本次计划等待冷却，不切源震荡
+                        break
+                    if code == 301607:
+                        with self.frame_lock:
+                            self.history_quota = {k: v for k, v in self.history_quota.items() if v == month}
+                            self.history_quota[sym] = month
+                            quota_to_save = dict(self.history_quota)
+                        self.store.set("history-quota:live", quota_to_save)
+                        last_err_msg = "受长桥月度历史 K 线额度限制（301607），本月暂无法拉取该新标的，可先选用已缓存标的或开启免代理公开源"
+                        # 301607 满额时自动降级继续尝试后续免代理公开源（东财/腾讯）
+                        continue
+                    self.history_retry_at[sym] = time.monotonic() + 1800
+                    last_err_msg = f"拉取历史日线失败（{f'错误码 {code}' if isinstance(code, int) else type(error).__name__}）"
+                    continue
+                if bars:
+                    self.history_budget.record_longport_used(sym, now)
+            else:
+                adapter = self.public_history_sources.get(prov)
+                if adapter is None:
+                    continue
+                try:
+                    bars = await adapter.fetch_daily(sym, count=1000 if need_full else 120, now=now)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    last_err_msg = f"{adapter.label}暂不可用（{type(error).__name__}）"
+                    continue
+
+            if not bars:
+                continue
+
+            # 切源安全阀：禁止用明显残缺或显著倒退的数据覆写本地既有完整缓存
+            new_last_date = last_bar_date_str(bars, venue)
+            if switching and len(existing) >= 60:
+                min_required = min(60, len(existing))
+                date_regressed = False
+                if prev_last_date and new_last_date:
+                    try:
+                        d_old = datetime.fromisoformat(prev_last_date).date()
+                        d_new = datetime.fromisoformat(new_last_date).date()
+                        if (d_old - d_new).days > 10:
+                            date_regressed = True
+                    except ValueError:
+                        pass
+                if len(bars) < min_required or date_regressed:
+                    last_err_msg = f"候选源 {prov} 返回样本不足或末日显著滞后，已保留本地既有完整缓存"
+                    continue
+
+            # 同源拆股检测；若未切源但检测到复权漂移，补全量并原子替换
+            shifted = False
+            if (not switching) and existing:
+                shifted = self._detect_split_adjustment(existing[-30:], bars, market=venue)
+                if shifted and (not need_full):
+                    if prov == "longport" and self.feed is not None:
+                        try:
+                            full_bars = await self._read_daily(self.feed, sym, full=True)
+                            if full_bars:
+                                bars = full_bars
+                        except Exception:
+                            pass
+                    elif prov in self.public_history_sources:
+                        try:
+                            full_bars = await self.public_history_sources[prov].fetch_daily(sym, count=1000, now=now)
+                            if full_bars:
+                                bars = full_bars
+                        except Exception:
+                            pass
+
+            full_replace = switching or shifted or (not existing)
+            changed = (
+                self.store.replace_bars(source, sym, "day", bars)
+                if full_replace
+                else self.store.put_bars(source, sym, "day", bars)
+            )
+            self.history_budget.record_provider(
+                source, sym, prov, last_bar_date=last_bar_date_str(bars, venue)
+            )
+            return bool(changed), prov, full_replace
+
+        if reasons_out is not None:
+            if last_err_msg:
+                reasons_out[sym] = last_err_msg
+            elif lp_reason == "301607_blocked":
+                reasons_out[sym] = "受长桥月度历史 K 线额度限制（301607）且公开源暂未返回数据，可先选用已缓存标的回测"
+            elif lp_reason == "soft_limit_reached":
+                reasons_out[sym] = "已达本月长桥自动拉新软上限且公开源暂未返回数据，可在设置中调整上限或手动加载"
+            elif self.feed is None:
+                reasons_out[sym] = "实盘行情未连接且公开历史源暂未返回足够前复权日线"
+            else:
+                reasons_out[sym] = "暂未获取到足够的前复权历史日线"
+        return False, None, False
+
     async def _backfill_missing_history(self, symbols: list[str]):
-        """The only worker that pulls history, including the macro benchmark ETFs."""
+        """四级分层历史预算与混合多源后台维护器（绝不无差别预拉普通自选或打爆 301607）。"""
         feed = self.feed
         if feed is None:
             return
         now = utcnow()
         venues = {market_for(symbol) for symbol in symbols} | {US}
-        # Give the provider time to publish the adjusted candle after the local close.
-        expected = {venue: latest_expected_end(now - timedelta(seconds=30), "day", "regular", venue)
-                    for venue in venues}
-        month = now.astimezone(HK.timezone).strftime("%Y-%m")
-        targets = [(symbol, "live") for symbol in symbols]
-        monitored = set(symbols)
+        expected = {
+            venue: latest_expected_end(now - timedelta(seconds=30), "day", "regular", venue)
+            for venue in venues
+        }
+        month = self.history_budget.month_key(now)
+        tiers, local_map, local_last_dates = self._live_tier_map(now)
+        used_this_month = self.history_budget.longport_used_symbols(now)
+
+        # 仅自动维护 T0 必保层、T1 常看层，以及本月已激活（已用名额或本月已有本地缓存）的标的；未加载 T2 与跨月冻结 T3 严格跳过
+        targets: list[tuple[str, str]] = []
+        for symbol in symbols:
+            tier = tiers.get(symbol, "T1")
+            last_d = local_last_dates.get(symbol) or ""
+            same_month_local = len(last_d) >= 7 and last_d[:7] >= month
+            if tier in {"T0", "T1"} or (
+                tier == "T2"
+                and local_map.get(symbol)
+                and (symbol in used_this_month or same_month_local)
+            ):
+                targets.append((symbol, "live"))
+
+        monitored = {s for s, _ in targets}
         targets.extend((symbol, "macro-live") for symbol in MACRO_BENCHMARK_SYMBOLS if symbol not in monitored)
+
         for symbol, source in targets:
-            await asyncio.sleep(0)  # A cache-only pass still yields to the quote consumer.
+            await asyncio.sleep(0)
             if self.feed is not feed or self.settings.mode != "live":
+                return
+            if time.monotonic() + HISTORY_REQUEST_INTERVAL + 1.0 < self.next_history_request:
                 return
             venue = market_for(symbol)
             end = expected[venue]
-            if (end is None or time.monotonic() < self.history_retry_at.get(symbol, 0)
-                    or self.history_quota.get(symbol) == month):
+            if end is None or time.monotonic() < self.history_retry_at.get(symbol, 0):
                 continue
             with self.frame_lock:
-                frame = (self.frames.get(("live", symbol, "day")) if source == "live"
-                         else self.macro_frames.get(("live", symbol)))
+                frame = (
+                    self.frames.get(("live", symbol, "day"))
+                    if source == "live"
+                    else self.macro_frames.get(("live", symbol))
+                )
                 benchmark = self._benchmark_frame("live", symbol) if symbol in MACRO_BENCHMARK_SYMBOLS else None
             if benchmark is not None and benchmark is not frame and self._history_action(benchmark, end, venue) is None:
                 if source == "macro-live":
-                    continue  # A fresh stock cache also serves the benchmark after it leaves the watchlist.
+                    continue
                 if frame is None or frame.empty:
                     cached = self.store.bars("macro-live", symbol, "day")
                     if cached:
-                        self.store.put_bars("live", symbol, "day", cached)
+                        self.store.replace_bars("live", symbol, "day", cached)
+                        bm_prov = self.history_budget.provider_record("macro-live", symbol)
+                        if bm_prov and bm_prov.get("provider"):
+                            self.history_budget.record_provider(
+                                "live", symbol, str(bm_prov["provider"]), last_bar_date=bm_prov.get("last_bar_date")
+                            )
                         await self._rebuild_history(symbol, initial=True)
                         continue
             action = self._history_action(frame, end, venue)
             if action is None:
                 continue
-            try:
-                bars = await self._read_daily(feed, symbol, full=action == "full")
-                if not bars:
+
+            changed, prov_used, full_replaced = await self._fetch_and_persist_daily(
+                symbol, source, action=action, manual=False
+            )
+            if self.feed is not feed or self.settings.mode != "live":
+                return
+            if prov_used is None:
+                if time.monotonic() >= self.history_retry_at.get(symbol, 0):
                     self.history_retry_at[symbol] = time.monotonic() + HISTORY_RETRY_INTERVAL
-                    continue
-                existing = self.store.bars(source, symbol, "day", count=30)
-                shifted = self._detect_split_adjustment(existing, bars, market=venue)
-                if shifted and action == "incremental":
-                    bars = await self._read_daily(feed, symbol, full=True)
-                    if not bars:
-                        self.history_retry_at[symbol] = time.monotonic() + HISTORY_RETRY_INTERVAL
-                        continue
-                if self.feed is not feed or self.settings.mode != "live":
+                if time.monotonic() + HISTORY_REQUEST_INTERVAL + 1.0 < self.next_history_request:
                     return
-                changed = (self.store.replace_bars(source, symbol, "day", bars) if shifted
-                           else self.store.put_bars(source, symbol, "day", bars))
-                if changed and source == "live":
-                    events = await self._rebuild_history(symbol, initial=action == "full" or shifted)
-                    await self.on_events(events)
-                elif changed:
-                    all_bars = self.store.bars(source, symbol, "day")
-                    enriched = await asyncio.to_thread(enrich, all_bars, "day", utcnow(), self.settings.rules)
-                    with self.frame_lock:
-                        self.macro_frames[("live", symbol)] = enriched
-                        self.macro_cache = None
-                        if symbol == "SPY.US":
-                            self.academic_factors.clear()
-                            self.forecast_cache.clear()
-                            self.live_eval_cache.clear()
+                continue
+            if changed and source == "live":
+                events = await self._rebuild_history(symbol, initial=action == "full" or full_replaced)
+                await self.on_events(events)
+            elif changed:
+                all_bars = self.store.bars(source, symbol, "day")
+                enriched = await asyncio.to_thread(enrich, all_bars, "day", utcnow(), self.settings.rules)
                 with self.frame_lock:
-                    updated = (self.frames.get(("live", symbol, "day")) if source == "live"
-                               else self.macro_frames.get(("live", symbol)))
-                outstanding = self._history_action(updated, end, venue)
-                if outstanding:
-                    delay = 3600 if outstanding == "full" else HISTORY_RETRY_INTERVAL
-                    self.history_retry_at[symbol] = time.monotonic() + delay
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:
-                code = getattr(error, "code", None)
-                if code == 301606:
-                    # Cool down the shared history budget rather than trying the next ticker immediately.
-                    self.next_history_request = time.monotonic() + 30
-                    self.next_history_check = self.next_history_request
-                    return
-                if code == 301607:
-                    self.history_quota = {key: value for key, value in self.history_quota.items() if value == month}
-                    self.history_quota[symbol] = month
-                    self.store.set("history-quota:live", self.history_quota)
-                else:
-                    self.history_retry_at[symbol] = time.monotonic() + 1800
+                    self.macro_frames[("live", symbol)] = enriched
+                    self.macro_cache = None
+                    if symbol == "SPY.US":
+                        self.academic_factors.clear()
+                        self.forecast_cache.clear()
+                        self.live_eval_cache.clear()
+            with self.frame_lock:
+                updated = (
+                    self.frames.get(("live", symbol, "day"))
+                    if source == "live"
+                    else self.macro_frames.get(("live", symbol))
+                )
+            outstanding = self._history_action(updated, end, venue)
+            if outstanding:
+                delay = 3600 if outstanding == "full" else HISTORY_RETRY_INTERVAL
+                self.history_retry_at[symbol] = time.monotonic() + delay
 
     async def _connect(self):
         if not self.vault.configured("longport"):
@@ -2568,11 +2855,77 @@ class Monitor:
         """仅清空回测临时缓存分区（backtest-live-fwd-v3 / backtest-demo），绝不触碰实盘或分析归档。"""
         r_live = self.store.clear_bar_source("backtest-live")
         r_demo = self.store.clear_bar_source("backtest-demo")
+        self.history_budget.clear_provider_prefix("backtest-live")
         return {
             "ok": True,
             "deleted_rows": r_live["deleted_rows"] + r_demo["deleted_rows"],
             "deleted_symbols": r_live["deleted_symbols"] + r_demo["deleted_symbols"],
             "stats": self.backtest_cache_stats(),
+        }
+
+    def record_stock_view(self, symbol: str) -> dict:
+        """记录用户在单个标的停留 >= 2 秒的有效查看热度，驱动 T1 常看层分层（仅实盘监控列表生效）。"""
+        sym = normalize_symbol(symbol)
+        mode = self.settings.mode
+        known = {a.symbol for a in self.portfolio(mode)}
+        if sym not in known:
+            raise ValueError("股票不在当前监控列表")
+        if mode != "live":
+            return {"ok": True, "symbol": sym, "ignored": True}
+        entry = self.history_budget.record_view(sym)
+        return {"ok": True, "symbol": sym, **entry}
+
+    async def load_stock_history_on_demand(self, symbol: str) -> dict:
+        """T2 普通自选懒加载 / T3 跨月冷标的手动按需更新历史 K 线并立刻重建指标。"""
+        sym = normalize_symbol(symbol)
+        mode = self.settings.mode
+        known = {a.symbol for a in self.portfolio(mode)}
+        if sym not in known:
+            raise ValueError("股票不在当前监控列表")
+        if mode != "live":
+            return {"ok": True, "symbol": sym, "provider": "demo", "detail": "演示模式已内置完整合成历史日线"}
+        self.history_budget.record_view(sym)
+        reasons: dict[str, str] = {}
+        _, prov, full_replaced = await self._fetch_and_persist_daily(
+            sym, "live", action="full", manual=True, reasons_out=reasons
+        )
+        if prov is None:
+            raise ValueError(reasons.get(sym) or "暂未能拉取该标的的历史 K 线，请稍后重试")
+        events = await self._rebuild_history(sym, initial=True if full_replaced else False)
+        await self.on_events(events)
+        prov_label = {"longport": "长桥前复权", "eastmoney": "东方财富前复权", "tencent": "腾讯前复权"}.get(prov, prov)
+        return {
+            "ok": True,
+            "symbol": sym,
+            "provider": prov,
+            "detail": f"已通过 {prov_label} 更新 {sym} 历史日线",
+        }
+
+    def history_governance_status(self) -> dict:
+        """返回本月长桥历史额度、T0–T3 分层分布、多源占比与可选自选分组列表。"""
+        mode = self.settings.mode
+        now = utcnow()
+        allocs = self.portfolio(mode)
+        _, local_map, local_last_dates = self._live_tier_map(now, allocs=allocs, mode=mode)
+        with self.frame_lock:
+            quota_snapshot = dict(self.history_quota)
+        summary = self.history_budget.summary_status(
+            allocs,
+            self.settings.history,
+            has_local_bars=local_map,
+            local_last_dates=local_last_dates,
+            quota_blocked=quota_snapshot,
+            now=now,
+        )
+        groups = [
+            g["name"]
+            for g in (self.watchlist_groups if mode == "live" else demo.watchlist_groups())
+            if isinstance(g, dict) and g.get("name")
+        ]
+        return {
+            **summary,
+            "mode": mode,
+            "available_groups": list(dict.fromkeys(groups)),
         }
 
     def _names_lookup(self, mode: str) -> dict[str, str]:
@@ -2623,8 +2976,12 @@ class Monitor:
         for src in (active_mode, f"macro-{active_mode}", bt_source):
             bars = self.store.bars(src, sym, "day", count=2000)
             if len(bars) >= 60:
-                # 实盘回测临时分区若末根超过 5 个自然日且券商在线，先尝试增量/重拉刷新，失败则优雅回退缓存
-                if src == "backtest-live" and active_mode == "live" and self.feed is not None:
+                # 实盘回测临时分区若末根超过 5 个自然日且任一可用历史源在线，先尝试刷新，失败则优雅回退缓存
+                can_refresh_bt = self.feed is not None or (
+                    self.settings.history.public_fallback_enabled
+                    and self.settings.history.public_backtest_history
+                )
+                if src == "backtest-live" and active_mode == "live" and can_refresh_bt:
                     try:
                         last_dt = datetime.fromisoformat(str(bars[-1]["timestamp"]).replace("Z", "+00:00"))
                         if (now - last_dt).days > 5:
@@ -2648,53 +3005,17 @@ class Monitor:
                 reasons_out[sym] = "演示合成数据生成失败"
             return None
 
-        # 4) 实盘模式仅通过只读 LongPort 接口按需补数并严格写入独立分区 backtest-live-fwd-v3
-        feed = self.feed
-        if feed is None:
-            if stale_bt_bars is not None:
-                return await asyncio.to_thread(enrich, stale_bt_bars, "day", now, self.settings.rules, venue)
-            if reasons_out is not None:
-                reasons_out[sym] = "实盘行情未连接且本地暂无该标的历史缓存，请先选用已缓存标的或等待连接恢复"
-            return None
-        month = now.astimezone(HK.timezone).strftime("%Y-%m")
-        if self.history_quota.get(sym) == month:
-            if stale_bt_bars is not None:
-                return await asyncio.to_thread(enrich, stale_bt_bars, "day", now, self.settings.rules, venue)
-            if reasons_out is not None:
-                reasons_out[sym] = "受长桥月度历史 K 线额度限制（301607），本月暂无法拉取该新标的，可先选用已缓存标的回测"
-            return None
-        if time.monotonic() < self.history_retry_at.get(sym, 0):
-            if stale_bt_bars is not None:
-                return await asyncio.to_thread(enrich, stale_bt_bars, "day", now, self.settings.rules, venue)
-            if reasons_out is not None:
-                reasons_out[sym] = "长桥历史 K 线请求冷却中（防限流），请稍后重试"
-            return None
-        try:
-            bars = await self._read_daily(feed, sym, full=True)
-        except Exception as error:
-            code = getattr(error, "code", None)
-            if code == 301606:
-                self.history_retry_at[sym] = time.monotonic() + 30
-                if stale_bt_bars is None and reasons_out is not None:
-                    reasons_out[sym] = "触发长桥历史行情限流（301606），请约 30 秒后重试"
-            elif code == 301607:
-                self.history_quota[sym] = month
-                self.store.set("history-quota:live", self.history_quota)
-                if stale_bt_bars is None and reasons_out is not None:
-                    reasons_out[sym] = "受长桥月度历史 K 线额度限制（301607），本月暂无法拉取该新标的，可先选用已缓存标的回测"
-            elif stale_bt_bars is None and reasons_out is not None:
-                reasons_out[sym] = f"拉取历史日线失败（{f'错误码 {code}' if isinstance(code, int) else type(error).__name__}）"
-            if stale_bt_bars is not None:
-                return await asyncio.to_thread(enrich, stale_bt_bars, "day", now, self.settings.rules, venue)
-            return None
-        if not bars:
-            if stale_bt_bars is not None:
-                return await asyncio.to_thread(enrich, stale_bt_bars, "day", now, self.settings.rules, venue)
-            if reasons_out is not None:
-                reasons_out[sym] = "券商未返回足够的前复权历史日线"
-            return None
-        self.store.replace_bars("backtest-live", sym, "day", bars)
-        return await asyncio.to_thread(enrich, bars, "day", now, self.settings.rules, venue)
+        # 4) 实盘模式统一走多源只读历史引擎（优先免代理直连源分流，严禁跨源混拼，零消耗实盘自选）
+        _, prov_used, _ = await self._fetch_and_persist_daily(
+            sym, "backtest-live", action="full", manual=True, reasons_out=reasons_out
+        )
+        if prov_used is not None:
+            fresh_bars = self.store.bars("backtest-live", sym, "day", count=2000)
+            if len(fresh_bars) >= 60:
+                return await asyncio.to_thread(enrich, fresh_bars, "day", now, self.settings.rules, venue)
+        if stale_bt_bars is not None:
+            return await asyncio.to_thread(enrich, stale_bt_bars, "day", now, self.settings.rules, venue)
+        return None
 
     def _resolve_backtest_request(self, req: BacktestRequest, mode: str) -> BacktestRequest:
         if req.items:
