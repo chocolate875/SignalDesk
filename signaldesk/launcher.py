@@ -284,17 +284,25 @@ def start_desktop(
             arguments.append("--lan")
         err_log = directory / _STARTUP_LOG_NAME
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-        with err_log.open("wb") as err_stream:
+        try:
+            with err_log.open("wb") as err_stream:
+                child = subprocess.Popen(
+                    arguments,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=err_stream,
+                    creationflags=creationflags,
+                )
+        except OSError:
+            err_log = None
             child = subprocess.Popen(
                 arguments,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                stderr=err_stream,
+                stderr=subprocess.DEVNULL,
                 creationflags=creationflags,
             )
     wait_for_desktop(directory, port, background, child, log_file=err_log)
-    if err_log is not None:
-        err_log.unlink(missing_ok=True)
 
 
 def already_running(port: int) -> bool:
