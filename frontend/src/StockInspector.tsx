@@ -570,7 +570,11 @@ function ForecastCard({
             >
               <TriangleAlert size={15} />
               <div className="cooling-off-body">
-                <b>防接飞刀冷静期生效（暂不给买入评级）</b>
+                <b>
+                  {rating.cooling_off.macro_only
+                    ? "宏观流动性挤兑警戒（暂不给买入评级）"
+                    : "防接飞刀冷静期生效（暂不给买入评级）"}
+                </b>
                 <span>
                   {rating.cooling_off.reasons?.[0] ??
                     "短期波动剧烈放大，原有支撑位有效率下降，建议等待波动收窄后再复核。"}

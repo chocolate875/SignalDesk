@@ -374,23 +374,27 @@ def test_cooling_off_guardrail_for_atr_shock_vol_shift_and_liquidity_crunch():
     assert fc_base["rating"]["cooling_off"]["active"] is False
     assert TIER_ORDER.index(fc_base["rating"]["code"]) >= TIER_ORDER.index("buy")
 
-    # 1) 宏观触发全面流动性挤兑：冷静期封顶 hold，但绝不篡改客观 score 与买卖价位
+    # 1) 宏观触发全面流动性挤兑：冷静期封顶 hold，但区分 macro_only vs stock_shock，绝不篡改客观 score 与买卖价位
     crunch_macro = {"risk_gauge": {"red_count": 4}, "cross_asset": {"shock": {"code": "liquidity_crunch"}}}
     fc_crunch = compute_forecast(frame, strong_summary, research, plan, factors=calm_factors, macro=crunch_macro)
     assert fc_crunch["rating"]["cooling_off"]["active"] is True
+    assert fc_crunch["rating"]["cooling_off"]["stock_shock"] is False
+    assert fc_crunch["rating"]["cooling_off"]["macro_only"] is True
     assert fc_crunch["rating"]["cooling_off"]["macro_shock_code"] == "liquidity_crunch"
     assert TIER_ORDER.index(fc_crunch["rating"]["code"]) <= TIER_ORDER.index("hold")
     assert fc_crunch["rating"]["score"] == fc_base["rating"]["score"]
     assert fc_crunch["levels"]["buy_low"] == fc_base["levels"]["buy_low"]
 
-    # 2) 短长波动率跃升切换 + 近 5 日急跌 <= -4%：触发冷静期封顶 hold
+    # 2) 短长波动率跃升切换 + 近 5 日急跌 <= -4%：触发个股级冷静期封顶 hold
     shift_factors = {**calm_factors, "vol_accel_ratio": 1.85, "vol_regime_shift": True, "ret_5d_pct": -6.2}
     fc_shift = compute_forecast(frame, strong_summary, research, plan, factors=shift_factors)
     assert fc_shift["rating"]["cooling_off"]["active"] is True
+    assert fc_shift["rating"]["cooling_off"]["stock_shock"] is True
+    assert fc_shift["rating"]["cooling_off"]["macro_only"] is False
     assert TIER_ORDER.index(fc_shift["rating"]["code"]) <= TIER_ORDER.index("hold")
     assert any("HV10/HV60" in g for g in fc_shift["rating"]["guardrails"])
 
-    # 3) 近 3 日单日暴跌 >= 3.0×ATR14 且尚未反包：触发防接飞刀冷静期封顶 hold
+    # 3) 近 3 日单日暴跌 >= 3.0×ATR14 且尚未反包：触发个股级防接飞刀冷静期封顶 hold
     shock_bars = [dict(b) for b in bars]
     atr_est = float(frame["atr"].iloc[-2])
     prev_c = float(shock_bars[-2]["close"])
@@ -406,8 +410,25 @@ def test_cooling_off_guardrail_for_atr_shock_vol_shift_and_liquidity_crunch():
     shock_plan = {**plan, "close": crash_c}
     fc_atr = compute_forecast(shock_frame, {**strong_summary, "close": crash_c}, research, shock_plan, factors=calm_factors)
     assert fc_atr["rating"]["cooling_off"]["active"] is True
+    assert fc_atr["rating"]["cooling_off"]["stock_shock"] is True
+    assert fc_atr["rating"]["cooling_off"]["macro_only"] is False
     assert (fc_atr["rating"]["cooling_off"]["max_drop_atr_3d"] or 0.0) >= 3.0
     assert TIER_ORDER.index(fc_atr["rating"]["code"]) <= TIER_ORDER.index("hold")
+
+    # 3.5) 左栏行动标签分层：仅宏观挤兑红灯不把全列表覆盖为「巨震冷静」，仅强趋势观察股转「暂缓低吸」；个股自身巨震才标「巨震冷静」
+    from signaldesk.models import Allocation
+    from signaldesk.service import Monitor
+
+    watch_alloc = Allocation(symbol="NVDA.US", name="英伟达", watch_only=True)
+    watch_plan = {**plan, "watch_only": True, "in_long": False}
+    v_macro_strong = Monitor._build_verdict(watch_alloc, {**strong_summary, "risks": []}, research, watch_plan, factors=calm_factors, forecast=fc_crunch)
+    v_macro_weak = Monitor._build_verdict(watch_alloc, {**strong_summary, "state": "weak", "risks": []}, research, watch_plan, factors=calm_factors, forecast=fc_crunch)
+    v_macro_neutral = Monitor._build_verdict(watch_alloc, {**strong_summary, "state": "neutral", "risks": []}, research, watch_plan, factors=calm_factors, forecast=fc_crunch)
+    v_stock_shock = Monitor._build_verdict(watch_alloc, {**strong_summary, "state": "weak", "risks": []}, research, watch_plan, factors=shift_factors, forecast=fc_shift)
+    assert v_macro_strong["action"] == "暂缓低吸"
+    assert v_macro_weak["action"] == "弱势观望"
+    assert v_macro_neutral["action"] == "震荡观望"
+    assert v_stock_shock["action"] == "巨震冷静"
 
     # 4) 白名单脱敏透传与 Agent 事件归因提示词校验
     snap = safe_snapshot(

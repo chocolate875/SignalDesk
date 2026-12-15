@@ -1203,9 +1203,15 @@ class Monitor:
 
             cooling = ((forecast or {}).get("rating") or {}).get("cooling_off") or {}
             cooling_active = bool(cooling.get("active"))
-            if cooling_active and not held:
+            stock_cooling = bool(
+                cooling.get("stock_shock")
+                if "stock_shock" in cooling
+                else (cooling_active and cooling.get("macro_shock_code") != "liquidity_crunch")
+            )
+            macro_cooling_only = bool(cooling_active and not stock_cooling)
+            if stock_cooling and not held:
                 action, tone, priority = "巨震冷静", "warning", 4
-                action_meaning = "标的触发单日巨震、波动跃升或全市场流动性挤兑，防接飞刀冷静期暂不提示低吸"
+                action_meaning = "个股触发单日巨震或短波跃升急跌，防接飞刀冷静期暂不提示低吸"
                 c_reason = (cooling.get("reasons") or ["近期波动剧烈"])[0]
                 headline = f"防接飞刀冷静期：{c_reason}（{val_brief}）。"
                 next_step = f"暂缓机械低吸，等待连续 2–3 日不破新低或短波回落，并结合官方 Agent 核对事件归因。{exp_note}"
@@ -1223,6 +1229,11 @@ class Monitor:
                         else f"建议补充计划失效价并观察后续日线能否止跌走强，必要时使用 Codex 手动复核。{exp_note}"
                     )
                 )
+            elif watch_only and state == "strong" and not risks and macro_cooling_only:
+                action, tone, priority = "暂缓低吸", "warning", 5
+                action_meaning = "个股日线趋势偏强，但全市场触发流动性挤兑红灯，暂缓低吸追买"
+                headline = f"个股趋势偏强{trait_suffix}，但全市场处于「全面流动性挤兑」红灯，暂缓低吸（{val_brief}）。"
+                next_step = f"保留观察跟踪，待全市场流动性挤兑红灯解除或大盘/黄金企稳后再评估分批介入。{exp_note}"
             elif watch_only and state == "strong" and not risks:
                 action, tone, priority = "关注买点", "positive", 5
                 action_meaning = "观察标的日线趋势偏强且无明显技术风险，可结合参考买点关注入场节奏"

@@ -1,5 +1,16 @@
 # 版本验收记录
 
+## 2026-12-16 左栏「巨震冷静」标签与全市场宏观挤兑红灯分层解耦
+
+- **问题根因与分层修复（[forecast.py](../signaldesk/forecast.py)、[security.py](../signaldesk/security.py)、[service.py](../signaldesk/service.py)、[types.ts](../frontend/src/types.ts)、[WatchlistRail.tsx](../frontend/src/WatchlistRail.tsx)、[StockInspector.tsx](../frontend/src/StockInspector.tsx)）**：
+  - 原逻辑在全市场触发 `liquidity_crunch`（近 20 日 `SPY`/`GLD`/`IBIT` 同跌且 `VIX >= 22`）时将所有未持仓标的左栏行动标签一刀切覆盖为 `巨震冷静`，遮蔽个股自身强弱差异；
+  - 在 `rating.cooling_off` 新增向后兼容字段 `stock_shock` 与 `macro_only`（同步加入 `safe_snapshot` 白名单）：
+    - **顶栏宏观红灯 + 右栏评级封顶至 `hold` 与警示横幅保持不变**（右栏横幅按 `macro_only` 区分「宏观流动性挤兑警戒」与「防接飞刀冷静期生效」）；
+    - **左栏行动标签解耦**：仅当个股自身触发单日跌超 `3.0×ATR14` 或 `HV10/HV60` 波动跃升急跌（`stock_shock=True`）时标为 **`巨震冷静`**；仅宏观红灯生效（`macro_only=True`）时保留每只股票原本的 `弱势观望` / `震荡观望` / `持有观察` 等状态，仅将原本 `关注买点` 的强趋势观察股转为 **`暂缓低吸`**（并在图例补充说明）。
+- **验证与文档同步**：
+  - 更新 [docs/signals.md](../docs/signals.md) 与 [test_forecast.py](../tests/test_forecast.py)（新增 `stock_shock`/`macro_only` 与 `Monitor._build_verdict()` 4 场景断言）；
+  - 全量检查通过：`ruff check signaldesk tests` 0 告警、前端 `tsc -b && vite build` 零错误构建、`test_forecast.py` + `test_macro.py` 18 passed、`test_no_private_runtime_files_tracked` 通过。
+
 ## 2026-12-15 规划 `bt-2.0.0` 自由 Python 策略引擎、移除旧版 3 行表达式脚本与分股组合标题优化
 
 - **路线图升级（[TODO.md](../TODO.md)）**：

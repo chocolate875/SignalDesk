@@ -251,7 +251,16 @@ def safe_snapshot(
                     {
                         "cooling_off": {
                             k: (rating.get("cooling_off") or {}).get(k)
-                            for k in ("active", "reasons", "vol_accel_ratio", "vol_regime_shift", "max_drop_atr_3d", "macro_shock_code")
+                            for k in (
+                                "active",
+                                "stock_shock",
+                                "macro_only",
+                                "reasons",
+                                "vol_accel_ratio",
+                                "vol_regime_shift",
+                                "max_drop_atr_3d",
+                                "macro_shock_code",
+                            )
                         }
                     }
                     if rating.get("cooling_off")

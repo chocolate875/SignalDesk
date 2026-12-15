@@ -1184,17 +1184,22 @@ def compute_forecast(
             else f"短期波动状态切换叠加近5日下跌 {ret_5d_val:+.1f}%，暂缓低吸提示"
         )
 
+    stock_cooling_reasons = list(cooling_reasons)
     macro_shock_code = str(((macro or {}).get("cross_asset") or {}).get("shock", {}).get("code") or "")
     if macro_shock_code == "liquidity_crunch":
         cooling_reasons.append("全市场触发「全面流动性挤兑」红灯（股/币/金同跌），防接飞刀冷静期暂不给出买入提示")
 
     cooling_active = bool(cooling_reasons)
+    stock_shock = bool(stock_cooling_reasons)
+    macro_only = bool(cooling_active and not stock_shock)
     if cooling_active:
         cap_tier("hold")
         for reason in cooling_reasons:
             guardrails.append(reason)
     cooling_off = {
         "active": cooling_active,
+        "stock_shock": stock_shock,
+        "macro_only": macro_only,
         "reasons": cooling_reasons,
         "vol_accel_ratio": vol_accel_val,
         "vol_regime_shift": bool(fac.get("vol_regime_shift")),

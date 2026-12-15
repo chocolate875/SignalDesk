@@ -361,6 +361,8 @@ export type LossProfile = {
 };
 export type CoolingOffInfo = {
   active: boolean;
+  stock_shock?: boolean;
+  macro_only?: boolean;
   reasons: string[];
   vol_accel_ratio: number | null;
   vol_regime_shift: boolean;
