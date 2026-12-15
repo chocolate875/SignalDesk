@@ -161,19 +161,41 @@ def test_treasury_3m_probit_and_real_yield_gap():
     assert legacy_curve["spread_10y_3m_bp"] is None
 
 
+_MACRO_BENCH_CACHE: dict[str, tuple[dict[str, list[dict]], dict[str, pd.DataFrame]]] = {}
+
+
+def _base_macro_benchmarks(now: datetime) -> tuple[dict[str, list[dict]], dict[str, pd.DataFrame]]:
+    """按日期缓存 22 只宏观基准的尾部 300 根日线与富化帧（覆盖 MA200 与 60 日相关性），避免多场景重复富化。"""
+    key = now.isoformat()
+    cached = _MACRO_BENCH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    rules = Settings().rules
+    bars_map: dict[str, list[dict]] = {}
+    frames_map: dict[str, pd.DataFrame] = {}
+    for sym in MACRO_BENCHMARK_SYMBOLS:
+        bars = make_benchmark_bars(sym, now)[-300:]
+        bars_map[sym] = bars
+        frames_map[sym] = enrich(bars, "day", now, rules)
+    _MACRO_BENCH_CACHE[key] = (bars_map, frames_map)
+    return bars_map, frames_map
+
+
 def _make_trend_frames(now: datetime, uptrend: bool) -> dict[str, pd.DataFrame]:
     rules = Settings().rules
-    frames = {}
-    for sym in MACRO_BENCHMARK_SYMBOLS:
-        bars = make_benchmark_bars(sym, now)
-        if not uptrend and sym in {"SPY.US", "QQQ.US"}:
-            # 末端下跌跌破 MA200
-            for idx in range(max(0, len(bars) - 65), len(bars)):
-                factor = 1.0 - 0.0042 * (idx - (len(bars) - 65))
-                bars[idx]["close"] = round(bars[idx]["close"] * factor, 3)
-                bars[idx]["open"] = bars[idx]["close"]
-                bars[idx]["high"] = bars[idx]["close"] * 1.005
-                bars[idx]["low"] = bars[idx]["close"] * 0.995
+    base_bars, base_frames = _base_macro_benchmarks(now)
+    if uptrend:
+        return dict(base_frames)
+    frames = dict(base_frames)
+    for sym in ("SPY.US", "QQQ.US"):
+        bars = [dict(b) for b in base_bars[sym]]
+        # 末端下跌跌破 MA200
+        for idx in range(max(0, len(bars) - 65), len(bars)):
+            factor = 1.0 - 0.0042 * (idx - (len(bars) - 65))
+            bars[idx]["close"] = round(bars[idx]["close"] * factor, 3)
+            bars[idx]["open"] = bars[idx]["close"]
+            bars[idx]["high"] = bars[idx]["close"] * 1.005
+            bars[idx]["low"] = bars[idx]["close"] * 0.995
         frames[sym] = enrich(bars, "day", now, rules)
     return frames
 
@@ -277,9 +299,12 @@ def test_sector_heatmap_breadth_narrow_leadership_and_style_rotation(tmp_path):
 
     def _custom_frames(drop_symbols: set[str], boost_symbols: set[str] | None = None) -> dict[str, pd.DataFrame]:
         boost_symbols = boost_symbols or set()
-        out = {}
-        for sym in MACRO_BENCHMARK_SYMBOLS:
-            bars = make_benchmark_bars(sym, now)
+        base_bars, base_frames = _base_macro_benchmarks(now)
+        out = dict(base_frames)
+        for sym in drop_symbols | boost_symbols:
+            if sym not in base_bars:
+                continue
+            bars = [dict(b) for b in base_bars[sym]]
             tail_n = min(35, len(bars))
             start = len(bars) - tail_n
             if sym in drop_symbols:
@@ -353,20 +378,21 @@ def test_vix_term_structure_inversion_and_cross_asset_shock_regimes(tmp_path):
         overrides: dict[str, tuple[float, float]],
     ) -> dict[str, pd.DataFrame]:
         """按 (近20日日均收益率, 近5日日均收益率) 构造确定性跨资产基准。"""
-        out = {}
-        for sym in MACRO_BENCHMARK_SYMBOLS:
-            bars = make_benchmark_bars(sym, now)
-            if sym in overrides:
-                r20, r5 = overrides[sym]
-                n = len(bars)
-                px = float(bars[n - 21]["close"])
-                for idx in range(n - 20, n):
-                    daily_r = r5 if idx >= n - 5 else r20
-                    px = round(max(1.0, px * (1.0 + daily_r)), 3)
-                    bars[idx]["open"] = round(px * 0.999, 3)
-                    bars[idx]["close"] = px
-                    bars[idx]["high"] = round(px * 1.005, 3)
-                    bars[idx]["low"] = round(px * 0.995, 3)
+        base_bars, base_frames = _base_macro_benchmarks(now)
+        out = dict(base_frames)
+        for sym, (r20, r5) in overrides.items():
+            if sym not in base_bars:
+                continue
+            bars = [dict(b) for b in base_bars[sym]]
+            n = len(bars)
+            px = float(bars[n - 21]["close"])
+            for idx in range(n - 20, n):
+                daily_r = r5 if idx >= n - 5 else r20
+                px = round(max(1.0, px * (1.0 + daily_r)), 3)
+                bars[idx]["open"] = round(px * 0.999, 3)
+                bars[idx]["close"] = px
+                bars[idx]["high"] = round(px * 1.005, 3)
+                bars[idx]["low"] = round(px * 0.995, 3)
             out[sym] = enrich(bars, "day", now, rules)
         return out
 

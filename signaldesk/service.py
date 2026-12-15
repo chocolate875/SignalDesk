@@ -322,11 +322,13 @@ class Monitor:
                 continue
             bars = demo.make_bars(item.symbol, "day", now)
             self.store.put_bars("demo", item.symbol, "day", bars)
-            self.rebuild(item.symbol, initial=True, mode="demo")
-            regular = self.frames[("demo", item.symbol, "day")]
+            venue = market_for(item.symbol)
+            regular = enrich(bars, "day", now, self.settings.rules, venue)
+            with self.frame_lock:
+                self.frames[("demo", item.symbol, "day")] = regular
             if not regular.empty:
                 row = regular.iloc[-1]
-                reg_end = bar_end(row["timestamp"].to_pydatetime(), "day", market_for(item.symbol))
+                reg_end = bar_end(row["timestamp"].to_pydatetime(), "day", venue)
                 reg_close = float(row["close"])
                 demo_ext = demo.demo_extended_quote(item.symbol, reg_close, reg_end, now)
                 quote_entry = {
@@ -347,11 +349,11 @@ class Monitor:
                     if sleeve != "long":
                         continue
                     tf = "day"
-                    frame = self.frames[("demo", item.symbol, tf)]
+                    frame = regular
                     self.store.set(f"state:demo:{item.symbol}:{sleeve}:{tf}:regular", None)
                     indexes = frame.index[frame["session"] == "regular"][-45:]
                     for ix in indexes:
-                        end = bar_end(frame.loc[ix, "timestamp"].to_pydatetime(), tf, market_for(item.symbol))
+                        end = bar_end(frame.loc[ix, "timestamp"].to_pydatetime(), tf, venue)
                         summary = summarize(
                             frame.loc[:ix],
                             tf,
@@ -360,7 +362,7 @@ class Monitor:
                             self.settings.rules,
                             self.quotes.get(("demo", item.symbol)),
                             demo=True,
-                            market=market_for(item.symbol),
+                            market=venue,
                         )
                         self.engine.fusion(
                             item.symbol, sleeve, summary, self.settings.rules, "demo", historical=True

@@ -189,9 +189,9 @@ def test_rolling_macro_regime_release_time_and_prefix_invariance():
         _assert_series_equal_prefix(full_m[col], mut_m[col], cut, f"macro.{col}")
 
 
-@pytest.mark.parametrize("strategy_id", [item["id"] for item in STRATEGY_CATALOG])
-def test_all_strategies_prefix_invariance_zero_lookahead(strategy_id: str):
-    """最高红线门禁：全部 6+1+2 套策略 + 全开 7 项学术宏观增强，尾部删除/暴涨10x/暴跌90% 100% 比特一致。"""
+@pytest.fixture(scope="module")
+def _prefix_invariance_bundles():
+    """模块级预计算 1 组完整 + 6 组破坏性篡改数据（2 截断点 × 3 篡改模式），避免 9 套策略重复计算 63 次相同前置面板。"""
     rules = RuleSettings()
     bars = make_bars("TSLA.US", "day", NOW)
     spy_bars = make_benchmark_bars("SPY.US", NOW)
@@ -202,32 +202,21 @@ def test_all_strategies_prefix_invariance_zero_lookahead(strategy_id: str):
     prep_full = prepare_symbol_data("TSLA.US", full_frame, spy_frame=full_spy, need_academic=True)
     assert prep_full is not None
 
-    all_overlays = BacktestOverlayOptions(
-        residual_mom_positive=True,
-        avoid_fip_jump=True,
-        avoid_max5_lottery=True,
-        avoid_tug_of_war=True,
-        vol_target_sizing=True,
-        atr_trailing_stop=True,
-        macro_headwind_defense=True,
-    )
-    m_df = rolling_macro_regime(fred, {"SPY.US": full_spy}, prep_full.dates)
-    macro_map = {
-        str(r["date"]): {
-            "macro_available": bool(r["macro_available"]),
-            "quadrant_code": str(r["quadrant_code"]),
-            "red_count": int(r["red_count"]),
-            "macro_headwind_flag": bool(r["macro_headwind_flag"]),
-            "macro_exposure_multiplier": float(r["macro_exposure_multiplier"]),
+    def _to_macro_map(m_df: pd.DataFrame) -> dict[str, dict]:
+        return {
+            str(r["date"]): {
+                "macro_available": bool(r["macro_available"]),
+                "quadrant_code": str(r["quadrant_code"]),
+                "red_count": int(r["red_count"]),
+                "macro_headwind_flag": bool(r["macro_headwind_flag"]),
+                "macro_exposure_multiplier": float(r["macro_exposure_multiplier"]),
+            }
+            for _, r in m_df.iterrows()
         }
-        for _, r in m_df.iterrows()
-    }
 
-    res_full = run_single_asset_strategy(
-        prep_full, strategy_id, cost_bps=10.0, overlays=all_overlays, macro_by_date=macro_map
-    )
-    assert res_full["available"] is True
+    macro_map = _to_macro_map(rolling_macro_regime(fred, {"SPY.US": full_spy}, prep_full.dates))
 
+    perturbed: list[tuple[int, str, object, dict[str, dict]]] = []
     for cut in (360, 640):
         cut_date = prep_full.dates[cut]
         for mode in ("truncate", "spike_10x", "crash_90pct"):
@@ -241,32 +230,48 @@ def test_all_strategies_prefix_invariance_zero_lookahead(strategy_id: str):
             mut_fred = copy.deepcopy(fred)
             for sid, pairs in mut_fred["series"].items():
                 mut_fred["series"][sid] = [[d, v * 4.0 if d >= cut_date else v] for d, v in pairs]
-            mm_df = rolling_macro_regime(mut_fred, {"SPY.US": m_spy}, prep_m.dates)
-            mm_map = {
-                str(r["date"]): {
-                    "macro_available": bool(r["macro_available"]),
-                    "quadrant_code": str(r["quadrant_code"]),
-                    "red_count": int(r["red_count"]),
-                    "macro_headwind_flag": bool(r["macro_headwind_flag"]),
-                    "macro_exposure_multiplier": float(r["macro_exposure_multiplier"]),
-                }
-                for _, r in mm_df.iterrows()
-            }
-            res_m = run_single_asset_strategy(
-                prep_m, strategy_id, cost_bps=10.0, overlays=all_overlays, macro_by_date=mm_map
-            )
-            assert res_m["available"] is True
-            # [0 : cut] 的每日收盘净值与持仓 100% 比特级一致
-            assert np.array_equal(res_full["equity"][:cut], res_m["equity"][:cut]), (
-                f"策略 {strategy_id}({mode}, cut={cut}) 净值出现未来数据泄露"
-            )
-            assert np.array_equal(res_full["positions"][:cut], res_m["positions"][:cut]), (
-                f"策略 {strategy_id}({mode}, cut={cut}) 仓位出现未来数据泄露"
-            )
-            # 在截断点之前已平仓的交易记录必须完全一致
-            t_full = [tr for tr in res_full["trades"] if tr["exit_date"] < cut_date]
-            t_m = [tr for tr in res_m["trades"] if tr["exit_date"] < cut_date]
-            assert t_full == t_m, f"策略 {strategy_id}({mode}, cut={cut}) 历史成交记录发生篡改"
+            mm_map = _to_macro_map(rolling_macro_regime(mut_fred, {"SPY.US": m_spy}, prep_m.dates))
+            perturbed.append((cut, mode, prep_m, mm_map))
+
+    return prep_full, macro_map, perturbed
+
+
+@pytest.mark.parametrize("strategy_id", [item["id"] for item in STRATEGY_CATALOG])
+def test_all_strategies_prefix_invariance_zero_lookahead(strategy_id: str, _prefix_invariance_bundles):
+    """最高红线门禁：全部 6+1+2 套策略 + 全开 7 项学术宏观增强，尾部删除/暴涨10x/暴跌90% 100% 比特一致。"""
+    prep_full, macro_map, perturbed = _prefix_invariance_bundles
+    all_overlays = BacktestOverlayOptions(
+        residual_mom_positive=True,
+        avoid_fip_jump=True,
+        avoid_max5_lottery=True,
+        avoid_tug_of_war=True,
+        vol_target_sizing=True,
+        atr_trailing_stop=True,
+        macro_headwind_defense=True,
+    )
+
+    res_full = run_single_asset_strategy(
+        prep_full, strategy_id, cost_bps=10.0, overlays=all_overlays, macro_by_date=macro_map
+    )
+    assert res_full["available"] is True
+
+    for cut, mode, prep_m, mm_map in perturbed:
+        cut_date = prep_full.dates[cut]
+        res_m = run_single_asset_strategy(
+            prep_m, strategy_id, cost_bps=10.0, overlays=all_overlays, macro_by_date=mm_map
+        )
+        assert res_m["available"] is True
+        # [0 : cut] 的每日收盘净值与持仓 100% 比特级一致
+        assert np.array_equal(res_full["equity"][:cut], res_m["equity"][:cut]), (
+            f"策略 {strategy_id}({mode}, cut={cut}) 净值出现未来数据泄露"
+        )
+        assert np.array_equal(res_full["positions"][:cut], res_m["positions"][:cut]), (
+            f"策略 {strategy_id}({mode}, cut={cut}) 仓位出现未来数据泄露"
+        )
+        # 在截断点之前已平仓的交易记录必须完全一致
+        t_full = [tr for tr in res_full["trades"] if tr["exit_date"] < cut_date]
+        t_m = [tr for tr in res_m["trades"] if tr["exit_date"] < cut_date]
+        assert t_full == t_m, f"策略 {strategy_id}({mode}, cut={cut}) 历史成交记录发生篡改"
 
 
 def test_buy_and_hold_accounting_identity_and_overnight_gap_stop():
