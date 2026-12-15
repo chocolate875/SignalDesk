@@ -2,12 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   BookmarkPlus,
+  Bot,
   Calendar,
   CandlestickChart as CandleIcon,
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronUp,
   Code2,
+  Copy,
   GitCompareArrows,
   Grid2x2,
   Layers,
@@ -18,6 +21,7 @@ import {
   Search,
   ShieldCheck,
   SlidersHorizontal,
+  Terminal,
   Trash2,
   TrendingUp,
   X,
@@ -31,8 +35,11 @@ import type {
   BacktestOverlayOptions,
   BacktestRequestPayload,
   BacktestResult,
+  BacktestWorkbenchState,
   BenchmarkId,
   CustomScriptConfig,
+  HorizonMatrixResult,
+  HorizonWindowMode,
   RebalanceFreq,
   ScriptStarterExample,
   ScriptValidateResponse,
@@ -43,6 +50,8 @@ import type {
   StrategyPortfolioItem,
   WatchlistGroup,
   WeightMode,
+  WorkbenchActionRecord,
+  WorkbenchMeta,
 } from "./types";
 
 type ApiFn = <T = Record<string, unknown>>(
@@ -55,11 +64,34 @@ type Props = {
   stocks: Stock[];
   watchlistGroups: WatchlistGroup[];
   selectedSymbol: string;
+  workbenchMeta?: WorkbenchMeta | null;
   theme: string;
   reverse: boolean;
   isMobile: boolean;
   onJumpMonitor?: (symbol: string) => void;
 };
+
+const WORKBENCH_ACTION_LABELS: Record<string, string> = {
+  configure: "参数配置",
+  run_backtest: "单次回测",
+  run_horizons: "多起点回测",
+  validate_script: "脚本校验",
+  add_to_compare: "多方案 PK",
+  clear_compare: "清空 PK",
+  switch_tab: "切换视图",
+  save_portfolio: "保存组合",
+  load_portfolio: "加载组合",
+};
+
+function fmtClockTime(iso: string): string {
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    return d.toLocaleTimeString("zh-CN", { hour12: false });
+  } catch {
+    return "";
+  }
+}
 
 type DatePresetId = "6m" | "1y" | "2y" | "3y" | "ytd" | "all" | "custom";
 type StrategyFilterId = "all" | "trend" | "levels" | "classic" | "script";
@@ -235,6 +267,7 @@ export function StrategyLab({
   stocks,
   watchlistGroups,
   selectedSymbol,
+  workbenchMeta,
   theme,
   reverse,
   isMobile,
@@ -302,7 +335,20 @@ export function StrategyLab({
   const [comparing, setComparing] = useState(false);
   const [lastRunSig, setLastRunSig] = useState<string>("");
 
+  // 本机 Agent 操控工作台联动状态与操作时间线
+  const [agentActions, setAgentActions] = useState<WorkbenchActionRecord[]>([]);
+  const [agentBarExpanded, setAgentBarExpanded] = useState(false);
+  const [agentApiOpen, setAgentApiOpen] = useState(false);
+  const [agentCopied, setAgentCopied] = useState<"" | "url" | "python" | "curl">("");
+  const [externalHorizonSync, setExternalHorizonSync] = useState<{
+    revision: number;
+    matrix: HorizonMatrixResult | null;
+    months: number;
+    mode: HorizonWindowMode;
+  }>({ revision: 0, matrix: null, months: 12, mode: "rolling" });
+
   const initialAutoRan = useRef(false);
+  const lastAppliedWorkbenchRevRef = useRef(0);
   const reqIdRef = useRef(0);
   const searchBoxRef = useRef<HTMLDivElement | null>(null);
   const buyExprRef = useRef<HTMLTextAreaElement | null>(null);
@@ -451,7 +497,9 @@ export function StrategyLab({
         setPortfolios(pf.portfolios ?? []);
         const firstMeta = cat.strategies.find((s) => s.id === "wave_pullback");
         if (firstMeta) {
-          setStrategyParams({ ...firstMeta.default_params });
+          setStrategyParams((prev) =>
+            Object.keys(prev).length > 0 ? prev : { ...firstMeta.default_params },
+          );
         }
       })
       .catch((err) => {
@@ -611,12 +659,158 @@ export function StrategyLab({
     [api, buildPayload, currentConfigSig, stageTab],
   );
 
+  // 监听本机 Agent 通过 /api/backtest/workbench/action 推送的状态变更，实时同步到页面
+  const syncFromWorkbench = useCallback(async () => {
+    try {
+      const state = await api<BacktestWorkbenchState>("/backtest/workbench", {
+        timeoutMs: 15000,
+      });
+      if (!state || state.revision < lastAppliedWorkbenchRevRef.current) return;
+      lastAppliedWorkbenchRevRef.current = state.revision;
+      const cfg = state.config;
+      const hydratedItems =
+        Array.isArray(cfg.items) && cfg.items.length > 0 ? cfg.items : items;
+      const hasPerStock = hydratedItems.some((it) => Boolean(it.strategy_id));
+      const nextStart = cfg.start_date ?? "";
+      const nextEnd = cfg.end_date ?? "";
+      const nextScript: CustomScriptConfig = {
+        buy_expr: cfg.custom_script?.buy_expr ?? "",
+        sell_expr: cfg.custom_script?.sell_expr ?? "",
+        stop_expr: cfg.custom_script?.stop_expr ?? "",
+      };
+      const nextOverlays: BacktestOverlayOptions = {
+        ...DEFAULT_OVERLAYS,
+        ...(cfg.overlays ?? {}),
+      };
+      const nextParams = { ...(cfg.strategy_params ?? {}) };
+
+      setItems(hydratedItems);
+      setPerStockStrategy(hasPerStock);
+      setStrategyId(cfg.strategy_id);
+      setStrategyParams(nextParams);
+      setCustomScript(nextScript);
+      setOverlays(nextOverlays);
+      setWeightMode(cfg.weight_mode);
+      setRebalance(cfg.rebalance);
+      setCostBps(cfg.cost_bps);
+      setBenchmark(cfg.benchmark);
+      setStartDate(nextStart);
+      setEndDate(nextEnd);
+      setDatePreset(nextStart || nextEnd ? "custom" : "all");
+      setComputeRobustness(Boolean(cfg.compute_robustness));
+      setActivePortfolioId(cfg.portfolio_id ?? null);
+      setReplaySymbol(cfg.include_replay_symbol ?? hydratedItems[0]?.symbol ?? "");
+      if (Array.isArray(state.portfolios)) {
+        setPortfolios(state.portfolios);
+      }
+      setAgentActions(Array.isArray(state.actions) ? state.actions : []);
+      setPkRuns(Array.isArray(state.compare_runs) ? state.compare_runs : []);
+      setCompareResult(state.last_compare ?? null);
+      if (state.last_script_validation) {
+        setScriptCheck(state.last_script_validation);
+      }
+      if (state.last_backtest) {
+        setResult(state.last_backtest);
+        setLastRunSig(
+          JSON.stringify({
+            strategyId: cfg.strategy_id,
+            items: hydratedItems.map((it) => ({
+              symbol: it.symbol,
+              weight: it.weight,
+              strategy_id: hasPerStock ? it.strategy_id : null,
+            })),
+            weightMode: cfg.weight_mode,
+            rebalance: cfg.rebalance,
+            benchmark: cfg.benchmark,
+            costBps: cfg.cost_bps,
+            startDate: nextStart,
+            endDate: nextEnd,
+            strategyParams: nextParams,
+            customScript: cfg.strategy_id === "custom_script" ? nextScript : null,
+            overlays: nextOverlays,
+            computeRobustness: Boolean(cfg.compute_robustness),
+          }),
+        );
+      }
+      if (state.last_horizons) {
+        setExternalHorizonSync({
+          revision: state.revision,
+          matrix: state.last_horizons,
+          months: cfg.horizon_months ?? state.last_horizons.horizon_months ?? 12,
+          mode: cfg.horizon_window_mode ?? state.last_horizons.window_mode ?? "rolling",
+        });
+      }
+      if (cfg.active_tab) {
+        setStageTab(cfg.active_tab);
+      }
+      setError("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "同步 Agent 工作台状态失败");
+    }
+  }, [api, items]);
+
+  useEffect(() => {
+    const rev = Number(workbenchMeta?.revision ?? 0);
+    if (rev <= 0 || rev <= lastAppliedWorkbenchRevRef.current) return;
+    initialAutoRan.current = true;
+    void syncFromWorkbench();
+  }, [syncFromWorkbench, workbenchMeta?.revision]);
+
+  const handleClearAgentLog = useCallback(async () => {
+    try {
+      await api("/backtest/workbench/clear-log", { method: "POST" });
+      setAgentActions([]);
+      setAgentBarExpanded(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "清空操作记录失败");
+    }
+  }, [api]);
+
+  const copyAgentSnippet = useCallback(async (kind: "url" | "python" | "curl") => {
+    const base = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8765";
+    const text =
+      kind === "url"
+        ? `${base}/api/backtest/workbench/action`
+        : kind === "python"
+          ? [
+              "import httpx",
+              `c = httpx.Client(base_url="${base}", timeout=60, trust_env=False)`,
+              'c.get("/api/bootstrap").raise_for_status()',
+              'r = c.post("/api/backtest/workbench/action", json={',
+              '    "action": "run_backtest",',
+              '    "actor": "Agent",',
+              '    "note": "回测 NVDA 波浪回踩并展示 K 线复盘",',
+              '    "symbols": ["NVDA.US"],',
+              '    "strategy_id": "wave_pullback",',
+              '    "active_tab": "replay",',
+              "})",
+              "print(r.json()['action_record'])",
+            ].join("\n")
+          : [
+              `curl -s -c sd.cookie "${base}/api/bootstrap" > /dev/null`,
+              `curl -s -b sd.cookie -X POST "${base}/api/backtest/workbench/action" \\`,
+              '  -H "Content-Type: application/json" \\',
+              `  -d '{"action":"run_horizons","actor":"Agent","symbols":["NVDA.US","MSFT.US"],"strategy_id":"custom_script","custom_script":{"buy_expr":"channel_pos_pct <= 30","sell_expr":"channel_pos_pct >= 70","stop_expr":""},"horizon_months":12,"horizon_window_mode":"rolling"}'`,
+            ].join("\n");
+    try {
+      await navigator.clipboard.writeText(text);
+      setAgentCopied(kind);
+      window.setTimeout(() => setAgentCopied((cur) => (cur === kind ? "" : cur)), 2000);
+    } catch {
+      setNotice("复制失败，请手动选中文本复制");
+    }
+  }, []);
+
   // 首次进入策略页自动以默认策略 + 当前标的跑一次，避免空白屏
   useEffect(() => {
     if (!catalog || initialAutoRan.current || !items.length) return;
+    if ((workbenchMeta?.revision ?? 0) > 0) {
+      initialAutoRan.current = true;
+      return;
+    }
     initialAutoRan.current = true;
     void executeBacktest();
-  }, [catalog, executeBacktest, items.length]);
+  }, [catalog, executeBacktest, items.length, workbenchMeta?.revision]);
 
   // Ctrl+Enter / Cmd+Enter 快捷运行回测
   useEffect(() => {
@@ -1071,6 +1265,15 @@ export function StrategyLab({
             <BookmarkPlus size={14} aria-hidden="true" />
             <span>保存组合</span>
           </button>
+          <button
+            type="button"
+            className={`bt-link-btn ${agentApiOpen ? "active" : ""}`}
+            onClick={() => setAgentApiOpen((v) => !v)}
+            title="查看本机 Agent 操控策略工作台的本地 HTTP 接口"
+          >
+            <Terminal size={14} aria-hidden="true" />
+            <span>Agent 接口</span>
+          </button>
         </div>
 
         {/* 回测时间区间选择（快捷档位 + 自定义起止日期） */}
@@ -1146,6 +1349,77 @@ export function StrategyLab({
           </button>
         </div>
       </header>
+
+      {agentApiOpen && (
+        <section className="bt-agent-api-drawer" aria-label="本机 Agent 工作台操控接口说明">
+          <div className="bt-agent-api-head">
+            <div className="bt-agent-api-title">
+              <Bot size={15} aria-hidden="true" />
+              <strong>本机 Agent 策略工作台接口（实时联动界面）</strong>
+              <span className="bt-meta-pill">仅限 127.0.0.1 本机 · 局域网 403 · 与实盘隔离</span>
+            </div>
+            <button
+              type="button"
+              className="bt-icon-del"
+              aria-label="关闭 Agent 接口说明"
+              onClick={() => setAgentApiOpen(false)}
+            >
+              <X size={14} aria-hidden="true" />
+            </button>
+          </div>
+          <div className="bt-agent-api-body">
+            <div className="bt-agent-api-endpoints">
+              <div>
+                <span className="bt-http-tag get">GET</span>
+                <code>/api/backtest/workbench/schema</code>
+                <span>读取完整动作清单、因子目录与 JSON 示例</span>
+              </div>
+              <div>
+                <span className="bt-http-tag get">GET</span>
+                <code>/api/backtest/workbench</code>
+                <span>读取当前配置、最新回测 / 多起点结果与操作日志</span>
+              </div>
+              <div>
+                <span className="bt-http-tag post">POST</span>
+                <code>/api/backtest/workbench/action</code>
+                <span>
+                  执行 <code>configure</code> / <code>validate_script</code> / <code>run_backtest</code> /{" "}
+                  <code>run_horizons</code> / <code>add_to_compare</code> / <code>switch_tab</code> 等并即时推送页面
+                </span>
+              </div>
+            </div>
+            <div className="bt-agent-api-actions">
+              <button
+                type="button"
+                className="bt-link-btn"
+                onClick={() => void copyAgentSnippet("url")}
+              >
+                <Copy size={13} aria-hidden="true" />
+                <span>{agentCopied === "url" ? "已复制地址" : "复制动作 URL"}</span>
+              </button>
+              <button
+                type="button"
+                className="bt-link-btn"
+                onClick={() => void copyAgentSnippet("python")}
+              >
+                <Code2 size={13} aria-hidden="true" />
+                <span>{agentCopied === "python" ? "已复制 Python" : "复制 Python 示例"}</span>
+              </button>
+              <button
+                type="button"
+                className="bt-link-btn"
+                onClick={() => void copyAgentSnippet("curl")}
+              >
+                <Terminal size={13} aria-hidden="true" />
+                <span>{agentCopied === "curl" ? "已复制 curl" : "复制 curl 示例"}</span>
+              </button>
+              <span className="bt-agent-api-hint">
+                调用前先 <code>GET /api/bootstrap</code> 获取本机 <code>signaldesk_session</code> Cookie。
+              </span>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* 双栏主体：左侧紧凑配置轨道 + 右侧分析画布 */}
       <div className="bt-workbench">
@@ -2039,7 +2313,84 @@ export function StrategyLab({
 
         {/* 右侧主成绩单与多页签分析画布（TradingView Strategy Tester 风格） */}
         <section className="bt-main-stage" aria-label="回测成绩单与复盘图表">
-          {!result ? (
+          {agentActions.length > 0 && (() => {
+            const latest = agentActions[agentActions.length - 1];
+            const actionLabel = WORKBENCH_ACTION_LABELS[latest.action] ?? latest.action;
+            return (
+              <section
+                className={`bt-agent-live-bar ${latest.status === "error" ? "is-error" : ""}`}
+                aria-label="本机 Agent 实时操控记录"
+                aria-live="polite"
+              >
+                <div className="bt-agent-live-main">
+                  <div className="bt-agent-live-left">
+                    <span className="bt-agent-pulse" aria-hidden="true" />
+                    <span className="bt-agent-actor-pill">
+                      <Bot size={13} aria-hidden="true" />
+                      <span>{latest.actor}</span>
+                    </span>
+                    <span className="bt-agent-action-tag">{actionLabel}</span>
+                    <span className="bt-agent-summary">{latest.summary}</span>
+                  </div>
+                  <div className="bt-agent-live-right">
+                    <span className="bt-agent-meta tabular">
+                      #{latest.revision} · {latest.duration_ms} ms · {fmtClockTime(latest.timestamp)}
+                    </span>
+                    <button
+                      type="button"
+                      className="bt-agent-toggle-btn"
+                      onClick={() => setAgentBarExpanded((v) => !v)}
+                    >
+                      <span>记录 ({agentActions.length})</span>
+                      {agentBarExpanded ? (
+                        <ChevronUp size={13} aria-hidden="true" />
+                      ) : (
+                        <ChevronDown size={13} aria-hidden="true" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className="bt-icon-del"
+                      title="清空 Agent 操作记录"
+                      aria-label="清空 Agent 操作记录"
+                      onClick={() => void handleClearAgentLog()}
+                    >
+                      <X size={14} aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+                {latest.note && <div className="bt-agent-note">说明：{latest.note}</div>}
+                {agentBarExpanded && (
+                  <ol className="bt-agent-timeline">
+                    {[...agentActions].reverse().map((act) => (
+                      <li key={act.id} className={act.status === "error" ? "is-error" : ""}>
+                        <span className="bt-tl-rev tabular">#{act.revision}</span>
+                        <span className="bt-tl-actor">{act.actor}</span>
+                        <span className="bt-tl-kind">
+                          {WORKBENCH_ACTION_LABELS[act.action] ?? act.action}
+                        </span>
+                        <span className="bt-tl-summary">
+                          {act.summary}
+                          {act.note ? `（${act.note}）` : ""}
+                        </span>
+                        <span className="bt-tl-time tabular">
+                          {act.duration_ms} ms · {fmtClockTime(act.timestamp)}
+                        </span>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </section>
+            );
+          })()}
+
+          {!(
+            result ||
+            externalHorizonSync.matrix ||
+            compareResult ||
+            stageTab === "horizons" ||
+            stageTab === "compare"
+          ) ? (
             <div className="bt-empty-stage">
               <TrendingUp size={32} aria-hidden="true" />
               <h2>{running ? "正在按 T+1 开盘价执行零未来函数回测…" : "选择标的、策略与时间区间，一键检验历史收益"}</h2>
@@ -2047,137 +2398,141 @@ export function StrategyLab({
             </div>
           ) : (
             <>
-              {/* 顶部元信息与告警条 */}
-              <header className="bt-result-header">
-                <div className="bt-result-title">
-                  <h2>{result.name}</h2>
-                  <span className="bt-meta-pill tabular">
-                    {result.start_date} ~ {result.end_date}（{result.trading_days} 个交易日）
-                  </span>
-                  <span className="bt-meta-pill">单边费率 {result.cost_bps} bps</span>
-                  {result.cash_reserve_pct > 0 && (
-                    <span className="bt-meta-pill">现金留存 {result.cash_reserve_pct}%</span>
-                  )}
-                  {result.overlays_enabled.map((ovName) => (
-                    <span className="bt-meta-pill accent" key={ovName}>
-                      <Check size={12} aria-hidden="true" />
-                      {ovName}
-                    </span>
-                  ))}
-                </div>
-                {result.date_adjusted_note && (
-                  <div className="bt-warn-inline" role="status">
-                    {result.date_adjusted_note}
-                  </div>
-                )}
-                {result.data_notes && result.data_notes.length > 0 && (
-                  <div className="bt-warn-inline" role="status">
-                    {result.data_notes.join("；")}
-                  </div>
-                )}
-                {configDirty && (
-                  <div className="bt-dirty-banner" role="status">
-                    <span>策略、标的或时间区间已调整，当前仍显示上次结果。</span>
-                    <button
-                      type="button"
-                      className="bt-link-btn"
-                      disabled={running || dateInvalid}
-                      onClick={() => void executeBacktest()}
-                    >
-                      立即运行更新
-                    </button>
-                  </div>
-                )}
-                {result.missing_symbols.length > 0 && (
-                  <div className="bt-warn-inline">
-                    {result.missing_reasons && Object.keys(result.missing_reasons).length > 0
-                      ? result.missing_symbols
-                          .map((sym) =>
-                            result.missing_reasons?.[sym]
-                              ? `${sym}（${result.missing_reasons[sym]}）`
-                              : sym,
-                          )
-                          .join("；")
-                      : `以下标的暂无足够历史日线已跳过：${result.missing_symbols.join("、")}`}
-                  </div>
-                )}
-              </header>
-
-              {/* 首屏 4 张大白话成绩单卡 */}
-              <div className="bt-kpi-grid">
-                <article className="bt-kpi-card">
-                  <div className="bt-kpi-label">赚了多少</div>
-                  <div className={`bt-kpi-value tabular ${toneClass(result.headline.total_return_pct)}`}>
-                    {fmtPct(result.headline.total_return_pct, 1)}
-                  </div>
-                  <div className="bt-kpi-sub tabular">
-                    <span>年化 {fmtPct(result.headline.cagr_pct, 1)}</span>
-                    <span>·</span>
-                    <span>较一直持有 {fmtPct(result.headline.excess_vs_buy_hold_pct, 1)}</span>
-                  </div>
-                  <div className="bt-kpi-foot tabular">
-                    较 {result.benchmark_label} {fmtPct(result.headline.excess_vs_benchmark_pct, 1)}
-                  </div>
-                </article>
-
-                <article className="bt-kpi-card">
-                  <div className="bt-kpi-label">过程稳不稳</div>
-                  <div className="bt-kpi-value tabular tone-text-danger">
-                    {fmtPct(result.headline.max_drawdown_pct, 1, false)}
-                  </div>
-                  <div className="bt-kpi-sub tabular">
-                    <span>最长水下 {result.headline.max_underwater_days} 个交易日</span>
-                  </div>
-                  <div className="bt-kpi-foot tabular">
-                    平均仓位 {result.trade_stats.avg_exposure_pct.toFixed(0)}% · Sharpe{" "}
-                    {fmtNum(result.metrics.sharpe, 2)}
-                  </div>
-                </article>
-
-                <article className="bt-kpi-card">
-                  <div className="bt-kpi-label">买卖准不准</div>
-                  <div className="bt-kpi-value tabular">
-                    {result.headline.trade_count}
-                    <small> 笔</small>
-                  </div>
-                  <div className="bt-kpi-sub tabular">
-                    <span>胜率 {fmtPct(result.headline.win_rate_pct, 1, false)}</span>
-                    <span>·</span>
-                    <span>盈亏比 {fmtNum(result.headline.payoff_ratio, 2)}</span>
-                  </div>
-                  <div className="bt-kpi-foot tabular">
-                    平均持有{" "}
-                    {result.headline.avg_hold_days != null
-                      ? `${result.headline.avg_hold_days.toFixed(0)} 天`
-                      : "—"}{" "}
-                    · 成本损耗 {result.trade_stats.cost_drag_pct.toFixed(2)}%
-                  </div>
-                </article>
-
-                <article className="bt-kpi-card">
-                  <div className="bt-kpi-label">样本外灵不灵</div>
-                  <div className="bt-kpi-badge-wrap">
-                    <span className={`bt-split-badge tone-${result.headline.split_tone}`}>
-                      {result.headline.split_label}
-                    </span>
-                  </div>
-                  <div className="bt-kpi-sub">
-                    {result.split_diagnosis.out_sample ? (
-                      <span className="tabular">
-                        样本外年化 {fmtPct(result.split_diagnosis.out_sample.cagr_pct, 1)} · Sharpe{" "}
-                        {fmtNum(result.split_diagnosis.out_sample.sharpe, 2)}
+              {result && (
+                <>
+                  {/* 顶部元信息与告警条 */}
+                  <header className="bt-result-header">
+                    <div className="bt-result-title">
+                      <h2>{result.name}</h2>
+                      <span className="bt-meta-pill tabular">
+                        {result.start_date} ~ {result.end_date}（{result.trading_days} 个交易日）
                       </span>
-                    ) : (
-                      <span>样本偏短，暂不切分</span>
+                      <span className="bt-meta-pill">单边费率 {result.cost_bps} bps</span>
+                      {result.cash_reserve_pct > 0 && (
+                        <span className="bt-meta-pill">现金留存 {result.cash_reserve_pct}%</span>
+                      )}
+                      {result.overlays_enabled.map((ovName) => (
+                        <span className="bt-meta-pill accent" key={ovName}>
+                          <Check size={12} aria-hidden="true" />
+                          {ovName}
+                        </span>
+                      ))}
+                    </div>
+                    {result.date_adjusted_note && (
+                      <div className="bt-warn-inline" role="status">
+                        {result.date_adjusted_note}
+                      </div>
                     )}
+                    {result.data_notes && result.data_notes.length > 0 && (
+                      <div className="bt-warn-inline" role="status">
+                        {result.data_notes.join("；")}
+                      </div>
+                    )}
+                    {configDirty && (
+                      <div className="bt-dirty-banner" role="status">
+                        <span>策略、标的或时间区间已调整，当前仍显示上次结果。</span>
+                        <button
+                          type="button"
+                          className="bt-link-btn"
+                          disabled={running || dateInvalid}
+                          onClick={() => void executeBacktest()}
+                        >
+                          立即运行更新
+                        </button>
+                      </div>
+                    )}
+                    {result.missing_symbols.length > 0 && (
+                      <div className="bt-warn-inline">
+                        {result.missing_reasons && Object.keys(result.missing_reasons).length > 0
+                          ? result.missing_symbols
+                              .map((sym) =>
+                                result.missing_reasons?.[sym]
+                                  ? `${sym}（${result.missing_reasons[sym]}）`
+                                  : sym,
+                              )
+                              .join("；")
+                          : `以下标的暂无足够历史日线已跳过：${result.missing_symbols.join("、")}`}
+                      </div>
+                    )}
+                  </header>
+
+                  {/* 首屏 4 张大白话成绩单卡 */}
+                  <div className="bt-kpi-grid">
+                    <article className="bt-kpi-card">
+                      <div className="bt-kpi-label">赚了多少</div>
+                      <div className={`bt-kpi-value tabular ${toneClass(result.headline.total_return_pct)}`}>
+                        {fmtPct(result.headline.total_return_pct, 1)}
+                      </div>
+                      <div className="bt-kpi-sub tabular">
+                        <span>年化 {fmtPct(result.headline.cagr_pct, 1)}</span>
+                        <span>·</span>
+                        <span>较一直持有 {fmtPct(result.headline.excess_vs_buy_hold_pct, 1)}</span>
+                      </div>
+                      <div className="bt-kpi-foot tabular">
+                        较 {result.benchmark_label} {fmtPct(result.headline.excess_vs_benchmark_pct, 1)}
+                      </div>
+                    </article>
+
+                    <article className="bt-kpi-card">
+                      <div className="bt-kpi-label">过程稳不稳</div>
+                      <div className="bt-kpi-value tabular tone-text-danger">
+                        {fmtPct(result.headline.max_drawdown_pct, 1, false)}
+                      </div>
+                      <div className="bt-kpi-sub tabular">
+                        <span>最长水下 {result.headline.max_underwater_days} 个交易日</span>
+                      </div>
+                      <div className="bt-kpi-foot tabular">
+                        平均仓位 {result.trade_stats.avg_exposure_pct.toFixed(0)}% · Sharpe{" "}
+                        {fmtNum(result.metrics.sharpe, 2)}
+                      </div>
+                    </article>
+
+                    <article className="bt-kpi-card">
+                      <div className="bt-kpi-label">买卖准不准</div>
+                      <div className="bt-kpi-value tabular">
+                        {result.headline.trade_count}
+                        <small> 笔</small>
+                      </div>
+                      <div className="bt-kpi-sub tabular">
+                        <span>胜率 {fmtPct(result.headline.win_rate_pct, 1, false)}</span>
+                        <span>·</span>
+                        <span>盈亏比 {fmtNum(result.headline.payoff_ratio, 2)}</span>
+                      </div>
+                      <div className="bt-kpi-foot tabular">
+                        平均持有{" "}
+                        {result.headline.avg_hold_days != null
+                          ? `${result.headline.avg_hold_days.toFixed(0)} 天`
+                          : "—"}{" "}
+                        · 成本损耗 {result.trade_stats.cost_drag_pct.toFixed(2)}%
+                      </div>
+                    </article>
+
+                    <article className="bt-kpi-card">
+                      <div className="bt-kpi-label">样本外灵不灵</div>
+                      <div className="bt-kpi-badge-wrap">
+                        <span className={`bt-split-badge tone-${result.headline.split_tone}`}>
+                          {result.headline.split_label}
+                        </span>
+                      </div>
+                      <div className="bt-kpi-sub">
+                        {result.split_diagnosis.out_sample ? (
+                          <span className="tabular">
+                            样本外年化 {fmtPct(result.split_diagnosis.out_sample.cagr_pct, 1)} · Sharpe{" "}
+                            {fmtNum(result.split_diagnosis.out_sample.sharpe, 2)}
+                          </span>
+                        ) : (
+                          <span>样本偏短，暂不切分</span>
+                        )}
+                      </div>
+                      <div className="bt-kpi-foot" title={result.split_diagnosis.summary}>
+                        {result.split_diagnosis.split_date
+                          ? `切分日 ${result.split_diagnosis.split_date}`
+                          : "需 ≥ 90 个交易日"}
+                      </div>
+                    </article>
                   </div>
-                  <div className="bt-kpi-foot" title={result.split_diagnosis.summary}>
-                    {result.split_diagnosis.split_date
-                      ? `切分日 ${result.split_diagnosis.split_date}`
-                      : "需 ≥ 90 个交易日"}
-                  </div>
-                </article>
-              </div>
+                </>
+              )}
 
               {/* 右侧主分析分页（零冗长堆叠，一键切曲线 / K线复盘 / 多方案PK / 专业报告） */}
               <div className="bt-stage-tabs" role="tablist" aria-label="回测结果分析分页">
@@ -2186,6 +2541,7 @@ export function StrategyLab({
                   role="tab"
                   aria-selected={stageTab === "curve"}
                   className={stageTab === "curve" ? "active" : ""}
+                  disabled={!result}
                   onClick={() => setStageTab("curve")}
                 >
                   <Activity size={14} aria-hidden="true" />
@@ -2196,7 +2552,7 @@ export function StrategyLab({
                   role="tab"
                   aria-selected={stageTab === "replay"}
                   className={stageTab === "replay" ? "active" : ""}
-                  disabled={!result.replay}
+                  disabled={!result?.replay}
                   onClick={() => setStageTab("replay")}
                 >
                   <CandleIcon size={14} aria-hidden="true" />
@@ -2227,6 +2583,7 @@ export function StrategyLab({
                   role="tab"
                   aria-selected={stageTab === "report"}
                   className={stageTab === "report" ? "active" : ""}
+                  disabled={!result}
                   onClick={() => setStageTab("report")}
                 >
                   <Layers size={14} aria-hidden="true" />
@@ -2235,7 +2592,7 @@ export function StrategyLab({
               </div>
 
               {/* 分页 1：收益与回撤曲线 */}
-              {stageTab === "curve" && (
+              {stageTab === "curve" && result && (
                 <section className="bt-chart-card">
                   <div className="bt-card-bar">
                     <div className="bt-card-title">
@@ -2276,7 +2633,7 @@ export function StrategyLab({
               )}
 
               {/* 分页 2：单股 K 线买卖复盘 */}
-              {stageTab === "replay" && result.replay && (
+              {stageTab === "replay" && result?.replay && (
                 <section className="bt-chart-card">
                   <div className="bt-card-bar">
                     <div className="bt-card-title">
@@ -2384,6 +2741,10 @@ export function StrategyLab({
                   defaultCostBps={costBps}
                   startDate={startDate}
                   endDate={endDate}
+                  externalMatrix={externalHorizonSync.matrix}
+                  externalRevision={externalHorizonSync.revision}
+                  externalHorizonMonths={externalHorizonSync.months}
+                  externalWindowMode={externalHorizonSync.mode}
                   onJumpReplay={handleJumpFromHorizon}
                   onPrefillDraft={handlePrefillDraftFromHorizon}
                 />
@@ -2484,7 +2845,7 @@ export function StrategyLab({
               )}
 
               {/* 分页 4：专业量化体检报告 */}
-              {stageTab === "report" && (
+              {stageTab === "report" && result && (
                 <section className="bt-chart-card">
                   <div className="bt-card-bar">
                     <div className="bt-card-title">
@@ -2811,7 +3172,7 @@ export function StrategyLab({
               )}
 
               {/* 底部常驻透明边界声明 */}
-              <footer className="bt-disclaimer">{result.disclaimer}</footer>
+              {result?.disclaimer && <footer className="bt-disclaimer">{result.disclaimer}</footer>}
             </>
           )}
         </section>

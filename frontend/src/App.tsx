@@ -641,6 +641,7 @@ export default function App() {
   const lastLiveEvalAtRef = useRef<number>(0);
   const selectedRef = useRef<string>(selected);
   const viewReportedAtRef = useRef<Record<string, number>>({});
+  const lastWorkbenchRevRef = useRef<number | null>(null);
 
   useEffect(() => {
     selectedRef.current = selected;
@@ -746,6 +747,26 @@ export default function App() {
     const t = setTimeout(() => setToast(""), 6500);
     return () => clearTimeout(t);
   }, [toast]);
+
+  // 本机 Agent 操控「策略与回测」工作台时，收到 WebSocket 版本号递增后自动切换并提醒
+  useEffect(() => {
+    if (lanView) return;
+    const meta = data?.workbench_meta;
+    if (!meta) return;
+    const rev = Number(meta.revision ?? 0);
+    if (lastWorkbenchRevRef.current === null) {
+      lastWorkbenchRevRef.current = rev;
+      return;
+    }
+    if (rev <= lastWorkbenchRevRef.current) return;
+    lastWorkbenchRevRef.current = rev;
+    if (meta.navigate_requested) {
+      switchWorkspaceView("backtest");
+    }
+    if (meta.last_summary) {
+      setToast(`${meta.last_actor || "Agent"}：${meta.last_summary}`);
+    }
+  }, [data?.workbench_meta, switchWorkspaceView]);
 
   useEffect(() => {
     if (
@@ -1905,6 +1926,7 @@ export default function App() {
               stocks={data?.stocks ?? []}
               watchlistGroups={data?.watchlist_groups ?? []}
               selectedSymbol={selected}
+              workbenchMeta={data?.workbench_meta ?? null}
               theme={resolvedTheme}
               reverse={reverse}
               isMobile={isMobile}

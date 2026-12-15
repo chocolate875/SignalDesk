@@ -374,3 +374,60 @@ class HorizonMatrixRequest(StrictModel):
         if self.horizon_months not in {0, 3, 6, 12, 24, 36, 60, 120}:
             raise ValueError("评价期限仅支持 0（完整样本）或 3 / 6 / 12 / 24 / 36 / 60 / 120 个月")
         return self
+
+
+WorkbenchTabId = Literal["curve", "replay", "horizons", "compare", "report"]
+WorkbenchActionKind = Literal[
+    "configure",
+    "run_backtest",
+    "run_horizons",
+    "validate_script",
+    "add_to_compare",
+    "clear_compare",
+    "switch_tab",
+    "save_portfolio",
+    "load_portfolio",
+]
+
+
+class BacktestWorkbenchActionRequest(StrictModel):
+    """本机 Agent 操控「策略与回测」工作台的统一动作请求（严格本机可用，LAN 403，实时同步至前端界面）。"""
+
+    action: WorkbenchActionKind
+    actor: str = Field(default="Agent", min_length=1, max_length=40)
+    note: str = Field(default="", max_length=240)
+    navigate_to_backtest: bool = True
+
+    portfolio_id: str | None = None
+    name: str | None = Field(default=None, max_length=60)
+    description: str | None = Field(default=None, max_length=200)
+    strategy_id: StrategyId | None = None
+    symbols: list[str] | None = Field(default=None, max_length=24)
+    items: list[StrategyPortfolioItem] | None = Field(default=None, max_length=20)
+    weight_mode: WeightMode | None = None
+    rebalance: RebalanceFreq | None = None
+    cost_bps: float | None = Field(default=None, ge=0.0, le=100.0)
+    benchmark: BenchmarkId | None = None
+    start_date: str | None = None
+    end_date: str | None = None
+    strategy_params: dict[str, float | int | bool] | None = None
+    custom_script: CustomScriptConfig | None = None
+    overlays: BacktestOverlayOptions | None = None
+    include_replay_symbol: str | None = None
+    compute_robustness: bool | None = None
+    active_tab: WorkbenchTabId | None = None
+    horizon_months: int | None = Field(default=None, ge=0, le=120)
+    horizon_window_mode: HorizonWindowMode | None = None
+    min_warmup_bars: int | None = Field(default=None, ge=60, le=504)
+
+    @model_validator(mode="after")
+    def _validate_workbench_action(self):
+        if self.start_date is not None:
+            self.start_date = _normalize_iso_date(self.start_date)
+        if self.end_date is not None:
+            self.end_date = _normalize_iso_date(self.end_date)
+        if self.start_date and self.end_date and self.start_date >= self.end_date:
+            raise ValueError("回测开始日期必须早于结束日期")
+        if self.horizon_months is not None and self.horizon_months not in {0, 3, 6, 12, 24, 36, 60, 120}:
+            raise ValueError("评价期限仅支持 0（完整样本）或 3 / 6 / 12 / 24 / 36 / 60 / 120 个月")
+        return self

@@ -231,6 +231,10 @@ RVOL日线基准为此前20个已完成交易日的成交量均值；分时基�
    - 一次固定同一套策略与参数（切换评价期限 `3/6/12/24/36/60/120` 个月或完整样本绝不重选参），支持逐月滚动（`rolling`）与首月锚定不重叠（`disjoint`）；
    - 每格以该月首个交易日收盘为首次决策点、次日开盘执行（同标的基准次日开盘买入），仅使用窗口前历史预热指标，绝不继承前序持仓、成本、峰值或待执行指令，期末按收盘净值结算；
    - 只展示完整窗口，预热不足（默认 `< 252` 根）、未复权拆股断点或超 18 天数据断档标记为 `missing` 排除分母并注明原因；未入场（`no_entry`）计入可比窗口分母且不算双达标；按 7 状态区分 `dual_pass`（跑赢收益且回撤不加深）、`beat_return_only`、`lower_dd_only`、`flat`、`worse`、`no_entry`、`missing`，禁止将各格最优策略拼接成单一收益曲线。
+4. **本机 Agent 策略工作台操控接口（严格本机模拟隔离与页面实时同步）**：
+   - 提供 `GET /api/backtest/workbench/schema`（自描述能力清单与调用示例）、`GET /api/backtest/workbench`（读取当前完整工作台状态与操作日志）、`POST /api/backtest/workbench/action`（执行 9 类动作：`configure` / `validate_script` / `run_backtest` / `run_horizons` / `add_to_compare` / `clear_compare` / `switch_tab` / `save_portfolio` / `load_portfolio`）与 `POST /api/backtest/workbench/clear-log`；
+   - 安全边界：仅允许 `127.0.0.1` 本机同源携带 `GET /api/bootstrap` 签发的 `signaldesk_session` Cookie 调用；局域网访问全部返回 `403`，且 `_for_lan` 从 `/api/dashboard` 与 `/api/stream` 彻底剥离 `workbench_meta`；所有动作仅作用于模拟策略工作台与 `strategy_portfolios`，绝不读写实盘持仓/自选或任何券商接口；
+   - 界面联动：每次动作递增 `workbench_meta.revision` 并即时唤醒 `/api/stream`，浏览器收到递增版本号后自动切至 `#/backtest`（若 `navigate_to_backtest=true`）、拉取完整状态回填全部控件与结果，并在工作台顶部渲染实时状态条与操作时间线。
 
 ## 回放
 

@@ -11521,3 +11521,306 @@ html.theme-switching *::after {
     transition: none;
   }
 }
+
+/* ==========================================================================
+   本机 Agent 策略工作台实时操控状态条与接口抽屉
+   ========================================================================== */
+
+.bt-link-btn.active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--soft-blue-bg);
+}
+
+.bt-agent-api-drawer {
+  flex: 0 0 auto;
+  padding: 10px 16px;
+  background: var(--panel-alt);
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bt-agent-api-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.bt-agent-api-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.bt-agent-api-title svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.bt-agent-api-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bt-agent-api-endpoints {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.bt-agent-api-endpoints > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--sub);
+}
+
+.bt-agent-api-endpoints code {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.bt-http-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.bt-http-tag.get {
+  background: var(--soft-blue-bg);
+  color: var(--accent);
+}
+
+.bt-http-tag.post {
+  background: var(--tone-positive-bg);
+  color: var(--tone-positive-fg);
+}
+
+.bt-agent-api-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.bt-agent-api-hint {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.bt-agent-api-hint code {
+  font-size: 12px;
+  color: var(--sub);
+}
+
+.bt-agent-live-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-cards);
+  background: var(--soft-blue-bg);
+  border: 1px solid var(--soft-blue-bd);
+  color: var(--text);
+}
+
+.bt-agent-live-bar.is-error {
+  background: var(--tone-danger-bg);
+  border-color: var(--tone-danger-fg);
+}
+
+.bt-agent-live-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.bt-agent-live-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.bt-agent-pulse {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.24);
+  flex-shrink: 0;
+  animation: bt-agent-beacon 2.2s ease-in-out infinite;
+}
+
+.bt-agent-live-bar.is-error .bt-agent-pulse {
+  background: var(--tone-danger-fg);
+  box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.2);
+}
+
+@keyframes bt-agent-beacon {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.55;
+    transform: scale(0.88);
+  }
+}
+
+.bt-agent-actor-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.bt-agent-action-tag {
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  color: var(--sub);
+  font-size: 12px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.bt-agent-summary {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.bt-agent-live-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.bt-agent-meta {
+  font-size: 12px;
+  color: var(--sub);
+  white-space: nowrap;
+}
+
+.bt-agent-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.bt-agent-toggle-btn:hover {
+  border-color: var(--line-strong);
+  background: var(--panel-hover);
+}
+
+.bt-agent-note {
+  font-size: 12px;
+  color: var(--sub);
+  padding-left: 15px;
+}
+
+.bt-agent-timeline {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.bt-agent-timeline li {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.bt-agent-timeline li.is-error {
+  border-color: var(--tone-danger-fg);
+}
+
+.bt-tl-rev {
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.bt-tl-actor {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.bt-tl-kind {
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--panel-alt);
+  color: var(--sub);
+  font-size: 12px;
+}
+
+.bt-tl-summary {
+  flex: 1 1 200px;
+  color: var(--text);
+}
+
+.bt-tl-time {
+  color: var(--muted);
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bt-agent-pulse {
+    animation: none;
+  }
+}

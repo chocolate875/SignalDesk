@@ -1,5 +1,18 @@
 # 版本验收记录
 
+## 2026-12-15 策略与回测工作台本机 Agent 实时操控接口与界面联动展示
+
+- **本机 Agent 工作台操控接口与即时推送（[models.py](../signaldesk/models.py)、[service.py](../signaldesk/service.py)、[app.py](../signaldesk/app.py)）**
+  - 新增 `BacktestWorkbenchActionRequest(StrictModel)`，支持 `configure` / `validate_script` / `run_backtest` / `run_horizons` / `add_to_compare` / `clear_compare` / `switch_tab` / `save_portfolio` / `load_portfolio` 共 9 类操控动作，并向本机暴露 `GET /api/backtest/workbench/schema`、`GET /api/backtest/workbench`、`POST /api/backtest/workbench/action` 与 `POST /api/backtest/workbench/clear-log`（均限 `127.0.0.1` + `signaldesk_session` Cookie，局域网一律返回 `403`）。
+  - 在 `/api/stream` 新增事件唤醒机制（`socket_wake_events` + `_wake_all_sockets()`），Agent 执行动作后 `< 20 ms` 推送轻量 `workbench_meta`（仅含版本号、执行者、动作摘要、目标页签与近期记录，零大数据负载，`_for_lan()` 自动剥离），并保证对实盘/演示自选池 `portfolio:{mode}` 零修改。
+- **前端工作台双向同步、实时状态条与接口抽屉（[types.ts](../frontend/src/types.ts)、[App.tsx](../frontend/src/App.tsx)、[StrategyLab.tsx](../frontend/src/StrategyLab.tsx)、[HorizonMatrixView.tsx](../frontend/src/HorizonMatrixView.tsx)、[style.css](../frontend/src/style.css)）**
+  - `App.tsx` 监听 `data.workbench_meta.revision` 递增后自动切换至 `#/backtest` 并弹出操作提示；`StrategyLab.tsx` 拉取完整状态回填全部标的、策略、参数、自定义脚本、时间区间、增强开关、单次回测、K 线复盘、多起点矩阵与 PK 对比结果（消除首次挂载自动回测与多起点矩阵重复请求竞态）；
+  - 在工作台顶部新增「Agent 实时操控状态条（`.bt-agent-live-bar`）+ 可展开操作时间线（`.bt-agent-timeline`）+ 一键清空」以及顶栏「Agent 接口」抽屉（一键复制动作 URL / `trust_env=False` Python 示例 / `curl` 示例）。
+- **自动化验证与跨进程浏览器实机验收**
+  - 在 [test_strategy_dsl_and_horizons.py](../tests/test_strategy_dsl_and_horizons.py) 新增 `test_workbench_agent_control_api_sync_and_lan_403`（覆盖全部 9 类动作、`/api/dashboard` `workbench_meta` 递增、实盘/演示自选零污染及 4 个端点 LAN `403` + 配对后 `_for_lan` 剥离）；
+  - 全量门禁通过：`ruff check signaldesk tests` 0 告警、CSS 最小字号审计 **`502` 处全达标（`min=12.0px, bad=0`）**、前端 `tsc -b && vite build` 零错误构建、私有运行文件追踪检查通过；
+  - 在隔离演示服务完成**真实跨进程外部 Agent 操控 + 浏览器实时联动实测**：浏览器停留在 `1440×810`「看盘与指标」页、全程不点击任何按钮，外部进程依次发送 `run_backtest`（`Antigravity` · NVDA 波浪回踩 → `replay`）与 `run_horizons`（`Codex` · 3 股通道脚本 12M 滚动），页面即时自动跳转 `#/backtest`、实时渲染 `.bt-agent-live-bar` / K 线复盘 / 多起点矩阵（72 格）及 `#2` / `#1` 操作时间线，并在 `1440×810`（亮色）、`1280×720`（深色）与 `390×844`（手机深色）全部验证零横向溢出、**Console errors = 0、HTTP >= 400 = 0**。
+
 ## 2026-12-15 开放因子脚本化、看板/回测口径统一修复与「多起点回测」多周期矩阵看板
 
 - **三轮回测研究结论落地与核心口径修复**

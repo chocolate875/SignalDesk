@@ -492,3 +492,215 @@ def test_api_script_validation_horizon_matrix_and_lan_403(tmp_path):
         r2 = lan_client.post("/api/backtest/horizons", json={"symbols": ["NVDA.US"]})
         assert r1.status_code == 403
         assert r2.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# 9. 本机 Agent 策略工作台操控接口、页面联动状态与 LAN 403 门禁
+# ---------------------------------------------------------------------------
+def test_workbench_agent_control_api_sync_and_lan_403(tmp_path):
+    app = create_app(directory=tmp_path, background=False)
+
+    with TestClient(app) as client:
+        assert client.get("/api/bootstrap").status_code == 200
+        before_portfolio = app.state.monitor.store.get("portfolio:demo")
+
+        # 1) 能力描述与初始状态
+        schema_resp = client.get("/api/backtest/workbench/schema")
+        assert schema_resp.status_code == 200
+        schema = schema_resp.json()
+        assert schema["endpoint"] == "/api/backtest/workbench/action"
+        assert schema["state_endpoint"] == "/api/backtest/workbench"
+        action_names = {item["action"] for item in schema["actions"]}
+        assert "run_backtest" in action_names
+        assert "run_horizons" in action_names
+        assert schema["factor_count"] >= 60
+        assert schema["function_count"] >= 12
+
+        init_state = client.get("/api/backtest/workbench").json()
+        assert init_state["revision"] == 0
+        assert init_state["actions"] == []
+
+        # 2) 配置 + 脚本校验（合法与非法）
+        r_cfg = client.post(
+            "/api/backtest/workbench/action",
+            json={
+                "action": "configure",
+                "actor": "Antigravity",
+                "note": "准备通道脚本参数",
+                "symbols": ["NVDA.US", "MSFT.US"],
+                "custom_script": {
+                    "buy_expr": "channel_pos_pct <= 30",
+                    "sell_expr": "channel_pos_pct >= 70",
+                    "stop_expr": "",
+                },
+            },
+        )
+        assert r_cfg.status_code == 200
+        assert r_cfg.json()["ok"] is True
+        assert r_cfg.json()["revision"] == 1
+
+        r_val_ok = client.post(
+            "/api/backtest/workbench/action",
+            json={"action": "validate_script", "actor": "Antigravity"},
+        )
+        assert r_val_ok.status_code == 200
+        assert r_val_ok.json()["ok"] is True
+        assert r_val_ok.json()["result"]["valid"] is True
+
+        r_val_bad = client.post(
+            "/api/backtest/workbench/action",
+            json={
+                "action": "validate_script",
+                "actor": "Antigravity",
+                "custom_script": {
+                    "buy_expr": "__import__('os').system('echo hi')",
+                    "sell_expr": "close < ma50",
+                    "stop_expr": "",
+                },
+            },
+        )
+        assert r_val_bad.status_code == 200
+        assert r_val_bad.json()["ok"] is False
+        assert r_val_bad.json()["action_record"]["status"] == "error"
+
+        # 3) 执行单次回测并检查 /api/dashboard 携带轻量 workbench_meta
+        r_bt = client.post(
+            "/api/backtest/workbench/action",
+            json={
+                "action": "run_backtest",
+                "actor": "Codex",
+                "note": "回测 NVDA 波浪回踩",
+                "symbols": ["NVDA.US"],
+                "strategy_id": "wave_pullback",
+                "active_tab": "replay",
+            },
+        )
+        assert r_bt.status_code == 200
+        bt_payload = r_bt.json()
+        assert bt_payload["ok"] is True
+        assert bt_payload["result"]["available"] is True
+        assert bt_payload["workbench_meta"]["last_actor"] == "Codex"
+        assert bt_payload["workbench_meta"]["active_tab"] == "replay"
+        assert bt_payload["workbench_meta"]["navigate_requested"] is True
+
+        dash = client.get("/api/dashboard").json()
+        assert dash["workbench_meta"]["revision"] == bt_payload["revision"]
+        assert dash["workbench_meta"]["last_action"] == "run_backtest"
+
+        # 4) 执行多起点回测矩阵（自动切至 horizons 页签）
+        r_hm = client.post(
+            "/api/backtest/workbench/action",
+            json={
+                "action": "run_horizons",
+                "actor": "Antigravity",
+                "symbols": ["NVDA.US", "AAPL.US"],
+                "strategy_id": "custom_script",
+                "custom_script": {
+                    "buy_expr": "channel_pos_pct <= 30",
+                    "sell_expr": "channel_pos_pct >= 70",
+                    "stop_expr": "",
+                },
+                "horizon_months": 12,
+                "horizon_window_mode": "rolling",
+            },
+        )
+        assert r_hm.status_code == 200
+        hm_payload = r_hm.json()
+        assert hm_payload["ok"] is True
+        assert hm_payload["result"]["available"] is True
+        assert hm_payload["workbench_meta"]["active_tab"] == "horizons"
+
+        # 5) 多方案 PK（连续加入 2 套自动对比并切到 compare）+ 清空 PK
+        r_pk1 = client.post(
+            "/api/backtest/workbench/action",
+            json={"action": "add_to_compare", "name": "通道脚本", "symbols": ["NVDA.US"]},
+        )
+        assert r_pk1.status_code == 200
+        assert r_pk1.json()["ok"] is True
+
+        r_pk2 = client.post(
+            "/api/backtest/workbench/action",
+            json={
+                "action": "add_to_compare",
+                "name": "均线趋势",
+                "symbols": ["NVDA.US"],
+                "strategy_id": "ma200_trend",
+            },
+        )
+        assert r_pk2.status_code == 200
+        assert r_pk2.json()["ok"] is True
+        assert r_pk2.json()["result"]["available"] is True
+        assert r_pk2.json()["workbench_meta"]["active_tab"] == "compare"
+
+        # 6) 切换视图 + 保存/加载模拟组合（零污染实盘/演示自选）+ 清空日志
+        r_save = client.post(
+            "/api/backtest/workbench/action",
+            json={"action": "save_portfolio", "name": "Agent 验证组合"},
+        )
+        assert r_save.status_code == 200
+        saved_id = r_save.json()["result"]["portfolio"]["id"]
+        assert saved_id
+
+        r_load = client.post(
+            "/api/backtest/workbench/action",
+            json={"action": "load_portfolio", "portfolio_id": saved_id},
+        )
+        assert r_load.status_code == 200
+        assert r_load.json()["ok"] is True
+
+        r_tab = client.post(
+            "/api/backtest/workbench/action",
+            json={"action": "switch_tab", "active_tab": "report"},
+        )
+        assert r_tab.status_code == 200
+        assert r_tab.json()["workbench_meta"]["active_tab"] == "report"
+
+        r_clear_pk = client.post(
+            "/api/backtest/workbench/action",
+            json={"action": "clear_compare"},
+        )
+        assert r_clear_pk.status_code == 200
+
+        wb_full = client.get("/api/backtest/workbench").json()
+        assert wb_full["last_backtest"]["available"] is True
+        assert wb_full["last_horizons"]["available"] is True
+        assert len(wb_full["actions"]) >= 9
+        assert app.state.monitor.store.get("portfolio:demo") == before_portfolio
+
+        r_clr = client.post("/api/backtest/workbench/clear-log")
+        assert r_clr.status_code == 200
+        assert client.get("/api/backtest/workbench").json()["actions"] == []
+
+    # 7) LAN 严格门禁：4 个工作台端点全部 403，且 _for_lan 剥离 workbench_meta
+    app_lan = create_app(directory=tmp_path, background=False, lan=True)
+    host = "http://192.168.1.88:8765"
+    headers = {"Origin": host}
+    with TestClient(app_lan) as local_client:
+        assert local_client.get("/api/bootstrap").status_code == 200
+        pair_code = local_client.post("/api/lan/pair-code").json()["pair"]["code"]
+
+        lan_client = TestClient(app_lan, client=("192.168.1.88", 50000), base_url=host)
+        assert lan_client.get("/api/backtest/workbench").status_code == 403
+        assert lan_client.get("/api/backtest/workbench/schema").status_code == 403
+        assert (
+            lan_client.post(
+                "/api/backtest/workbench/action",
+                json={"action": "switch_tab", "active_tab": "curve"},
+                headers=headers,
+            ).status_code
+            == 403
+        )
+        assert lan_client.post("/api/backtest/workbench/clear-log", headers=headers).status_code == 403
+
+        # 配对后访问 /api/dashboard 也不得泄漏 workbench_meta
+        assert (
+            lan_client.post(
+                "/api/lan/pair",
+                json={"code": pair_code, "device_name": "TestPhone"},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        lan_dash = lan_client.get("/api/dashboard").json()
+        assert "workbench_meta" not in lan_dash
+

@@ -51,7 +51,7 @@ SignalDesk/
 ├── signaldesk/              # Python 后端核心包（FastAPI + 因果量化引擎 + 多 Agent 桥接）
 │   ├── desktop.py           # 桌面托盘与无界面服务入口（CLI: signaldesk）
 │   ├── launcher.py          # Windows 单实例启停与健康探测守护器
-│   ├── app.py               # FastAPI 路由、WebSocket 推送与本地会话安全校验
+│   ├── app.py               # FastAPI 路由、WebSocket 即时推送（含策略工作台 Agent 操控接口）与本地会话安全校验
 │   ├── lan.py               # 局域网私有网卡热启停监听、一次性短码配对与 30 天设备记忆
 │   ├── service.py           # 核心监控服务 Monitor、缓存协同与实时试算引擎
 │   ├── models.py            # StrictModel 数据契约与配置模型
@@ -79,7 +79,7 @@ SignalDesk/
 │   ├── public/              # 多尺寸品牌图标（favicon.svg / .ico / apple-touch-icon.png）
 │   ├── src/                 # 前端组件、模块化右栏配置与企业简洁风样式
 │   └── package.json         # 前端依赖声明（由 package-lock.json 锁定）
-├── tests/                   # 193 项后端因果性、策略回测与多起点矩阵零未来函数门禁、安全 DSL、波浪/宏观/拆股一致性、历史多源治理、筹码分布、局域网配对、板块轮动、跨资产黑天鹅防御、安全隔离、API 与多 Agent 协议单元测试
+├── tests/                   # 194 项后端因果性、策略回测与多起点矩阵零未来函数门禁、安全 DSL、本机 Agent 工作台操控接口、波浪/宏观/拆股一致性、历史多源治理、筹码分布、局域网配对、板块轮动、跨资产黑天鹅防御、安全隔离、API 与多 Agent 协议单元测试
 ├── scripts/
 │   └── setup.ps1            # 一键初始化 uv 锁定环境并构建前端静态资源
 ├── docs/
@@ -185,4 +185,4 @@ uv run signaldesk-replay --output .runtime\replay-demo.json
   - 算子、公式与风控口径：[docs/signals.md](docs/signals.md)
   - 学术文献与因果回放实证：[docs/research.md](docs/research.md)
   - 测试与实盘验收记录：[docs/verification.md](docs/verification.md)
-  - 迭代归档与多工作台路线图：[TODO.md](TODO.md)
+  - 迭代归档与多工

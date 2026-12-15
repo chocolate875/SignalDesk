@@ -30,6 +30,7 @@ from .models import (
     AnalyzeRequest,
     BacktestCompareRequest,
     BacktestRequest,
+    BacktestWorkbenchActionRequest,
     Credentials,
     HorizonMatrixRequest,
     NotificationEnvelope,
@@ -115,6 +116,7 @@ def _for_lan(payload: dict) -> dict:
     if "stocks" in payload:
         payload.update(events=[], analyses=[], channels={})
         payload["summary"].pop("sleeve_weights", None)
+    payload.pop("workbench_meta", None)
     return payload
 
 
@@ -218,11 +220,17 @@ def create_app(
             pass
 
     active_sockets: set[WebSocket] = set()
+    socket_wake_events: set[asyncio.Event] = set()
     shutdown_event = asyncio.Event()
+
+    def _wake_all_sockets():
+        for ev in list(socket_wake_events):
+            ev.set()
 
     async def _close_active_sockets():
         sockets = list(active_sockets)
         active_sockets.clear()
+        _wake_all_sockets()
         for ws in sockets:
             try:
                 await asyncio.wait_for(ws.close(code=1001), timeout=1.0)
@@ -751,6 +759,29 @@ def create_app(
             raise HTTPException(400, str(error)) from None
         return _sanitize_json(result)
 
+    @app.get("/api/backtest/workbench")
+    async def backtest_workbench_get():
+        return _sanitize_json(monitor.backtest_workbench_state())
+
+    @app.get("/api/backtest/workbench/schema")
+    async def backtest_workbench_schema():
+        return _sanitize_json(monitor.backtest_workbench_schema())
+
+    @app.post("/api/backtest/workbench/action")
+    async def backtest_workbench_action(payload: BacktestWorkbenchActionRequest):
+        try:
+            result = await monitor.execute_workbench_action(payload)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        _wake_all_sockets()
+        return _sanitize_json(result)
+
+    @app.post("/api/backtest/workbench/clear-log")
+    async def backtest_workbench_clear_log():
+        result = monitor.clear_backtest_workbench_log()
+        _wake_all_sockets()
+        return _sanitize_json(result)
+
     @app.get("/api/cache/backtest")
     async def backtest_cache_info():
         return _sanitize_json(monitor.backtest_cache_stats())
@@ -804,10 +835,13 @@ def create_app(
             return
         await socket.accept()
         active_sockets.add(socket)
+        wake_ev = asyncio.Event()
+        socket_wake_events.add(wake_ev)
         last_digest = ""
         last_sent = 0.0
         try:
             while not app.state.shutting_down:
+                wake_ev.clear()
                 if scope == "lan" and (
                     not is_lan_enabled()
                     or not lan_device_id
@@ -827,14 +861,22 @@ def create_app(
                     await socket.send_text(text)
                     last_digest = digest
                     last_sent = now_mono
+                wait_tasks = [
+                    asyncio.create_task(shutdown_event.wait()),
+                    asyncio.create_task(wake_ev.wait()),
+                ]
                 try:
-                    await asyncio.wait_for(shutdown_event.wait(), timeout=2.0)
+                    await asyncio.wait(wait_tasks, timeout=2.0, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for wt in wait_tasks:
+                        if not wt.done():
+                            wt.cancel()
+                if shutdown_event.is_set():
                     break
-                except asyncio.TimeoutError:
-                    pass
         except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
             return
         finally:
+            socket_wake_events.discard(wake_ev)
             active_sockets.discard(socket)
 
     frontend = Path(__file__).resolve().parent.parent / "frontend/dist"

@@ -34,6 +34,10 @@ type Props = {
   defaultCostBps: number;
   startDate: string;
   endDate: string;
+  externalMatrix?: HorizonMatrixResult | null;
+  externalRevision?: number;
+  externalHorizonMonths?: number;
+  externalWindowMode?: HorizonWindowMode;
   onJumpReplay: (symbol: string, startDate: string, endDate: string) => void;
   onPrefillDraft: (symbol: string, effectiveDate: string) => void;
 };
@@ -91,17 +95,32 @@ export function HorizonMatrixView({
   defaultCostBps,
   startDate,
   endDate,
+  externalMatrix,
+  externalRevision = 0,
+  externalHorizonMonths,
+  externalWindowMode,
   onJumpReplay,
   onPrefillDraft,
 }: Props) {
-  const [horizonMonths, setHorizonMonths] = useState<number>(12);
-  const [windowMode, setWindowMode] = useState<HorizonWindowMode>("rolling");
+  const [horizonMonths, setHorizonMonths] = useState<number>(
+    () => externalHorizonMonths ?? externalMatrix?.horizon_months ?? 12,
+  );
+  const [windowMode, setWindowMode] = useState<HorizonWindowMode>(
+    () => externalWindowMode ?? externalMatrix?.window_mode ?? "rolling",
+  );
   const [costChoice, setCostChoice] = useState<"sync" | "10" | "25">("sync");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [matrix, setMatrix] = useState<HorizonMatrixResult | null>(null);
-  const [selectedCell, setSelectedCell] = useState<HorizonCell | null>(null);
+  const [matrix, setMatrix] = useState<HorizonMatrixResult | null>(() => externalMatrix ?? null);
+  const [selectedCell, setSelectedCell] = useState<HorizonCell | null>(() => {
+    if (!externalMatrix) return null;
+    const allCells = (externalMatrix.rows ?? []).flatMap((r) => r.cells);
+    return allCells.find((c) => c.status !== "missing") ?? allCells[0] ?? null;
+  });
   const reqIdRef = useRef(0);
+  const lastExternalRevRef = useRef<number>(externalMatrix ? externalRevision : 0);
+  const skipFirstFetchRef = useRef<boolean>(Boolean(externalMatrix));
+  const skipSigRef = useRef<string>("");
 
   const activeCostBps =
     costChoice === "10" ? 10 : costChoice === "25" ? 25 : defaultCostBps;
@@ -196,8 +215,59 @@ export function HorizonMatrixView({
     windowMode,
   ]);
 
+  // 当本机 Agent 通过工作台接口更新多起点矩阵时，直接采用推送结果，避免重复计算
+  useEffect(() => {
+    if (!externalMatrix || !externalRevision || externalRevision <= lastExternalRevRef.current) {
+      return;
+    }
+    lastExternalRevRef.current = externalRevision;
+    const nextMonths = externalHorizonMonths ?? externalMatrix.horizon_months ?? 12;
+    const nextMode = externalWindowMode ?? externalMatrix.window_mode ?? "rolling";
+    skipSigRef.current = JSON.stringify({
+      symbols,
+      strategyId,
+      strategyParams,
+      customScript: strategyId === "custom_script" ? customScript : null,
+      overlays,
+      horizonMonths: nextMonths,
+      windowMode: nextMode,
+      activeCostBps: defaultCostBps,
+      startDate,
+      endDate,
+    });
+    setHorizonMonths(nextMonths);
+    setWindowMode(nextMode);
+    setCostChoice("sync");
+    setMatrix(externalMatrix);
+    setError("");
+    setLoading(false);
+    const allCells = (externalMatrix.rows ?? []).flatMap((r) => r.cells);
+    setSelectedCell(allCells.find((c) => c.status !== "missing") ?? allCells[0] ?? null);
+  }, [
+    customScript,
+    defaultCostBps,
+    endDate,
+    externalHorizonMonths,
+    externalMatrix,
+    externalRevision,
+    externalWindowMode,
+    overlays,
+    startDate,
+    strategyId,
+    strategyParams,
+    symbols,
+  ]);
+
   // 配置变更时自动刷新矩阵（复用后端本机缓存，切换期限毫秒响应）
   useEffect(() => {
+    if (skipFirstFetchRef.current) {
+      skipFirstFetchRef.current = false;
+      return;
+    }
+    if (skipSigRef.current && skipSigRef.current === configSig) {
+      skipSigRef.current = "";
+      return;
+    }
     void runMatrix();
   }, [configSig, runMatrix]);
 

@@ -46,7 +46,10 @@ from .markets import CN, HK, US, Market, market_for, normalize_symbol
 from .models import (
     Allocation,
     BacktestCompareRequest,
+    BacktestOverlayOptions,
     BacktestRequest,
+    BacktestWorkbenchActionRequest,
+    CustomScriptConfig,
     HorizonMatrixRequest,
     RuleSettings,
     Settings,
@@ -113,6 +116,8 @@ class Monitor:
         self.live_eval_cache = {}
         self.horizon_prepared_cache: dict[tuple, object] = {}
         self.horizon_result_cache: dict[str, dict] = {}
+        self.workbench_revision = 0
+        self.workbench_state: dict[str, object] = self._initial_workbench_state()
         self.frame_lock = RLock()
         self.quotes = {}
         self.feed = None
@@ -1435,6 +1440,7 @@ class Monitor:
                 ),
             },
             "unsupported": self.unsupported if self.settings.mode == "live" else [],
+            "workbench_meta": self.workbench_meta(),
         }
 
     async def snapshot(self) -> dict:
@@ -3359,3 +3365,503 @@ class Monitor:
                     self.horizon_result_cache.pop(next(iter(self.horizon_result_cache)))
                 self.horizon_result_cache[cache_key] = result
         return result
+
+    # ------------------------------------------------------------------
+    # 策略与回测工作台：本机 Agent 实时操控接口与前端可视化同步状态
+    # ------------------------------------------------------------------
+    def _initial_workbench_state(self) -> dict[str, object]:
+        return {
+            "revision": 0,
+            "updated_at": None,
+            "last_actor": "",
+            "last_action": "",
+            "last_summary": "",
+            "navigate_requested": False,
+            "config": {
+                "portfolio_id": None,
+                "name": "",
+                "strategy_id": "wave_pullback",
+                "items": [{"symbol": "NVDA.US", "weight": 1.0, "strategy_id": None}],
+                "weight_mode": "equal",
+                "rebalance": "none",
+                "cost_bps": 10.0,
+                "benchmark": "SPY.US",
+                "start_date": None,
+                "end_date": None,
+                "strategy_params": {},
+                "custom_script": {
+                    "buy_expr": SCRIPT_STARTER_EXAMPLES[0]["buy_expr"],
+                    "sell_expr": SCRIPT_STARTER_EXAMPLES[0]["sell_expr"],
+                    "stop_expr": SCRIPT_STARTER_EXAMPLES[0]["stop_expr"],
+                },
+                "overlays": BacktestOverlayOptions().model_dump(),
+                "include_replay_symbol": "NVDA.US",
+                "compute_robustness": False,
+                "active_tab": "curve",
+                "horizon_months": 12,
+                "horizon_window_mode": "rolling",
+                "min_warmup_bars": 252,
+            },
+            "last_backtest": None,
+            "last_horizons": None,
+            "last_script_validation": None,
+            "compare_runs": [],
+            "last_compare": None,
+            "actions": [],
+        }
+
+    def workbench_meta(self) -> dict:
+        """轻量级工作台同步摘要（随 WebSocket 快照推送，绝不携带大体积净值数组或账户隐私）。"""
+        with self.frame_lock:
+            st = self.workbench_state
+            cfg = st["config"]
+            actions = list(st["actions"])
+            return {
+                "revision": int(st["revision"]),
+                "updated_at": st["updated_at"],
+                "last_actor": st["last_actor"],
+                "last_action": st["last_action"],
+                "last_summary": st["last_summary"],
+                "active_tab": cfg.get("active_tab", "curve"),
+                "navigate_requested": bool(st["navigate_requested"]),
+                "action_count": len(actions),
+                "recent_actions": actions[-5:],
+            }
+
+    def backtest_workbench_state(self) -> dict:
+        """返回完整策略工作台状态（供前端同步渲染与本机 Agent 读取当前上下文）。"""
+        with self.frame_lock:
+            st = self.workbench_state
+            return {
+                "revision": int(st["revision"]),
+                "updated_at": st["updated_at"],
+                "last_actor": st["last_actor"],
+                "last_action": st["last_action"],
+                "last_summary": st["last_summary"],
+                "navigate_requested": bool(st["navigate_requested"]),
+                "config": dict(st["config"]),
+                "last_backtest": st["last_backtest"],
+                "last_horizons": st["last_horizons"],
+                "last_script_validation": st["last_script_validation"],
+                "compare_runs": list(st["compare_runs"]),
+                "last_compare": st["last_compare"],
+                "actions": list(st["actions"]),
+                "portfolios": self.strategy_portfolios(),
+            }
+
+    def clear_backtest_workbench_log(self) -> dict:
+        with self.frame_lock:
+            self.workbench_revision += 1
+            st = self.workbench_state
+            st["revision"] = self.workbench_revision
+            st["updated_at"] = utcnow().isoformat()
+            st["last_actor"] = "用户"
+            st["last_action"] = "clear_log"
+            st["last_summary"] = ""
+            st["navigate_requested"] = False
+            st["actions"] = []
+        return {"ok": True, "revision": self.workbench_revision}
+
+    def backtest_workbench_schema(self) -> dict:
+        """面向本机 Agent 的自描述接口契约（严格只读/模拟隔离，零交易权限）。"""
+        return {
+            "endpoint": "/api/backtest/workbench/action",
+            "state_endpoint": "/api/backtest/workbench",
+            "auth": "仅限 127.0.0.1 本机访问；先 GET /api/bootstrap 获取 signaldesk_session Cookie（局域网一律 403）。",
+            "safety": "严格模拟回测与本机可视化同步，绝不触碰实盘持仓/自选或任何券商写操作。",
+            "actions": [
+                {"action": "configure", "desc": "更新标的、策略、脚本、区间、成本或增强开关，并实时回显到前端界面"},
+                {"action": "run_backtest", "desc": "应用配置并执行单次回测，实时更新前端收益曲线、成绩单与 K 线买卖复盘"},
+                {"action": "run_horizons", "desc": "应用配置并执行多起点多周期回测矩阵，自动切换至「多起点回测」并展示结果"},
+                {"action": "validate_script", "desc": "校验自定义脚本 AST 安全性与因子引用，并将脚本与校验结果回显到脚本工作室"},
+                {"action": "add_to_compare", "desc": "将当前配置加入多方案同屏 PK 队列（满 2 套自动对比并切至多方案 PK）"},
+                {"action": "clear_compare", "desc": "清空当前多方案 PK 队列"},
+                {"action": "switch_tab", "desc": "切换右侧分析页签（curve / replay / horizons / compare / report）或切换复盘标的"},
+                {"action": "save_portfolio", "desc": "将当前配置保存为本地模拟策略组合（strategy_portfolios，不污染实盘）"},
+                {"action": "load_portfolio", "desc": "加载指定 portfolio_id 的模拟策略组合到工作台"},
+            ],
+            "strategies": [s["id"] for s in STRATEGY_CATALOG],
+            "tabs": ["curve", "replay", "horizons", "compare", "report"],
+            "horizons": [0, 3, 6, 12, 24, 36, 60, 120],
+            "window_modes": ["rolling", "disjoint"],
+            "overlays": [o["key"] for o in OVERLAY_SPECS],
+            "factor_count": len(FACTOR_CATALOG),
+            "function_count": len(FUNCTION_CATALOG),
+            "examples": {
+                "run_channel_horizons": {
+                    "action": "run_horizons",
+                    "actor": "Agent",
+                    "note": "检验通道回归 30/70 在核心科技股上的 12 个月多起点稳健性",
+                    "symbols": ["NVDA.US", "AAPL.US", "MSFT.US"],
+                    "strategy_id": "custom_script",
+                    "custom_script": {
+                        "buy_expr": "channel_pos_pct <= 30",
+                        "sell_expr": "channel_pos_pct >= 70",
+                        "stop_expr": "",
+                    },
+                    "horizon_months": 12,
+                    "horizon_window_mode": "rolling",
+                    "cost_bps": 10,
+                },
+                "run_single_backtest": {
+                    "action": "run_backtest",
+                    "actor": "Agent",
+                    "note": "对比 NVDA 波浪回踩策略最近 2 年表现并打开 K 线复盘",
+                    "symbols": ["NVDA.US"],
+                    "strategy_id": "wave_pullback",
+                    "start_date": "2024-12-01",
+                    "active_tab": "replay",
+                },
+            },
+        }
+
+    async def execute_workbench_action(self, req: BacktestWorkbenchActionRequest) -> dict:
+        """执行本机 Agent 发起的策略与回测工作台操作，更新共享状态供前端实时联动展示。"""
+        t0 = time.monotonic()
+        mode = self.settings.mode
+        fields_set = req.model_fields_set
+
+        with self.frame_lock:
+            cfg = dict(self.workbench_state["config"])
+            prev_compare = list(self.workbench_state["compare_runs"])
+
+        # 1) 合并本次动作携带的配置覆写
+        if req.action == "load_portfolio":
+            if not req.portfolio_id:
+                raise ValueError("load_portfolio 需要提供 portfolio_id")
+            found = next((p for p in self.strategy_portfolios(mode) if p["id"] == req.portfolio_id), None)
+            if not found:
+                raise ValueError("未找到指定的模拟策略组合")
+            cfg["portfolio_id"] = found["id"]
+            cfg["name"] = found["name"]
+            cfg["strategy_id"] = found["default_strategy_id"]
+            cfg["weight_mode"] = found["weight_mode"]
+            cfg["rebalance"] = found["rebalance"]
+            cfg["items"] = [dict(it) for it in found["items"]]
+            cfg["start_date"] = found.get("start_date")
+            cfg["end_date"] = found.get("end_date")
+            if found.get("custom_script"):
+                cfg["custom_script"] = dict(found["custom_script"])
+            if cfg["items"]:
+                cfg["include_replay_symbol"] = cfg["items"][0]["symbol"]
+
+        if "items" in fields_set and req.items is not None:
+            norm_items: list[dict] = []
+            seen_s: set[str] = set()
+            for it in req.items:
+                sym = normalize_symbol(it.symbol)
+                if sym and sym not in seen_s:
+                    seen_s.add(sym)
+                    dumped = it.model_dump()
+                    dumped["symbol"] = sym
+                    norm_items.append(dumped)
+            if not norm_items:
+                raise ValueError("items 中至少需要 1 只有效证券代码")
+            cfg["items"] = norm_items
+            cfg["portfolio_id"] = None
+            if "include_replay_symbol" not in fields_set:
+                cfg["include_replay_symbol"] = norm_items[0]["symbol"]
+        elif "symbols" in fields_set and req.symbols is not None:
+            syms = list(dict.fromkeys(normalize_symbol(s) for s in req.symbols if normalize_symbol(s)))
+            if not syms:
+                raise ValueError("symbols 中至少需要 1 只有效证券代码")
+            eq_w = round(1.0 / len(syms), 4)
+            cfg["items"] = [{"symbol": s, "weight": eq_w, "strategy_id": None} for s in syms]
+            cfg["portfolio_id"] = None
+            if "weight_mode" not in fields_set:
+                cfg["weight_mode"] = "equal"
+            if "include_replay_symbol" not in fields_set:
+                cfg["include_replay_symbol"] = syms[0]
+
+        if "strategy_id" in fields_set and req.strategy_id is not None:
+            cfg["strategy_id"] = req.strategy_id
+            strat_meta = next((s for s in STRATEGY_CATALOG if s["id"] == req.strategy_id), None)
+            if "strategy_params" not in fields_set and strat_meta is not None:
+                cfg["strategy_params"] = dict(strat_meta.get("default_params") or {})
+        if "strategy_params" in fields_set and req.strategy_params is not None:
+            cfg["strategy_params"] = dict(req.strategy_params)
+        if "custom_script" in fields_set and req.custom_script is not None:
+            cfg["custom_script"] = req.custom_script.model_dump()
+            if "strategy_id" not in fields_set and req.action in {"validate_script", "configure", "run_backtest", "run_horizons"}:
+                cfg["strategy_id"] = "custom_script"
+        if "overlays" in fields_set and req.overlays is not None:
+            cfg["overlays"] = req.overlays.model_dump()
+        if "weight_mode" in fields_set and req.weight_mode is not None:
+            cfg["weight_mode"] = req.weight_mode
+        if "rebalance" in fields_set and req.rebalance is not None:
+            cfg["rebalance"] = req.rebalance
+        if "cost_bps" in fields_set and req.cost_bps is not None:
+            cfg["cost_bps"] = float(req.cost_bps)
+        if "benchmark" in fields_set and req.benchmark is not None:
+            cfg["benchmark"] = req.benchmark
+        if "start_date" in fields_set:
+            cfg["start_date"] = req.start_date
+        if "end_date" in fields_set:
+            cfg["end_date"] = req.end_date
+        if "include_replay_symbol" in fields_set and req.include_replay_symbol:
+            cfg["include_replay_symbol"] = normalize_symbol(req.include_replay_symbol)
+        if "compute_robustness" in fields_set and req.compute_robustness is not None:
+            cfg["compute_robustness"] = bool(req.compute_robustness)
+        if "name" in fields_set and req.name is not None:
+            cfg["name"] = req.name
+        if "horizon_months" in fields_set and req.horizon_months is not None:
+            cfg["horizon_months"] = int(req.horizon_months)
+        if "horizon_window_mode" in fields_set and req.horizon_window_mode is not None:
+            cfg["horizon_window_mode"] = req.horizon_window_mode
+        if "min_warmup_bars" in fields_set and req.min_warmup_bars is not None:
+            cfg["min_warmup_bars"] = int(req.min_warmup_bars)
+        if "active_tab" in fields_set and req.active_tab is not None:
+            cfg["active_tab"] = req.active_tab
+
+        strat_name = next(
+            (s["name"] for s in STRATEGY_CATALOG if s["id"] == cfg["strategy_id"]),
+            str(cfg["strategy_id"]),
+        )
+        sym_list = [it["symbol"] for it in cfg["items"]]
+        sym_preview = "、".join(s.replace(".US", "") for s in sym_list[:4]) + (
+            f" 等 {len(sym_list)} 只" if len(sym_list) > 4 else ""
+        )
+
+        def _build_bt_request() -> BacktestRequest:
+            return BacktestRequest(
+                name=str(cfg.get("name") or "") or f"{strat_name} · {sym_preview}",
+                strategy_id=cfg["strategy_id"],
+                items=[StrategyPortfolioItem.model_validate(it) for it in cfg["items"]],
+                weight_mode=cfg["weight_mode"],
+                rebalance=cfg["rebalance"],
+                cost_bps=float(cfg["cost_bps"]),
+                benchmark=cfg["benchmark"],
+                start_date=cfg.get("start_date"),
+                end_date=cfg.get("end_date"),
+                strategy_params=dict(cfg.get("strategy_params") or {}),
+                custom_script=(
+                    CustomScriptConfig.model_validate(cfg["custom_script"])
+                    if cfg["strategy_id"] == "custom_script" and cfg.get("custom_script")
+                    else None
+                ),
+                overlays=BacktestOverlayOptions.model_validate(cfg.get("overlays") or {}),
+                include_replay_symbol=cfg.get("include_replay_symbol") or (sym_list[0] if sym_list else None),
+                compute_marginal_overlays=True,
+                compute_robustness=bool(cfg.get("compute_robustness", False)),
+            )
+
+        action_result: dict | None = None
+        status = "ok"
+        summary = ""
+        new_backtest: dict | None = None
+        new_horizons: dict | None = None
+        new_script_val: dict | None = None
+        new_compare_runs = prev_compare
+        new_compare_res: dict | None = None
+        update_bt = False
+        update_hm = False
+        update_sv = False
+        update_cmp = False
+
+        if req.action == "configure":
+            summary = f"已配置「{strat_name}」· {sym_preview}"
+            action_result = {"config": cfg}
+
+        elif req.action == "validate_script":
+            sc = cfg.get("custom_script") or {}
+            try:
+                info = validate_script_bundle(
+                    str(sc.get("buy_expr") or ""),
+                    str(sc.get("sell_expr") or ""),
+                    str(sc.get("stop_expr") or ""),
+                )
+                new_script_val = {
+                    "valid": True,
+                    "referenced_factors": info["referenced_factors"],
+                    "engines": info["engines"],
+                }
+                summary = f"脚本校验通过（引用 {len(info['referenced_factors'])} 个因子）"
+            except ScriptValidationError as err:
+                status = "error"
+                new_script_val = {"valid": False, "error": str(err)}
+                summary = f"脚本校验未通过：{err}"
+            update_sv = True
+            action_result = new_script_val
+
+        elif req.action == "run_backtest":
+            bt_req = _build_bt_request()
+            res = await self.run_backtest_job(bt_req)
+            action_result = res
+            if res.get("available"):
+                new_backtest = res
+                update_bt = True
+                if "active_tab" not in fields_set and cfg.get("active_tab") in {"horizons", "compare"}:
+                    cfg["active_tab"] = "curve"
+                hl = res.get("headline") or {}
+                ret_v = hl.get("total_return_pct")
+                dd_v = hl.get("max_drawdown_pct")
+                ret_txt = f"{ret_v:+.1f}%" if isinstance(ret_v, (int, float)) else "—"
+                dd_txt = f"{dd_v:.1f}%" if isinstance(dd_v, (int, float)) else "—"
+                summary = f"完成单次回测「{strat_name}」({sym_preview})：累计 {ret_txt} · 最大回撤 {dd_txt}"
+            else:
+                status = "error"
+                summary = f"单次回测未完成：{res.get('reason') or '历史数据不足'}"
+
+        elif req.action == "run_horizons":
+            hm_req = HorizonMatrixRequest(
+                symbols=sym_list,
+                strategy_id=cfg["strategy_id"],
+                strategy_params=dict(cfg.get("strategy_params") or {}),
+                custom_script=(
+                    CustomScriptConfig.model_validate(cfg["custom_script"])
+                    if cfg["strategy_id"] == "custom_script" and cfg.get("custom_script")
+                    else None
+                ),
+                overlays=BacktestOverlayOptions.model_validate(cfg.get("overlays") or {}),
+                horizon_months=int(cfg.get("horizon_months", 12)),
+                window_mode=cfg.get("horizon_window_mode", "rolling"),
+                cost_bps=float(cfg.get("cost_bps", 10.0)),
+                start_date=cfg.get("start_date"),
+                end_date=cfg.get("end_date"),
+                min_warmup_bars=int(cfg.get("min_warmup_bars", 252)),
+            )
+            res = await self.run_horizon_matrix_job(hm_req)
+            action_result = res
+            if res.get("available"):
+                new_horizons = res
+                update_hm = True
+                if "active_tab" not in fields_set:
+                    cfg["active_tab"] = "horizons"
+                sm = res.get("summary") or {}
+                h_lbl = f"{hm_req.horizon_months}个月" if hm_req.horizon_months > 0 else "完整样本"
+                m_lbl = "滚动" if hm_req.window_mode == "rolling" else "不重叠"
+                summary = (
+                    f"完成多起点回测（{h_lbl}{m_lbl} · {sym_preview}）："
+                    f"双达标 {sm.get('dual_pass_count', 0)}/{sm.get('comparable_count', 0)}"
+                )
+            else:
+                status = "error"
+                summary = f"多起点回测未完成：{res.get('reason') or '窗口不足'}"
+
+        elif req.action == "add_to_compare":
+            bt_req = _build_bt_request()
+            label = str(req.name or f"{strat_name.split(' · ')[0]} · {sym_preview}")
+            payload_dict = bt_req.model_copy(update={"name": label}).model_dump()
+            new_compare_runs = [*prev_compare[-3:], {"label": label, "payload": payload_dict}]
+            update_cmp = True
+            if len(new_compare_runs) >= 2:
+                cmp_req = BacktestCompareRequest(
+                    runs=[BacktestRequest.model_validate(r["payload"]) for r in new_compare_runs]
+                )
+                cmp_res = await self.compare_backtest_jobs(cmp_req)
+                new_compare_res = cmp_res
+                action_result = cmp_res
+                if cmp_res.get("available"):
+                    if "active_tab" not in fields_set:
+                        cfg["active_tab"] = "compare"
+                    summary = f"已加入 PK 并完成 {len(new_compare_runs)} 套方案同屏对比"
+                else:
+                    status = "error"
+                    summary = f"多方案 PK 未完成：{cmp_res.get('reason') or '共同交易日不足'}"
+            else:
+                summary = f"已将「{label}」加入 PK 队列（当前 1 套，再加入 1 套即可对比）"
+                action_result = {"queued": len(new_compare_runs), "label": label}
+
+        elif req.action == "clear_compare":
+            new_compare_runs = []
+            new_compare_res = None
+            update_cmp = True
+            if cfg.get("active_tab") == "compare":
+                cfg["active_tab"] = "curve"
+            summary = "已清空多方案 PK 队列"
+            action_result = {"cleared": True}
+
+        elif req.action == "switch_tab":
+            target_tab = cfg.get("active_tab", "curve")
+            if target_tab == "replay" and "include_replay_symbol" in fields_set:
+                bt_req = _build_bt_request()
+                res = await self.run_backtest_job(bt_req)
+                if res.get("available"):
+                    new_backtest = res
+                    update_bt = True
+                action_result = res
+            else:
+                action_result = {"active_tab": target_tab, "replay_symbol": cfg.get("include_replay_symbol")}
+            tab_names = {
+                "curve": "收益与回撤曲线",
+                "replay": "K 线买卖复盘",
+                "horizons": "多起点回测",
+                "compare": "多方案 PK",
+                "report": "专业量化报告",
+            }
+            summary = f"已切换至「{tab_names.get(str(target_tab), str(target_tab))}」"
+
+        elif req.action == "save_portfolio":
+            pf_name = (req.name or str(cfg.get("name") or "") or f"{strat_name.split(' · ')[0]}组合").strip()
+            pf = StrategyPortfolio(
+                id=str(cfg.get("portfolio_id") or ""),
+                name=pf_name,
+                description=(req.description or req.note or "由本机 Agent 创建的模拟策略组合").strip(),
+                default_strategy_id=cfg["strategy_id"],
+                weight_mode=cfg["weight_mode"],
+                rebalance=cfg["rebalance"],
+                start_date=cfg.get("start_date"),
+                end_date=cfg.get("end_date"),
+                custom_script=(
+                    CustomScriptConfig.model_validate(cfg["custom_script"])
+                    if cfg["strategy_id"] == "custom_script" and cfg.get("custom_script")
+                    else None
+                ),
+                items=[StrategyPortfolioItem.model_validate(it) for it in cfg["items"]],
+            )
+            saved = self.save_strategy_portfolio(pf, mode=mode)
+            cfg["portfolio_id"] = saved["id"]
+            cfg["name"] = saved["name"]
+            summary = f"已保存模拟组合「{saved['name']}」（{len(saved['items'])} 只，与实盘隔离）"
+            action_result = {"portfolio": saved}
+
+        elif req.action == "load_portfolio":
+            summary = f"已加载模拟组合「{cfg.get('name') or req.portfolio_id}」（{sym_preview}）"
+            action_result = {"config": cfg}
+
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        now_iso = utcnow().isoformat()
+
+        with self.frame_lock:
+            self.workbench_revision += 1
+            rev = self.workbench_revision
+            record = {
+                "id": f"wb-{rev}",
+                "revision": rev,
+                "timestamp": now_iso,
+                "actor": req.actor.strip() or "Agent",
+                "action": req.action,
+                "status": status,
+                "summary": summary,
+                "tab": cfg.get("active_tab", "curve"),
+                "duration_ms": duration_ms,
+                "note": req.note.strip(),
+            }
+            st = self.workbench_state
+            st["revision"] = rev
+            st["updated_at"] = now_iso
+            st["last_actor"] = record["actor"]
+            st["last_action"] = req.action
+            st["last_summary"] = summary
+            st["navigate_requested"] = bool(req.navigate_to_backtest)
+            st["config"] = cfg
+            if update_bt:
+                st["last_backtest"] = new_backtest
+            if update_hm:
+                st["last_horizons"] = new_horizons
+            if update_sv:
+                st["last_script_validation"] = new_script_val
+            if update_cmp:
+                st["compare_runs"] = new_compare_runs
+                st["last_compare"] = new_compare_res
+            actions_list = list(st["actions"])
+            actions_list.append(record)
+            st["actions"] = actions_list[-20:]
+
+        return {
+            "ok": status == "ok",
+            "revision": rev,
+            "action_record": record,
+            "workbench_meta": self.workbench_meta(),
+            "result": action_result,
+        }

@@ -815,6 +815,7 @@ export type Dashboard = {
   detail: string;
   now: string;
   last_sync: string | null;
+  workbench_meta?: WorkbenchMeta;
   market: {
     session: string;
     label: string;
@@ -1492,4 +1493,81 @@ export type HistoryGovernanceStatus = {
   tiered_budget_enabled: boolean;
   public_fallback_enabled: boolean;
   available_groups: string[];
+};
+
+export type WorkbenchTabId = "curve" | "replay" | "horizons" | "compare" | "report";
+
+export type WorkbenchActionKind =
+  | "configure"
+  | "run_backtest"
+  | "run_horizons"
+  | "validate_script"
+  | "add_to_compare"
+  | "clear_compare"
+  | "switch_tab"
+  | "save_portfolio"
+  | "load_portfolio";
+
+export type WorkbenchActionRecord = {
+  id: string;
+  revision: number;
+  timestamp: string;
+  actor: string;
+  action: WorkbenchActionKind | string;
+  status: "ok" | "error" | string;
+  summary: string;
+  tab: WorkbenchTabId | string;
+  duration_ms: number;
+  note: string;
+};
+
+export type WorkbenchMeta = {
+  revision: number;
+  updated_at: string | null;
+  last_actor: string;
+  last_action: string;
+  last_summary: string;
+  active_tab: WorkbenchTabId | string;
+  navigate_requested: boolean;
+  action_count: number;
+  recent_actions: WorkbenchActionRecord[];
+};
+
+export type WorkbenchConfig = {
+  portfolio_id: string | null;
+  name: string;
+  strategy_id: StrategyId;
+  strategy_params: Record<string, number | boolean>;
+  custom_script: CustomScriptConfig;
+  overlays: BacktestOverlayOptions;
+  items: StrategyPortfolioItem[];
+  weight_mode: WeightMode;
+  rebalance: RebalanceFreq;
+  cost_bps: number;
+  benchmark: BenchmarkId;
+  start_date: string | null;
+  end_date: string | null;
+  include_replay_symbol: string | null;
+  compute_robustness: boolean;
+  active_tab: WorkbenchTabId;
+  horizon_months: number;
+  horizon_window_mode: HorizonWindowMode;
+  min_warmup_bars: number;
+};
+
+export type BacktestWorkbenchState = {
+  revision: number;
+  updated_at: string | null;
+  last_actor: string;
+  last_action: string;
+  last_summary: string;
+  navigate_requested: boolean;
+  config: WorkbenchConfig;
+  last_backtest: BacktestResult | null;
+  last_horizons: HorizonMatrixResult | null;
+  last_script_validation: ScriptValidateResponse | null;
+  compare_runs: { label: string; payload: BacktestRequestPayload }[];
+  last_compare: BacktestCompareResult | null;
+  actions: WorkbenchActionRecord[];
+  portfolios: StrategyPortfolio[];
 };
