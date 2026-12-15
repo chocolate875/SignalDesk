@@ -6,7 +6,7 @@
   - **后端自定义时间区间与零未来函数因果校验（[models.py](../signaldesk/models.py)、[backtest.py](../signaldesk/backtest.py)、[service.py](../signaldesk/service.py)）**：为 `BacktestRequest` 与 `StrategyPortfolio` 增加严格 `YYYY-MM-DD` 与 `start_date < end_date` 校验，在保持前置指标/MA200/波浪/筹码完整预热的前提下精确切分模拟区间；透传 `available_start_date` / `available_end_date` / `date_adjusted_note`，请求起点早于标的最早日线时自动对齐并给出透明提示；[test_backtest.py](../tests/test_backtest.py) 新增自定义区间预热、越界提示与尾部篡改零未来函数不变量回归测试（18 项全部通过）。
   - **前端全量交互重构（[StrategyLab.tsx](../frontend/src/StrategyLab.tsx)、[BacktestChart.tsx](../frontend/src/BacktestChart.tsx)、[App.tsx](../frontend/src/App.tsx)、[types.ts](../frontend/src/types.ts)、[style.css](../frontend/src/style.css)）**：
     - 顶部新增全宽**全局回测控制栏**：快捷时间区间胶囊（`近6月 / 近1年 / 近2年 / 近3年 / 今年 / 全部`，点击即刻重算）+ 原生双日期框自定义起止日 + 常驻 `运行回测`（支持 `Ctrl+Enter` 快捷键）与 `PK` 按钮 + 已保存模拟组合快速下拉切换；
-    - 重构「标的与组合」：新增支持中文名/代码/ETF 联想、键盘导航与逗号/空格批量粘贴的智能搜索框、一键「从自选勾选」可视化多选抽屉（支持按全部/持仓/★收藏/热门ETF/自选分组过滤及单股一键「单测」）、经典模板（`经典 60/40`、`美股科技核心`、`跨资产全天候`）以及自定义权重 `均分 / 归一 100%` 与可选「分股独立策略」开关；
+    - 重构「标的与组合」：新增支持中文名/代码/ETF 联想、键盘导航与逗号/空格批量粘贴的智能搜索框、一键「从自选勾选」可视化多选抽屉（支持按全部/持仓/★收藏/热门ETF/自选分组过滤及单股一键「单测」）、一键导入本人当前持仓/★收藏以及自定义权重 `均分 / 归一 100%` 与可选「分股独立策略」开关；
     - 重构「选择策略」：由易拥挤折行的 2 列大卡片墙改为分类筛选（`全部 / 趋势波浪 / 点位/评分 / 经典对照`）+ 紧凑单列策略清单 + 可折叠「当前规则速览」；
     - 重构右侧主画布为 **4 大主分析分页**（`收益与回撤曲线` | `K 线买卖复盘` | `多方案 PK` | `专业量化报告`），免去多屏纵向滚动；修复冷启动直达 `#/backtest` 会话建立前提前请求 401、移动端 CSS 层叠顺序及 `360px` 窄屏图例顶距细节。
 - **全量回归与四视口明暗双主题实机验收**

@@ -15,7 +15,6 @@ import {
   Search,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   Trash2,
   TrendingUp,
   X,
@@ -114,48 +113,6 @@ const POPULAR_ETFS: { symbol: string; name: string; tag: string }[] = [
   { symbol: "IEF.US", name: "7-10年美债 ETF", tag: "债券ETF" },
   { symbol: "HYG.US", name: "高收益债 ETF", tag: "债券ETF" },
   { symbol: "IBIT.US", name: "比特币现货 ETF", tag: "加密ETF" },
-];
-
-const PORTFOLIO_TEMPLATES: {
-  id: string;
-  label: string;
-  items: { symbol: string; weight: number }[];
-  weightMode: WeightMode;
-  rebalance: RebalanceFreq;
-}[] = [
-  {
-    id: "60_40",
-    label: "经典 60/40",
-    items: [
-      { symbol: "SPY.US", weight: 0.6 },
-      { symbol: "IEF.US", weight: 0.4 },
-    ],
-    weightMode: "custom",
-    rebalance: "quarterly",
-  },
-  {
-    id: "tech_core",
-    label: "美股科技核心",
-    items: [
-      { symbol: "NVDA.US", weight: 0.34 },
-      { symbol: "MSFT.US", weight: 0.33 },
-      { symbol: "QQQ.US", weight: 0.33 },
-    ],
-    weightMode: "equal",
-    rebalance: "quarterly",
-  },
-  {
-    id: "all_weather",
-    label: "跨资产全天候",
-    items: [
-      { symbol: "SPY.US", weight: 0.35 },
-      { symbol: "TLT.US", weight: 0.3 },
-      { symbol: "GLD.US", weight: 0.2 },
-      { symbol: "IEF.US", weight: 0.15 },
-    ],
-    weightMode: "custom",
-    rebalance: "quarterly",
-  },
 ];
 
 const DATE_PRESETS: { id: Exclude<DatePresetId, "custom">; label: string }[] = [
@@ -1316,48 +1273,29 @@ export function StrategyLab({
               </div>
             )}
 
-            {/* 一键快捷组合模板 */}
-            <div className="bt-preset-strip" aria-label="一键快捷组合模板">
-              {heldSymbols.length > 0 && (
-                <button
-                  type="button"
-                  className="bt-chip-btn"
-                  onClick={() => applySymbolPreset(heldSymbols, "当前持仓")}
-                >
-                  当前持仓 ({heldSymbols.length})
-                </button>
-              )}
-              {favSymbols.length > 0 && (
-                <button
-                  type="button"
-                  className="bt-chip-btn"
-                  onClick={() => applySymbolPreset(favSymbols, "★ 收藏")}
-                >
-                  ★ 收藏 ({favSymbols.length})
-                </button>
-              )}
-              {PORTFOLIO_TEMPLATES.map((tpl) => (
-                <button
-                  key={tpl.id}
-                  type="button"
-                  className="bt-chip-btn"
-                  onClick={() =>
-                    applySymbolPreset(
-                      tpl.items.map((x) => x.symbol),
-                      tpl.label,
-                      {
-                        weights: tpl.items.map((x) => x.weight),
-                        weightMode: tpl.weightMode,
-                        rebalance: tpl.rebalance,
-                      },
-                    )
-                  }
-                >
-                  <Sparkles size={12} aria-hidden="true" />
-                  <span>{tpl.label}</span>
-                </button>
-              ))}
-            </div>
+            {/* 一键载入本人持仓或收藏 */}
+            {(heldSymbols.length > 0 || favSymbols.length > 0) && (
+              <div className="bt-preset-strip" aria-label="快捷导入持仓与收藏">
+                {heldSymbols.length > 0 && (
+                  <button
+                    type="button"
+                    className="bt-chip-btn"
+                    onClick={() => applySymbolPreset(heldSymbols, "当前持仓")}
+                  >
+                    当前持仓 ({heldSymbols.length})
+                  </button>
+                )}
+                {favSymbols.length > 0 && (
+                  <button
+                    type="button"
+                    className="bt-chip-btn"
+                    onClick={() => applySymbolPreset(favSymbols, "★ 收藏")}
+                  >
+                    ★ 收藏 ({favSymbols.length})
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* 已选标的清单 */}
             <div className="bt-items-list">
