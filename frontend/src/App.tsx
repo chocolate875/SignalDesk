@@ -1406,9 +1406,9 @@ export default function App() {
                       )}
                       {stock.pnl_percent != null && (
                         <span
-                          className={`tag-chip ${stock.pnl_percent >= 0 ? "up" : "down"}`}
+                          className={`tag-chip tabular ${stock.pnl_percent >= 0 ? "up" : "down"}`}
                         >
-                          浮盈 {stock.pnl_percent >= 0 ? "+" : ""}
+                          {stock.pnl_percent >= 0 ? "浮盈 +" : "浮亏 "}
                           {fmt(stock.pnl_percent, 1)}%
                         </span>
                       )}

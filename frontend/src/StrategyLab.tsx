@@ -2600,7 +2600,8 @@ export function StrategyLab({
                     {result.replay.open_position && (
                       <span className="bt-open-pos-tag tabular">
                         期末仍在仓：自 {result.replay.open_position.entry_date} @{" "}
-                        {result.replay.open_position.entry_price.toFixed(2)}（浮盈{" "}
+                        {result.replay.open_position.entry_price.toFixed(2)}（
+                        {result.replay.open_position.unrealized_pnl_pct >= 0 ? "浮盈" : "浮亏"}{" "}
                         {fmtPct(result.replay.open_position.unrealized_pnl_pct, 1)}）
                       </span>
                     )}

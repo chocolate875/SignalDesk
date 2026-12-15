@@ -1345,14 +1345,29 @@ p {
 }
 
 .tag-chip.up {
-  color: var(--up-text);
+  color: var(--price-up, var(--up-text));
   background: var(--tone-positive-bg);
   border-color: var(--tone-positive-bd);
 }
 
 .tag-chip.down {
-  color: var(--down-text);
+  color: var(--price-down, var(--down-text));
+  background: var(--tone-danger-bg);
   border-color: var(--tone-danger-bd);
+}
+
+:root[data-reverse="true"] .tag-chip.up {
+  background: rgba(220, 38, 38, 0.08);
+  border-color: var(--tone-danger-bd);
+}
+
+:root[data-reverse="true"] .tag-chip.down {
+  background: var(--tone-positive-bg);
+  border-color: var(--tone-positive-bd);
+}
+
+:root[data-theme="dark"][data-reverse="true"] .tag-chip.up {
+  background: rgba(239, 95, 108, 0.14);
 }
 
 .hero-right {
