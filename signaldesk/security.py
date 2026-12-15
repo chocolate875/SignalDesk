@@ -139,15 +139,12 @@ def safe_snapshot(
     summaries = stock.get("summaries", {})
     plan = stock.get("long_plan", {})
     close = plan.get("close")
-    plan_context = {k: plan.get(k) for k in ("status", "as_of", "basis", "watch_only")}
+    # 独立标的视角：仅传递用户主动设定的计划价距离，不传持仓状态/模拟仓位占比，避免 AI 围绕模拟账户仓位做无效发散
+    plan_context = {k: plan.get(k) for k in ("as_of", "basis")}
     for level in ("stop", "target"):
         plan_context[f"{level}_distance_percent"] = (
             (close / plan[level] - 1) * 100 if close and plan.get(level) else None
         )
-    weight = stock.get("weight_percent")
-    if weight is not None and stock.get("broker_quantity"):
-        long_qty = stock.get("long_quantity")
-        weight = weight * long_qty / stock["broker_quantity"] if long_qty is not None else None
     research = stock.get("research", {})
     instrument = stock.get("instrument") or {}
     is_fund = bool(instrument.get("is_fund"))
@@ -235,8 +232,7 @@ def safe_snapshot(
         if is_fund and fund_metrics
         else {},
         "investment_horizon": "long",
-        "long_position_assigned": "long" in stock.get("sleeves", []) and not stock.get("watch_only"),
-        "position_weight_percent": weight if stock.get("reconciled", True) else None,
+        "position_agnostic": True,
         "long_plan": plan_context,
         "forecast": {
             "rating": {

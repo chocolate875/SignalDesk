@@ -724,3 +724,331 @@ def compute_wave_trend(frame: pd.DataFrame | None, summary: dict, market: Market
         },
         "disclaimer": WAVE_DISCLAIMER,
     }
+
+
+def _fast_channel_end(closes_win: np.ndarray, atr: float) -> tuple[float, float, float, float, float]:
+    """O(W) 线性回归通道末点计算，与 `_compute_trend_channel` 数值等价。"""
+    win = len(closes_win)
+    x = np.arange(win, dtype=float)
+    x_mean = 0.5 * (win - 1)
+    xc = x - x_mean
+    denom = float(np.dot(xc, xc))
+    y_mean = float(np.mean(closes_win))
+    slope = float(np.dot(xc, closes_win - y_mean)) / denom if denom > 0 else 0.0
+    intercept = y_mean - slope * x_mean
+    mid_line = intercept + slope * x
+    resid = closes_win - mid_line
+    std_resid = float(np.std(resid, ddof=0))
+    p88 = float(np.percentile(np.abs(resid), 88))
+    band = max(1.75 * std_resid, p88, atr * 1.25, float(closes_win[-1]) * 0.02)
+
+    end_mid = float(mid_line[-1])
+    end_upper = round(end_mid + band, 2)
+    end_lower = round(max(0.01, end_mid - band), 2)
+    end_mid_r = round(max(0.02, end_mid), 2)
+    if end_lower >= end_mid_r:
+        end_lower = round(max(0.01, end_mid_r - 0.01), 2)
+    if end_upper <= end_mid_r:
+        end_upper = round(end_mid_r + 0.01, 2)
+
+    slope_pct_per_20d = round(float(slope) * 20.0 / max(end_mid, 1e-6) * 100.0, 2)
+    close_now = float(closes_win[-1])
+    width = max(end_upper - end_lower, 1e-6)
+    pos_pct = round((close_now - end_lower) / width * 100.0, 1)
+    return end_upper, end_mid_r, end_lower, slope_pct_per_20d, pos_pct
+
+
+def rolling_wave_trend_signals(frame: pd.DataFrame | None, market: Market = US) -> pd.DataFrame:
+    """单遍前向因果波浪与 126 日趋势通道滚动状态机（严禁任何未来数据泄露）。
+
+    核心因果保证：
+    - 仅记录实际确认交易日 `confirmed_at_idx <= T` 的已确认拐点；
+    - 第 `T` 日的道氏结构、前高突破位、前低失效位与艾略特浪型绝不读取未确认末端点；
+    - 126 日线性回归通道严格在单向历史窗口 `[T-125, T]` 内计算；
+    - 遇到非常规时段或无效 OHLC 自动切断重置状态机，不跨断档延续。
+    """
+    cols = [
+        "wave_available",
+        "trend_direction",
+        "channel_upper",
+        "channel_mid",
+        "channel_lower",
+        "channel_slope_20d",
+        "channel_pos_pct",
+        "breakout_level",
+        "invalidation_level",
+        "last_confirmed_low",
+        "wave_pattern",
+        "current_wave",
+        "confirmed_pivot_count",
+        "last_confirmed_kind",
+        "last_confirmed_price",
+        "last_confirmed_structure",
+        "last_confirmed_at_pos",
+    ]
+    if frame is None or frame.empty:
+        return pd.DataFrame(columns=cols)
+
+    n_total = len(frame)
+    wave_available = np.zeros(n_total, dtype=bool)
+    trend_direction = np.full(n_total, "unavailable", dtype=object)
+    channel_upper = np.full(n_total, np.nan, dtype=float)
+    channel_mid = np.full(n_total, np.nan, dtype=float)
+    channel_lower = np.full(n_total, np.nan, dtype=float)
+    channel_slope_20d = np.full(n_total, np.nan, dtype=float)
+    channel_pos_pct = np.full(n_total, np.nan, dtype=float)
+    breakout_level = np.full(n_total, np.nan, dtype=float)
+    invalidation_level = np.full(n_total, np.nan, dtype=float)
+    last_confirmed_low_arr = np.full(n_total, np.nan, dtype=float)
+    wave_pattern = np.full(n_total, "unavailable", dtype=object)
+    current_wave = np.full(n_total, "", dtype=object)
+    confirmed_pivot_count = np.zeros(n_total, dtype=int)
+    last_confirmed_kind = np.full(n_total, "", dtype=object)
+    last_confirmed_price = np.full(n_total, np.nan, dtype=float)
+    last_confirmed_structure = np.full(n_total, "", dtype=object)
+    last_confirmed_at_pos = np.full(n_total, -1, dtype=int)
+
+    is_regular = (
+        (frame["session"] == "regular").to_numpy(dtype=bool)
+        if "session" in frame.columns
+        else np.ones(n_total, dtype=bool)
+    )
+    highs_all = pd.to_numeric(frame["high"], errors="coerce").to_numpy(dtype=float)
+    lows_all = pd.to_numeric(frame["low"], errors="coerce").to_numpy(dtype=float)
+    closes_all = pd.to_numeric(frame["close"], errors="coerce").to_numpy(dtype=float)
+    valid = (
+        is_regular
+        & np.isfinite(highs_all)
+        & np.isfinite(lows_all)
+        & np.isfinite(closes_all)
+        & (highs_all > 0)
+        & (lows_all > 0)
+        & (closes_all > 0)
+        & (highs_all >= lows_all)
+    )
+    if "open" in frame.columns:
+        opens_all = pd.to_numeric(frame["open"], errors="coerce").to_numpy(dtype=float)
+        valid = valid & np.isfinite(opens_all) & (opens_all > 0)
+
+    atrs_all = (
+        pd.to_numeric(frame["atr"], errors="coerce").to_numpy(dtype=float)
+        if "atr" in frame.columns
+        else np.full(n_total, np.nan, dtype=float)
+    )
+    ma20_all = (
+        pd.to_numeric(frame["ma20"], errors="coerce").to_numpy(dtype=float)
+        if "ma20" in frame.columns
+        else np.full(n_total, np.nan, dtype=float)
+    )
+    ma50_all = (
+        pd.to_numeric(frame["ma50"], errors="coerce").to_numpy(dtype=float)
+        if "ma50" in frame.columns
+        else np.full(n_total, np.nan, dtype=float)
+    )
+    ma200_all = (
+        pd.to_numeric(frame["ma200"], errors="coerce").to_numpy(dtype=float)
+        if "ma200" in frame.columns
+        else np.full(n_total, np.nan, dtype=float)
+    )
+    timestamps_all = frame["timestamp"].tolist() if "timestamp" in frame.columns else [None] * n_total
+
+    # 按有效连续常规段切分，断档自动清空并重启因果状态机
+    idx = 0
+    while idx < n_total:
+        if not valid[idx]:
+            idx += 1
+            continue
+        seg_start = idx
+        while idx < n_total and valid[idx]:
+            idx += 1
+        seg_end = idx
+        seg_len = seg_end - seg_start
+        if seg_len < 20:
+            continue
+
+        seg_highs = highs_all[seg_start:seg_end]
+        seg_lows = lows_all[seg_start:seg_end]
+        seg_closes = closes_all[seg_start:seg_end]
+        seg_atrs = atrs_all[seg_start:seg_end]
+        seg_ma20 = ma20_all[seg_start:seg_end]
+        seg_ma50 = ma50_all[seg_start:seg_end]
+        seg_ma200 = ma200_all[seg_start:seg_end]
+        seg_dates = [
+            _date_str(timestamps_all[seg_start + k], market) if timestamps_all[seg_start + k] is not None else str(k)
+            for k in range(seg_len)
+        ]
+
+        bar_ranges = np.maximum(seg_highs - seg_lows, seg_closes * 0.01)
+        running_range = pd.Series(bar_ranges).rolling(14, min_periods=1).mean().to_numpy(dtype=float)
+        raw_hl_range = pd.Series(seg_highs - seg_lows).rolling(14, min_periods=1).mean().to_numpy(dtype=float)
+
+        confirmed_swings: list[dict] = []
+        prev_h: float | None = None
+        prev_l: float | None = None
+        last_confirmed_h: float | None = None
+        last_confirmed_l: float | None = None
+        direction_state = 0
+        hi_idx, hi_val = 0, float(seg_highs[0])
+        lo_idx, lo_val = 0, float(seg_lows[0])
+
+        cached_wave_key: tuple[int, str] | None = None
+        cached_wave_pattern = "consolidating"
+        cached_current_wave = "待确认"
+
+        def append_confirmed(pivot_i: int, pivot_price: float, kind: str, confirmed_at: int) -> None:
+            nonlocal prev_h, prev_l, last_confirmed_h, last_confirmed_l
+            price_r = round(float(pivot_price), 2)
+            if kind == "H":
+                struct = "H" if prev_h is None else ("HH" if price_r > prev_h else "LH")
+                prev_h = price_r
+                last_confirmed_h = price_r
+            else:
+                struct = "L" if prev_l is None else ("HL" if price_r > prev_l else "LL")
+                prev_l = price_r
+                last_confirmed_l = price_r
+            confirmed_swings.append(
+                {
+                    "idx": pivot_i,
+                    "confirmed_at_idx": confirmed_at,
+                    "date": seg_dates[pivot_i],
+                    "price": price_r,
+                    "kind": kind,
+                    "confirmed": True,
+                    "structure": struct,
+                    "wave_label": "",
+                }
+            )
+
+        for k in range(seg_len):
+            a_k = seg_atrs[k]
+            th_atr = float(a_k) if (np.isfinite(a_k) and a_k > 0) else float(running_range[k])
+            th = max(SWING_ATR_MULT * th_atr, SWING_MIN_PCT * float(seg_closes[k]))
+            h = float(seg_highs[k])
+            lo = float(seg_lows[k])
+
+            if k >= 1:
+                if direction_state == 0:
+                    if h >= hi_val:
+                        hi_idx, hi_val = k, h
+                    if lo <= lo_val:
+                        lo_idx, lo_val = k, lo
+                    if h >= lo_val + th and lo_idx < k:
+                        append_confirmed(lo_idx, lo_val, "L", k)
+                        direction_state = 1
+                        hi_idx, hi_val = k, h
+                    elif lo <= hi_val - th and hi_idx < k:
+                        append_confirmed(hi_idx, hi_val, "H", k)
+                        direction_state = -1
+                        lo_idx, lo_val = k, lo
+                elif direction_state == 1:
+                    if h >= hi_val:
+                        hi_idx, hi_val = k, h
+                    elif lo <= hi_val - th:
+                        append_confirmed(hi_idx, hi_val, "H", k)
+                        direction_state = -1
+                        lo_idx, lo_val = k, lo
+                else:
+                    if lo <= lo_val:
+                        lo_idx, lo_val = k, lo
+                    elif h >= lo_val + th:
+                        append_confirmed(lo_idx, lo_val, "L", k)
+                        direction_state = 1
+                        hi_idx, hi_val = k, h
+
+            pos = seg_start + k
+            confirmed_pivot_count[pos] = len(confirmed_swings)
+            if confirmed_swings:
+                last_sw = confirmed_swings[-1]
+                last_confirmed_kind[pos] = last_sw["kind"]
+                last_confirmed_price[pos] = last_sw["price"]
+                last_confirmed_structure[pos] = last_sw["structure"]
+                last_confirmed_at_pos[pos] = seg_start + int(last_sw["confirmed_at_idx"])
+
+            if k + 1 < 60:
+                continue
+
+            eff_atr = float(a_k) if (np.isfinite(a_k) and a_k > 0) else float(raw_hl_range[k])
+            close_k = float(seg_closes[k])
+            if not (np.isfinite(eff_atr) and eff_atr > 0 and close_k > 0):
+                continue
+
+            win = min(k + 1, TREND_CHANNEL_WINDOW)
+            end_u, end_m, end_l, slope20, pos_pct = _fast_channel_end(seg_closes[k + 1 - win : k + 1], eff_atr)
+
+            recent_struct = [
+                s["structure"] for s in confirmed_swings[-4:] if s["structure"] in {"HH", "HL", "LH", "LL"}
+            ]
+            hh_hl = sum(1 for code in recent_struct if code in {"HH", "HL"})
+            lh_ll = sum(1 for code in recent_struct if code in {"LH", "LL"})
+            dow_bias = 1 if hh_hl > lh_ll else (-1 if lh_ll > hh_hl else 0)
+
+            ma20_k, ma50_k, ma200_k = seg_ma20[k], seg_ma50[k], seg_ma200[k]
+            ma_bias = 0
+            if np.isfinite(ma20_k) and np.isfinite(ma50_k):
+                if close_k > ma50_k and ma20_k > ma50_k:
+                    ma_bias += 1
+                elif close_k < ma50_k and ma20_k < ma50_k:
+                    ma_bias -= 1
+            if np.isfinite(ma200_k):
+                if close_k > ma200_k:
+                    ma_bias += 1
+                elif close_k < ma200_k:
+                    ma_bias -= 1
+
+            slope_bias = 1 if slope20 >= 2.0 else (-1 if slope20 <= -2.0 else 0)
+            total_bias = dow_bias + ma_bias + slope_bias
+            if total_bias >= 2:
+                t_dir = "uptrend"
+            elif total_bias <= -2:
+                t_dir = "downtrend"
+            else:
+                t_dir = "sideways"
+
+            wave_key = (len(confirmed_swings), t_dir)
+            if wave_key != cached_wave_key:
+                # 仅复制最近 6 个已确认拐点传给艾略特校验，严格禁止任何未确认末端点参与
+                sample = [dict(s) for s in confirmed_swings[-6:]]
+                w_info = _classify_elliott_wave(sample, t_dir)
+                cached_wave_pattern = str(w_info.get("pattern") or "consolidating")
+                cached_current_wave = str(w_info.get("current_wave") or "")
+                cached_wave_key = wave_key
+
+            wave_available[pos] = True
+            trend_direction[pos] = t_dir
+            channel_upper[pos] = end_u
+            channel_mid[pos] = end_m
+            channel_lower[pos] = end_l
+            channel_slope_20d[pos] = slope20
+            channel_pos_pct[pos] = pos_pct
+            if last_confirmed_h is not None:
+                breakout_level[pos] = last_confirmed_h
+            if last_confirmed_l is not None:
+                last_confirmed_low_arr[pos] = last_confirmed_l
+            inv_lvl = last_confirmed_h if t_dir == "downtrend" else last_confirmed_l
+            if inv_lvl is not None:
+                invalidation_level[pos] = inv_lvl
+            wave_pattern[pos] = cached_wave_pattern
+            current_wave[pos] = cached_current_wave
+
+    return pd.DataFrame(
+        {
+            "wave_available": wave_available,
+            "trend_direction": trend_direction,
+            "channel_upper": channel_upper,
+            "channel_mid": channel_mid,
+            "channel_lower": channel_lower,
+            "channel_slope_20d": channel_slope_20d,
+            "channel_pos_pct": channel_pos_pct,
+            "breakout_level": breakout_level,
+            "invalidation_level": invalidation_level,
+            "last_confirmed_low": last_confirmed_low_arr,
+            "wave_pattern": wave_pattern,
+            "current_wave": current_wave,
+            "confirmed_pivot_count": confirmed_pivot_count,
+            "last_confirmed_kind": last_confirmed_kind,
+            "last_confirmed_price": last_confirmed_price,
+            "last_confirmed_structure": last_confirmed_structure,
+            "last_confirmed_at_pos": last_confirmed_at_pos,
+        },
+        index=frame.index,
+    )

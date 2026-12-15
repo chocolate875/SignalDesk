@@ -8,6 +8,7 @@ import {
   CircleDot,
   ClipboardCheck,
   Clock3,
+  FlaskConical,
   LineChart,
   List,
   Monitor,
@@ -29,6 +30,7 @@ import { MacroStripWithGuide } from "./GuidePopover";
 import { MacroRegimeModal, MacroRegimeTrigger } from "./MacroRegimePanel";
 import SettingsPanel from "./Settings";
 import StockInspector, { type InspectorTab } from "./StockInspector";
+import { StrategyLab } from "./StrategyLab";
 import WatchlistRail from "./WatchlistRail";
 import {
   api,
@@ -469,6 +471,14 @@ function TopbarMoreMenu({
 const lanView = !["127.0.0.1", "localhost"].includes(location.hostname);
 
 type MobileTab = "watchlist" | "chart" | "inspector";
+type WorkspaceView = "monitor" | "backtest";
+
+function readWorkspaceViewFromHash(): WorkspaceView {
+  if (typeof window === "undefined") return "monitor";
+  return window.location.hash.replace(/^#\/?/, "").startsWith("backtest")
+    ? "backtest"
+    : "monitor";
+}
 
 function readPairCodeFromUrl(): string {
   try {
@@ -587,6 +597,12 @@ export default function App() {
       : false,
   );
   const [mobileTab, setMobileTab] = useState<MobileTab>("chart");
+  const [workspaceView, setWorkspaceView] = useState<WorkspaceView>(
+    readWorkspaceViewFromHash,
+  );
+  const [backtestMounted, setBacktestMounted] = useState<boolean>(
+    () => readWorkspaceViewFromHash() === "backtest",
+  );
   const [themeMode, setThemeMode] = useState<ThemeMode>(readInitialThemeMode);
   const [systemDark, setSystemDark] = useState<boolean>(() =>
     typeof window !== "undefined" &&
@@ -646,6 +662,28 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const onHash = () => {
+      const next = readWorkspaceViewFromHash();
+      setWorkspaceView(next);
+      if (next === "backtest") setBacktestMounted(true);
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  const switchWorkspaceView = useCallback((next: WorkspaceView) => {
+    setWorkspaceView(next);
+    if (next === "backtest") setBacktestMounted(true);
+    const targetHash = next === "backtest" ? "#/backtest" : "#/monitor";
+    if (window.location.hash !== targetHash) {
+      window.history.replaceState(null, "", targetHash);
+    }
+    window.requestAnimationFrame(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+  }, []);
+
+  useEffect(() => {
     if (!isMobile || mobileTab !== "chart") return;
     const raf = window.requestAnimationFrame(() => {
       window.dispatchEvent(new Event("resize"));
@@ -702,9 +740,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = resolvedTheme;
-    document.documentElement.dataset.themeMode = themeMode;
-    document.documentElement.style.colorScheme = resolvedTheme;
+    const root = document.documentElement;
+    root.classList.add("theme-switching");
+    root.dataset.theme = resolvedTheme;
+    root.dataset.themeMode = themeMode;
+    root.style.colorScheme = resolvedTheme;
     localStorage.setItem("sd-theme-mode", themeMode);
     localStorage.setItem("sd-theme-v2", resolvedTheme);
     const metaTheme = document.querySelector<HTMLMetaElement>(
@@ -713,6 +753,15 @@ export default function App() {
     if (metaTheme) {
       metaTheme.content = resolvedTheme === "dark" ? "#0b0f14" : "#f8fafc";
     }
+    const raf = window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        root.classList.remove("theme-switching");
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      root.classList.remove("theme-switching");
+    };
   }, [themeMode, resolvedTheme]);
 
   useEffect(() => {
@@ -1094,11 +1143,35 @@ export default function App() {
             </span>
             <b>SignalDesk</b>
           </div>
-          {stock && (
+          {!lanView && (
+            <nav className="workspace-nav-switch" aria-label="主功能区切换">
+              <button
+                type="button"
+                className={workspaceView === "monitor" ? "active" : ""}
+                aria-current={workspaceView === "monitor" ? "page" : undefined}
+                onClick={() => switchWorkspaceView("monitor")}
+              >
+                看盘与指标
+              </button>
+              <button
+                type="button"
+                className={workspaceView === "backtest" ? "active" : ""}
+                aria-current={workspaceView === "backtest" ? "page" : undefined}
+                onClick={() => switchWorkspaceView("backtest")}
+              >
+                <FlaskConical size={13} aria-hidden="true" />
+                <span>策略与回测</span>
+              </button>
+            </nav>
+          )}
+          {stock && workspaceView === "monitor" && (
             <button
               type="button"
               className="mobile-stock-pill"
-              onClick={() => setMobileTab("watchlist")}
+              onClick={() => {
+                switchWorkspaceView("monitor");
+                setMobileTab("watchlist");
+              }}
               aria-label={`切换标的，当前 ${ticker(stock.symbol)}`}
             >
               <b>{ticker(stock.symbol)}</b>
@@ -1209,7 +1282,11 @@ export default function App() {
         </div>
       )}
 
-      <main className={`terminal-grid mobile-tab-${mobileTab}`}>
+      <main
+        className={`terminal-grid mobile-tab-${mobileTab} ${
+          workspaceView === "backtest" && !lanView ? "workspace-hidden" : ""
+        }`}
+      >
         <ErrorBoundary compact title="左侧行情列表暂时异常">
           <WatchlistRail
             allStocks={data?.stocks ?? []}
@@ -1735,12 +1812,46 @@ export default function App() {
         </ErrorBoundary>
       </main>
 
-      <nav className="mobile-bottom-nav" aria-label="移动端主视图导航">
+      {!lanView && backtestMounted && (
+        <main
+          className={`bt-page-host ${workspaceView === "backtest" ? "" : "workspace-hidden"}`}
+          aria-label="策略与回测独立工作台"
+        >
+          <ErrorBoundary title="策略与回测工作台暂时异常">
+            <StrategyLab
+              api={api}
+              stocks={data?.stocks ?? []}
+              watchlistGroups={data?.watchlist_groups ?? []}
+              selectedSymbol={selected}
+              theme={resolvedTheme}
+              reverse={reverse}
+              isMobile={isMobile}
+              onJumpMonitor={(sym) => {
+                setSelected(sym);
+                switchWorkspaceView("monitor");
+                if (isMobile) setMobileTab("chart");
+              }}
+            />
+          </ErrorBoundary>
+        </main>
+      )}
+
+      <nav
+        className={`mobile-bottom-nav ${!lanView ? "four-cols" : ""}`}
+        aria-label="移动端主视图导航"
+      >
         <button
           type="button"
-          className={`mobile-nav-btn ${mobileTab === "watchlist" ? "active" : ""}`}
-          aria-current={mobileTab === "watchlist" ? "page" : undefined}
-          onClick={() => setMobileTab("watchlist")}
+          className={`mobile-nav-btn ${
+            workspaceView === "monitor" && mobileTab === "watchlist" ? "active" : ""
+          }`}
+          aria-current={
+            workspaceView === "monitor" && mobileTab === "watchlist" ? "page" : undefined
+          }
+          onClick={() => {
+            switchWorkspaceView("monitor");
+            setMobileTab("watchlist");
+          }}
         >
           <List size={18} aria-hidden="true" />
           <span>
@@ -1749,18 +1860,32 @@ export default function App() {
         </button>
         <button
           type="button"
-          className={`mobile-nav-btn ${mobileTab === "chart" ? "active" : ""}`}
-          aria-current={mobileTab === "chart" ? "page" : undefined}
-          onClick={() => setMobileTab("chart")}
+          className={`mobile-nav-btn ${
+            workspaceView === "monitor" && mobileTab === "chart" ? "active" : ""
+          }`}
+          aria-current={
+            workspaceView === "monitor" && mobileTab === "chart" ? "page" : undefined
+          }
+          onClick={() => {
+            switchWorkspaceView("monitor");
+            setMobileTab("chart");
+          }}
         >
           <LineChart size={18} aria-hidden="true" />
           <span>{stock ? `K线 · ${ticker(stock.symbol)}` : "K线"}</span>
         </button>
         <button
           type="button"
-          className={`mobile-nav-btn ${mobileTab === "inspector" ? "active" : ""}`}
-          aria-current={mobileTab === "inspector" ? "page" : undefined}
-          onClick={() => setMobileTab("inspector")}
+          className={`mobile-nav-btn ${
+            workspaceView === "monitor" && mobileTab === "inspector" ? "active" : ""
+          }`}
+          aria-current={
+            workspaceView === "monitor" && mobileTab === "inspector" ? "page" : undefined
+          }
+          onClick={() => {
+            switchWorkspaceView("monitor");
+            setMobileTab("inspector");
+          }}
         >
           <ClipboardCheck size={18} aria-hidden="true" />
           <span>研判</span>
@@ -1768,6 +1893,17 @@ export default function App() {
             <i className="mobile-nav-dot" aria-hidden="true" />
           )}
         </button>
+        {!lanView && (
+          <button
+            type="button"
+            className={`mobile-nav-btn ${workspaceView === "backtest" ? "active" : ""}`}
+            aria-current={workspaceView === "backtest" ? "page" : undefined}
+            onClick={() => switchWorkspaceView("backtest")}
+          >
+            <FlaskConical size={18} aria-hidden="true" />
+            <span>回测</span>
+          </button>
+        )}
       </nav>
 
       {settings && (

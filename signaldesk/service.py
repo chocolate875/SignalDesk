@@ -8,6 +8,14 @@ from threading import RLock
 
 from . import demo
 from .agent_bridge import AgentHub, AntigravityAcpBridge
+from .backtest import (
+    BACKTEST_DISCLAIMER,
+    BACKTEST_VERSION,
+    OVERLAY_SPECS,
+    STRATEGY_CATALOG,
+    compare_backtests,
+    run_backtest,
+)
 from .broker_oauth import BrokerOAuth, OAuthError
 from .calendar import NY, bar_end, calendar, latest_expected_end, session_for
 from .codex_bridge import CodexBridge
@@ -23,8 +31,17 @@ from .macro import (
     demo_fred_bundle,
     fetch_fred_bundle,
 )
-from .markets import CN, HK, US, Market, market_for
-from .models import Allocation, RuleSettings, Settings, utcnow
+from .markets import CN, HK, US, Market, market_for, normalize_symbol
+from .models import (
+    Allocation,
+    BacktestCompareRequest,
+    BacktestRequest,
+    RuleSettings,
+    Settings,
+    StrategyPortfolio,
+    StrategyPortfolioItem,
+    utcnow,
+)
 from .notifications import NotificationDispatcher
 from .providers import LongPortFeed, probe_fastest_broker_domain
 from .research import fetch_comex_gold, fetch_curve, gold_context, research_context
@@ -2452,3 +2469,335 @@ class Monitor:
             self.feed.close()
         await self.notifications.close()
         self.store.close()
+
+    # ------------------------------------------------------------------
+    # 阶段 2：策略组合模拟管理、回测按需只读补数与独立回测缓存清理
+    # ------------------------------------------------------------------
+    def _strategy_portfolios_key(self, mode: str | None = None) -> str:
+        return f"strategy_portfolios:{mode or self.settings.mode}"
+
+    def strategy_portfolios(self, mode: str | None = None) -> list[dict]:
+        """读取独立于实盘持仓的模拟策略组合列表（strategy_portfolios:{mode}）。"""
+        raw = self.store.get(self._strategy_portfolios_key(mode), []) or []
+        out: list[dict] = []
+        for item in raw:
+            try:
+                out.append(StrategyPortfolio.model_validate(item).model_dump())
+            except ValueError:
+                continue
+        out.sort(key=lambda p: p.get("updated_at", 0.0), reverse=True)
+        return out
+
+    def save_strategy_portfolio(
+        self,
+        portfolio: StrategyPortfolio,
+        *,
+        portfolio_id: str | None = None,
+        mode: str | None = None,
+    ) -> dict:
+        """创建或更新模拟策略组合，严禁触碰实盘 portfolio:{mode}。"""
+        from uuid import uuid4
+
+        existing = self.strategy_portfolios(mode)
+        target_id = (portfolio_id or portfolio.id or "").strip() or str(uuid4())[:12]
+        now_ts = time.time()
+
+        norm_items: list[StrategyPortfolioItem] = []
+        seen: set[str] = set()
+        for it in portfolio.items:
+            sym = normalize_symbol(it.symbol)
+            if sym in seen:
+                continue
+            seen.add(sym)
+            norm_items.append(
+                StrategyPortfolioItem(symbol=sym, weight=round(float(it.weight), 4), strategy_id=it.strategy_id)
+            )
+        if not norm_items:
+            raise ValueError("组合中至少需要 1 只有效证券代码")
+        if portfolio.weight_mode == "custom" and sum(it.weight for it in norm_items) > 1.001:
+            raise ValueError("自定义权重总和不能超过 100%")
+
+        prev = next((p for p in existing if p["id"] == target_id), None)
+        saved = StrategyPortfolio(
+            id=target_id,
+            name=portfolio.name.strip(),
+            description=portfolio.description.strip(),
+            default_strategy_id=portfolio.default_strategy_id,
+            weight_mode=portfolio.weight_mode,
+            rebalance=portfolio.rebalance,
+            items=norm_items,
+            created_at=float(prev["created_at"]) if prev else now_ts,
+            updated_at=now_ts,
+        ).model_dump()
+
+        updated = [p for p in existing if p["id"] != target_id]
+        updated.insert(0, saved)
+        self.store.set(self._strategy_portfolios_key(mode), updated[:40])
+        return saved
+
+    def delete_strategy_portfolio(self, portfolio_id: str, *, mode: str | None = None) -> bool:
+        existing = self.strategy_portfolios(mode)
+        remaining = [p for p in existing if p["id"] != portfolio_id]
+        if len(remaining) == len(existing):
+            return False
+        self.store.set(self._strategy_portfolios_key(mode), remaining)
+        return True
+
+    def backtest_catalog(self) -> dict:
+        return {
+            "version": BACKTEST_VERSION,
+            "strategies": STRATEGY_CATALOG,
+            "overlays": OVERLAY_SPECS,
+            "disclaimer": BACKTEST_DISCLAIMER,
+        }
+
+    def backtest_cache_stats(self) -> dict:
+        live_stat = self.store.bar_source_stats("backtest-live")
+        demo_stat = self.store.bar_source_stats("backtest-demo")
+        total_bytes = live_stat["bytes_estimate"] + demo_stat["bytes_estimate"]
+        return {
+            "live": live_stat,
+            "demo": demo_stat,
+            "total_rows": live_stat["rows"] + demo_stat["rows"],
+            "total_symbols": live_stat["symbols"] + demo_stat["symbols"],
+            "total_bytes_estimate": total_bytes,
+            "total_mb_estimate": round(total_bytes / (1024 * 1024), 2),
+        }
+
+    def clear_backtest_cache(self) -> dict:
+        """仅清空回测临时缓存分区（backtest-live-fwd-v3 / backtest-demo），绝不触碰实盘或分析归档。"""
+        r_live = self.store.clear_bar_source("backtest-live")
+        r_demo = self.store.clear_bar_source("backtest-demo")
+        return {
+            "ok": True,
+            "deleted_rows": r_live["deleted_rows"] + r_demo["deleted_rows"],
+            "deleted_symbols": r_live["deleted_symbols"] + r_demo["deleted_symbols"],
+            "stats": self.backtest_cache_stats(),
+        }
+
+    def _names_lookup(self, mode: str) -> dict[str, str]:
+        out: dict[str, str] = {
+            "SPY.US": "标普500 ETF",
+            "QQQ.US": "纳指100 ETF",
+            "IEF.US": "美国7-10年国债 ETF",
+            "RSP.US": "标普500等权 ETF",
+            "IWM.US": "罗素2000 ETF",
+            "SOXX.US": "半导体行业 ETF",
+            "GLD.US": "黄金 ETF",
+            "TLT.US": "20年+美债 ETF",
+            "IBIT.US": "比特币现货 ETF",
+            **ASIAN_REFERENCE_NAMES,
+        }
+        for sym, cname, *_ in demo.DEMO_NAMES:
+            out.setdefault(sym, cname)
+        for item in self.portfolio(mode):
+            if item.name:
+                out[item.symbol] = item.name
+        return out
+
+    async def ensure_backtest_frame(
+        self,
+        symbol: str,
+        *,
+        mode: str | None = None,
+        reasons_out: dict[str, str] | None = None,
+    ):
+        """只读获取并缓存回测用前复权日线（唯一回测补数入口，绝不写入实盘持仓或改变自选池）。"""
+        sym = normalize_symbol(symbol)
+        active_mode = mode or self.settings.mode
+        venue = market_for(sym)
+        now = utcnow()
+
+        # 1) 优先复用内存中已富化的看盘/宏观日线
+        with self.frame_lock:
+            mem = self.frames.get((active_mode, sym, "day"))
+            if mem is not None and len(mem) >= 60:
+                return mem
+            bm = self.macro_frames.get((active_mode, sym))
+            if bm is not None and len(bm) >= 60:
+                return bm
+
+        # 2) 检查 SQLite 已有前复权缓存（live / macro / backtest）
+        bt_source = "backtest-live" if active_mode == "live" else "backtest-demo"
+        stale_bt_bars: list[dict] | None = None
+        for src in (active_mode, f"macro-{active_mode}", bt_source):
+            bars = self.store.bars(src, sym, "day", count=2000)
+            if len(bars) >= 60:
+                # 实盘回测临时分区若末根超过 5 个自然日且券商在线，先尝试增量/重拉刷新，失败则优雅回退缓存
+                if src == "backtest-live" and active_mode == "live" and self.feed is not None:
+                    try:
+                        last_dt = datetime.fromisoformat(str(bars[-1]["timestamp"]).replace("Z", "+00:00"))
+                        if (now - last_dt).days > 5:
+                            stale_bt_bars = bars
+                            break
+                    except (KeyError, ValueError, TypeError):
+                        pass
+                return await asyncio.to_thread(enrich, bars, "day", now, self.settings.rules, venue)
+
+        # 3) 演示模式按需生成 1,000 根确定性合成日线并缓存至 backtest-demo
+        if active_mode == "demo":
+            bars = (
+                demo.make_benchmark_bars(sym, now)
+                if sym in demo.DEMO_BENCHMARKS
+                else demo.make_bars(sym, "day", now)
+            )
+            if bars:
+                self.store.replace_bars("backtest-demo", sym, "day", bars)
+                return await asyncio.to_thread(enrich, bars, "day", now, self.settings.rules, venue)
+            if reasons_out is not None:
+                reasons_out[sym] = "演示合成数据生成失败"
+            return None
+
+        # 4) 实盘模式仅通过只读 LongPort 接口按需补数并严格写入独立分区 backtest-live-fwd-v3
+        feed = self.feed
+        if feed is None:
+            if stale_bt_bars is not None:
+                return await asyncio.to_thread(enrich, stale_bt_bars, "day", now, self.settings.rules, venue)
+            if reasons_out is not None:
+                reasons_out[sym] = "实盘行情未连接且本地暂无该标的历史缓存，请先选用已缓存标的或等待连接恢复"
+            return None
+        month = now.astimezone(HK.timezone).strftime("%Y-%m")
+        if self.history_quota.get(sym) == month:
+            if stale_bt_bars is not None:
+                return await asyncio.to_thread(enrich, stale_bt_bars, "day", now, self.settings.rules, venue)
+            if reasons_out is not None:
+                reasons_out[sym] = "受长桥月度历史 K 线额度限制（301607），本月暂无法拉取该新标的，可先选用已缓存标的回测"
+            return None
+        if time.monotonic() < self.history_retry_at.get(sym, 0):
+            if stale_bt_bars is not None:
+                return await asyncio.to_thread(enrich, stale_bt_bars, "day", now, self.settings.rules, venue)
+            if reasons_out is not None:
+                reasons_out[sym] = "长桥历史 K 线请求冷却中（防限流），请稍后重试"
+            return None
+        try:
+            bars = await self._read_daily(feed, sym, full=True)
+        except Exception as error:
+            code = getattr(error, "code", None)
+            if code == 301606:
+                self.history_retry_at[sym] = time.monotonic() + 30
+                if stale_bt_bars is None and reasons_out is not None:
+                    reasons_out[sym] = "触发长桥历史行情限流（301606），请约 30 秒后重试"
+            elif code == 301607:
+                self.history_quota[sym] = month
+                self.store.set("history-quota:live", self.history_quota)
+                if stale_bt_bars is None and reasons_out is not None:
+                    reasons_out[sym] = "受长桥月度历史 K 线额度限制（301607），本月暂无法拉取该新标的，可先选用已缓存标的回测"
+            elif stale_bt_bars is None and reasons_out is not None:
+                reasons_out[sym] = f"拉取历史日线失败（{f'错误码 {code}' if isinstance(code, int) else type(error).__name__}）"
+            if stale_bt_bars is not None:
+                return await asyncio.to_thread(enrich, stale_bt_bars, "day", now, self.settings.rules, venue)
+            return None
+        if not bars:
+            if stale_bt_bars is not None:
+                return await asyncio.to_thread(enrich, stale_bt_bars, "day", now, self.settings.rules, venue)
+            if reasons_out is not None:
+                reasons_out[sym] = "券商未返回足够的前复权历史日线"
+            return None
+        self.store.replace_bars("backtest-live", sym, "day", bars)
+        return await asyncio.to_thread(enrich, bars, "day", now, self.settings.rules, venue)
+
+    def _resolve_backtest_request(self, req: BacktestRequest, mode: str) -> BacktestRequest:
+        if req.items:
+            return req
+        if req.portfolio_id:
+            found = next((p for p in self.strategy_portfolios(mode) if p["id"] == req.portfolio_id), None)
+            if not found:
+                raise ValueError("未找到指定的模拟策略组合")
+            fields_set = req.model_fields_set
+            updates: dict[str, object] = {
+                "name": req.name or found["name"],
+                "items": [StrategyPortfolioItem.model_validate(it) for it in found["items"]],
+            }
+            if "strategy_id" not in fields_set:
+                updates["strategy_id"] = found["default_strategy_id"]
+            if "weight_mode" not in fields_set:
+                updates["weight_mode"] = found["weight_mode"]
+            if "rebalance" not in fields_set:
+                updates["rebalance"] = found["rebalance"]
+            return req.model_copy(update=updates)
+        raise ValueError("请至少选择 1 只标的或指定一个已保存组合")
+
+    async def _collect_backtest_inputs(self, requests: list[BacktestRequest], mode: str):
+        symbols: list[str] = []
+        need_macro = False
+        benchmarks: set[str] = {"SPY.US"}
+        for r in requests:
+            for it in r.items:
+                sym = normalize_symbol(it.symbol)
+                if sym not in symbols:
+                    symbols.append(sym)
+            if r.benchmark == "QQQ.US":
+                benchmarks.add("QQQ.US")
+            elif r.benchmark == "60_40":
+                benchmarks.add("IEF.US")
+            if r.overlays.macro_headwind_defense:
+                need_macro = True
+
+        frames_by_symbol: dict[str, object] = {}
+        missing_reasons: dict[str, str] = {}
+        for sym in symbols:
+            frame = await self.ensure_backtest_frame(sym, mode=mode, reasons_out=missing_reasons)
+            if frame is not None:
+                frames_by_symbol[sym] = frame
+
+        benchmark_frames: dict[str, object] = {}
+        with self.frame_lock:
+            for bm_sym, bm_df in self.macro_frames.items():
+                if bm_sym[0] == mode and bm_df is not None and not bm_df.empty:
+                    benchmark_frames[bm_sym[1]] = bm_df
+        for bm_sym in benchmarks:
+            if bm_sym not in benchmark_frames:
+                bm_df = await self.ensure_backtest_frame(bm_sym, mode=mode)
+                if bm_df is not None:
+                    benchmark_frames[bm_sym] = bm_df
+
+        fred_bundle = None
+        if need_macro:
+            if mode == "demo":
+                fred_bundle = demo_fred_bundle(utcnow())
+            else:
+                fred_bundle = self.store.get("macro-fred:live")
+        return frames_by_symbol, benchmark_frames, fred_bundle, missing_reasons
+
+    async def run_backtest_job(self, req: BacktestRequest) -> dict:
+        mode = self.settings.mode
+        resolved = self._resolve_backtest_request(req, mode)
+        frames_by_symbol, benchmark_frames, fred_bundle, missing_reasons = await self._collect_backtest_inputs(
+            [resolved], mode
+        )
+        names = self._names_lookup(mode)
+        result = await asyncio.to_thread(
+            run_backtest,
+            resolved,
+            frames_by_symbol,
+            benchmark_frames=benchmark_frames,
+            fred_bundle=fred_bundle,
+            names_by_symbol=names,
+        )
+        if missing_reasons:
+            result["missing_reasons"] = missing_reasons
+            if not result.get("available"):
+                details = "；".join(f"{sym}：{msg}" for sym, msg in missing_reasons.items())
+                result["reason"] = details
+        return result
+
+    async def compare_backtest_jobs(self, req: BacktestCompareRequest) -> dict:
+        mode = self.settings.mode
+        resolved_runs = [self._resolve_backtest_request(r, mode) for r in req.runs]
+        frames_by_symbol, benchmark_frames, fred_bundle, missing_reasons = await self._collect_backtest_inputs(
+            resolved_runs, mode
+        )
+        names = self._names_lookup(mode)
+        result = await asyncio.to_thread(
+            compare_backtests,
+            resolved_runs,
+            frames_by_symbol,
+            benchmark_frames=benchmark_frames,
+            fred_bundle=fred_bundle,
+            names_by_symbol=names,
+        )
+        if missing_reasons:
+            result["missing_reasons"] = missing_reasons
+            if not result.get("available"):
+                result["reason"] = "；".join(f"{sym}：{msg}" for sym, msg in missing_reasons.items())
+        return result

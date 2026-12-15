@@ -501,8 +501,10 @@ export type Analysis = {
   source: string;
   error: string | null;
   result: {
+    stance_tag?: string;
     conclusion: string;
     action: string;
+    key_levels?: string[];
     evidence: string[];
     risks: string[];
     confirmation_conditions: string[];
@@ -983,4 +985,337 @@ export const labels: Record<string, string> = {
   hold: "继续持有",
   review_profit: "复核分批止盈",
   review_stop: "复核止损",
+};
+
+export type StrategyId =
+  | "wave_pullback"
+  | "level_band"
+  | "wave_breakout"
+  | "fusion_score"
+  | "ma200_trend"
+  | "rsi_bb_pullback"
+  | "buy_and_hold"
+  | "macd_cross"
+  | "donchian_20_10";
+
+export type RebalanceFreq = "none" | "monthly" | "quarterly";
+export type WeightMode = "equal" | "custom" | "inv_vol";
+export type BenchmarkId = "SPY.US" | "QQQ.US" | "60_40";
+
+export type StrategyMeta = {
+  id: StrategyId;
+  name: string;
+  style: string;
+  category: "featured" | "baseline" | "classic" | string;
+  badges: string[];
+  buy_rule: string;
+  sell_rule: string;
+  stop_rule: string;
+  best_for: string;
+  default_params: Record<string, number | boolean>;
+  robustness_param: string | null;
+};
+
+export type OverlaySpec = {
+  key: keyof BacktestOverlayOptions;
+  label: string;
+  group: string;
+  desc: string;
+};
+
+export type BacktestOverlayOptions = {
+  residual_mom_positive: boolean;
+  avoid_fip_jump: boolean;
+  avoid_max5_lottery: boolean;
+  avoid_tug_of_war: boolean;
+  vol_target_sizing: boolean;
+  atr_trailing_stop: boolean;
+  macro_headwind_defense: boolean;
+};
+
+export type BacktestCatalog = {
+  version: string;
+  strategies: StrategyMeta[];
+  overlays: OverlaySpec[];
+  disclaimer: string;
+};
+
+export type StrategyPortfolioItem = {
+  symbol: string;
+  weight: number;
+  strategy_id: StrategyId | null;
+};
+
+export type StrategyPortfolio = {
+  id: string;
+  name: string;
+  description: string;
+  default_strategy_id: StrategyId;
+  weight_mode: WeightMode;
+  rebalance: RebalanceFreq;
+  items: StrategyPortfolioItem[];
+  created_at: number;
+  updated_at: number;
+};
+
+export type BacktestRequestPayload = {
+  portfolio_id?: string | null;
+  name?: string;
+  strategy_id: StrategyId;
+  items: StrategyPortfolioItem[];
+  weight_mode: WeightMode;
+  rebalance: RebalanceFreq;
+  cost_bps: number;
+  benchmark: BenchmarkId;
+  start_date?: string | null;
+  end_date?: string | null;
+  strategy_params: Record<string, number | boolean>;
+  overlays: BacktestOverlayOptions;
+  include_replay_symbol?: string | null;
+  compute_marginal_overlays?: boolean;
+  compute_robustness?: boolean;
+};
+
+export type BacktestPeriodMetrics = {
+  days: number;
+  total_return_pct: number | null;
+  cagr_pct: number | null;
+  max_drawdown_pct: number | null;
+  max_underwater_days: number;
+  current_drawdown_pct: number | null;
+  ann_vol_pct: number | null;
+  downside_vol_pct: number | null;
+  sharpe: number | null;
+  sortino: number | null;
+  calmar: number | null;
+  var95_pct: number | null;
+  cvar95_pct: number | null;
+  skew: number | null;
+  sharpe_t_stat: number | null;
+  psr_pct: number | null;
+  alpha_pct: number | null;
+  beta: number | null;
+  downside_beta: number | null;
+  r_squared: number | null;
+  tracking_error_pct: number | null;
+  info_ratio: number | null;
+  up_capture_pct: number | null;
+  down_capture_pct: number | null;
+};
+
+export type BacktestEquityPoint = {
+  date: string;
+  strategy: number;
+  strategy_dd_pct: number;
+  buy_hold: number | null;
+  buy_hold_dd_pct: number | null;
+  benchmark: number | null;
+  benchmark_dd_pct: number | null;
+  exposure_pct: number;
+};
+
+export type BacktestTrade = {
+  symbol: string;
+  entry_date: string;
+  exit_date: string;
+  entry_price: number;
+  exit_price: number;
+  hold_days: number;
+  pnl_pct: number;
+  exit_kind: "S" | "X" | string;
+  entry_reason: string;
+  exit_reason: string;
+};
+
+export type BacktestReplayBar = {
+  date: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  ma20: number | null;
+  ma50: number | null;
+  ma200: number | null;
+  channel_upper: number | null;
+  channel_mid: number | null;
+  channel_lower: number | null;
+  buy_high: number | null;
+  buy_low: number | null;
+  sell_low: number | null;
+  stop_loss: number | null;
+  position: number;
+};
+
+export type BacktestReplayEvent = {
+  date: string;
+  price: number;
+  kind: "B" | "S" | "X";
+  reason: string;
+  pnl_pct: number | null;
+};
+
+export type BacktestResult = {
+  available: boolean;
+  reason?: string;
+  version: string;
+  name: string;
+  strategy_id: StrategyId;
+  strategy_name: string;
+  benchmark: BenchmarkId;
+  benchmark_label: string;
+  weight_mode: WeightMode;
+  rebalance: RebalanceFreq;
+  cost_bps: number;
+  start_date: string;
+  end_date: string;
+  trading_days: number;
+  missing_symbols: string[];
+  missing_reasons?: Record<string, string>;
+  items: {
+    symbol: string;
+    name: string;
+    strategy_id: StrategyId;
+    strategy_name: string;
+    weight_pct: number | null;
+    available: boolean;
+  }[];
+  cash_reserve_pct: number;
+  overlays_enabled: string[];
+  headline: {
+    total_return_pct: number | null;
+    cagr_pct: number | null;
+    excess_vs_buy_hold_pct: number | null;
+    excess_vs_benchmark_pct: number | null;
+    buy_hold_total_return_pct: number | null;
+    benchmark_total_return_pct: number | null;
+    max_drawdown_pct: number | null;
+    max_underwater_days: number;
+    trade_count: number;
+    win_rate_pct: number | null;
+    payoff_ratio: number | null;
+    avg_hold_days: number | null;
+    split_status: string;
+    split_label: string;
+    split_tone: string;
+  };
+  metrics: BacktestPeriodMetrics;
+  buy_hold_metrics: BacktestPeriodMetrics | null;
+  benchmark_metrics: BacktestPeriodMetrics | null;
+  trade_stats: {
+    trade_count: number;
+    win_rate_pct: number | null;
+    payoff_ratio: number | null;
+    profit_factor: number | null;
+    expectancy_pct: number | null;
+    avg_hold_days: number | null;
+    ann_turnover_pct: number;
+    avg_exposure_pct: number;
+    cost_drag_pct: number;
+  };
+  split_diagnosis: {
+    available: boolean;
+    status: string;
+    label: string;
+    tone: string;
+    summary: string;
+    split_date: string | null;
+    in_sample: {
+      start_date: string;
+      end_date: string;
+      cagr_pct: number | null;
+      max_drawdown_pct: number | null;
+      sharpe: number | null;
+    } | null;
+    out_sample: {
+      start_date: string;
+      end_date: string;
+      cagr_pct: number | null;
+      max_drawdown_pct: number | null;
+      sharpe: number | null;
+    } | null;
+  };
+  equity_curve: BacktestEquityPoint[];
+  monthly_matrix: { year: number; months: (number | null)[]; ytd_pct: number }[];
+  yearly_returns: { year: number; return_pct: number }[];
+  rolling_12m: { date: string; return_12m_pct: number; sharpe_12m: number | null }[];
+  marginal_overlays: {
+    key: string;
+    label: string;
+    group: string;
+    delta_cagr_pct: number | null;
+    delta_max_dd_pct: number | null;
+    delta_sharpe: number | null;
+    delta_turnover_pct: number | null;
+    in_sample_delta_sharpe: number | null;
+    out_sample_delta_sharpe: number | null;
+  }[];
+  robustness: {
+    param: string;
+    shift: string;
+    value: number;
+    cagr_pct: number | null;
+    max_drawdown_pct: number | null;
+    sharpe: number | null;
+  }[];
+  trades: BacktestTrade[];
+  open_positions: {
+    symbol: string;
+    entry_date: string;
+    entry_price: number;
+    current_price: number;
+    hold_days: number;
+    unrealized_pnl_pct: number;
+    entry_reason: string;
+  }[];
+  replay: {
+    symbol: string;
+    strategy_id: StrategyId;
+    strategy_name: string;
+    bars: BacktestReplayBar[];
+    events: BacktestReplayEvent[];
+    open_position: {
+      symbol: string;
+      entry_date: string;
+      entry_price: number;
+      current_price: number;
+      hold_days: number;
+      unrealized_pnl_pct: number;
+      entry_reason: string;
+    } | null;
+  } | null;
+  macro_vintage_note: string;
+  disclaimer: string;
+};
+
+export type BacktestCompareResult = {
+  available: boolean;
+  reason?: string;
+  start_date?: string;
+  end_date?: string;
+  trading_days?: number;
+  series?: {
+    orig_index?: number;
+    label: string;
+    strategy_id: StrategyId;
+    strategy_name: string;
+    total_return_pct: number | null;
+    cagr_pct: number | null;
+    max_drawdown_pct: number | null;
+    sharpe: number | null;
+    trade_count: number;
+    win_rate_pct: number | null;
+    split_label: string;
+    split_tone: string;
+    points: { date: string; nav: number; dd_pct: number }[];
+  }[];
+};
+
+export type BacktestCacheStats = {
+  live: { source: string; rows: number; symbols: number; bytes_estimate: number };
+  demo: { source: string; rows: number; symbols: number; bytes_estimate: number };
+  total_rows: number;
+  total_symbols: number;
+  total_bytes_estimate: number;
+  total_mb_estimate: number;
 };

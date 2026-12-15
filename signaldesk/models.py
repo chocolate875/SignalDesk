@@ -136,12 +136,31 @@ class Settings(StrictModel):
 
 
 class AnalysisResult(StrictModel):
+    stance_tag: str = Field(default="", max_length=60)
     conclusion: str = Field(max_length=1500)
     action: Literal["observe", "wait", "hold", "review_entry", "review_exit", "review_stop", "review_profit"]
+    key_levels: list[str] = Field(default_factory=list, max_length=6)
     evidence: list[str] = Field(max_length=12)
     risks: list[str] = Field(max_length=12)
     confirmation_conditions: list[str] = Field(max_length=12)
     data_as_of: str
+
+    @classmethod
+    def strict_output_schema(cls) -> dict:
+        """生成满足 OpenAI Structured Outputs / ACP 严格校验的 JSON Schema（全字段必填且无 default 键）。"""
+        schema = cls.model_json_schema()
+        props = schema.get("properties")
+        if isinstance(props, dict):
+            cleaned_props = {}
+            for key, spec in props.items():
+                if isinstance(spec, dict):
+                    cleaned_props[key] = {k: v for k, v in spec.items() if k != "default"}
+                else:
+                    cleaned_props[key] = spec
+            schema["properties"] = cleaned_props
+            schema["required"] = list(cleaned_props.keys())
+        schema["additionalProperties"] = False
+        return schema
 
 
 class Credentials(StrictModel):
@@ -165,3 +184,82 @@ class NotificationEnvelope(StrictModel):
     score: float | None = None
     data_as_of: str
     source: Literal["demo", "live", "test"] = "live"
+
+
+StrategyId = Literal[
+    "wave_pullback",
+    "level_band",
+    "wave_breakout",
+    "fusion_score",
+    "ma200_trend",
+    "rsi_bb_pullback",
+    "buy_and_hold",
+    "macd_cross",
+    "donchian_20_10",
+]
+RebalanceFreq = Literal["none", "monthly", "quarterly"]
+WeightMode = Literal["equal", "custom", "inv_vol"]
+BenchmarkId = Literal["SPY.US", "QQQ.US", "60_40"]
+
+
+class StrategyPortfolioItem(StrictModel):
+    symbol: str = Field(min_length=1, max_length=24)
+    weight: float = Field(default=1.0, gt=0.0, le=1.0)
+    strategy_id: StrategyId | None = None
+
+
+class StrategyPortfolio(StrictModel):
+    id: str = Field(default="", max_length=64)
+    name: str = Field(min_length=1, max_length=60)
+    description: str = Field(default="", max_length=200)
+    default_strategy_id: StrategyId = "wave_pullback"
+    weight_mode: WeightMode = "equal"
+    rebalance: RebalanceFreq = "none"
+    items: list[StrategyPortfolioItem] = Field(min_length=1, max_length=20)
+    created_at: float = 0.0
+    updated_at: float = 0.0
+
+
+class BacktestOverlayOptions(StrictModel):
+    residual_mom_positive: bool = False
+    avoid_fip_jump: bool = False
+    avoid_max5_lottery: bool = False
+    avoid_tug_of_war: bool = False
+    vol_target_sizing: bool = False
+    atr_trailing_stop: bool = False
+    macro_headwind_defense: bool = False
+
+    def any_enabled(self) -> bool:
+        return any(
+            (
+                self.residual_mom_positive,
+                self.avoid_fip_jump,
+                self.avoid_max5_lottery,
+                self.avoid_tug_of_war,
+                self.vol_target_sizing,
+                self.atr_trailing_stop,
+                self.macro_headwind_defense,
+            )
+        )
+
+
+class BacktestRequest(StrictModel):
+    portfolio_id: str | None = None
+    name: str = Field(default="", max_length=60)
+    strategy_id: StrategyId = "wave_pullback"
+    items: list[StrategyPortfolioItem] = Field(default_factory=list, max_length=20)
+    weight_mode: WeightMode = "equal"
+    rebalance: RebalanceFreq = "none"
+    cost_bps: float = Field(default=10.0, ge=0.0, le=100.0)
+    benchmark: BenchmarkId = "SPY.US"
+    start_date: str | None = None
+    end_date: str | None = None
+    strategy_params: dict[str, float | int | bool] = Field(default_factory=dict)
+    overlays: BacktestOverlayOptions = Field(default_factory=BacktestOverlayOptions)
+    include_replay_symbol: str | None = None
+    compute_marginal_overlays: bool = True
+    compute_robustness: bool = False
+
+
+class BacktestCompareRequest(StrictModel):
+    runs: list[BacktestRequest] = Field(min_length=2, max_length=4)

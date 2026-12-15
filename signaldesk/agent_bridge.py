@@ -112,21 +112,25 @@ def antigravity_acp_command(executable: str) -> list[str]:
 
 
 def build_analysis_prompt(snapshot_json: str, schema_dict: dict | None = None) -> str:
-    """构建统一的中文长期多头计划复核提示词（所有官方 Agent 共用同一套严谨约束）。"""
+    """构建统一的中文标的独立复核提示词（去仓位干扰、精简标准化高信噪比输出）。"""
     instructions = (
-        "按证券上市市场复核长期多头计划，只使用下方脱敏JSON。不要调用工具、读取其他文件、联网或执行交易。"
-        "用中文先给出继续持有、观察、等待、复核止损或分批止盈等一项意见，再给支持和反对证据。"
-        "先检查 instrument.asset_type 与 instrument.is_fund："
-        "若是上市公司个股，以市盈率、市净率、盈利收益率和利率环境讨论估值（同时参考名义股债利差 yield_gap_pp 与扣除通胀后的实际利率利差 real_yield_gap_pp；两者均不能单独充当预期回报），缺少盈利增长/现金流依据时说明局限；"
-        "若是宽基/行业/商品/杠杆 ETF 或基金，严禁将其当作单一公司讨论财报、净利润或基金主体 PE/PB，应基于追踪基准、近1年高点回撤与价格分位、Yang-Zhang年化波动率、趋势通道与美债利率环境复核，若为杠杆或反向 ETF 须明确指出每日再平衡波动损耗与仅适合波段/对冲的风险。"
-        "若快照包含 academic_factors 与 forecast.risk_budget，可结合残差动量（residual_mom_z）、趋势连续度（info_discreteness/id_label）、52周高点比、下行Beta、MAX5过热特征及波动率参考敞口/60日移动保护位辅助论证。"
-        "若快照包含 macro_regime，仅将其作为整体市场风险环境底色参考（流动性象限、红灯压力、VIX/VIX3M 期限结构与 cross_asset 跨资产冲击诊断），不可单凭宏观大势替代个股计划或给出指数择时。"
-        "若快照触发 forecast.rating.cooling_off（防接飞刀冷静期）、academic_factors.vol_regime_shift（短期波动状态切换）或 macro_regime.cross_asset 冲击警报（如全面流动性挤兑/局部拥挤踩踏），请重点从逻辑与证据层面辨析：该冲击属于一次性流动性/情绪错杀，还是可能破坏中长期盈利、CapEx 或货币信用假设的范式拐点，切忌机械低吸。"
-        "若快照包含 extended_hours（夜盘/盘前/盘后及近20日隔夜盘中拉锯 tug_of_war），请结合盘外成交额判断跳空有效性，仅作开盘前预案参考，不可将其混同于已确认常规收盘价或据此改写日线结构结论。"
-        "区分用户的计划价、已确认日线、券商估值的取数时间、美债观察日期与模型意见。"
-        "给出改变意见的具体条件和复核时点。技术分不能单独触发买卖。"
-        "fresh=false、输入缺失、持仓未核对时说明暂不能判断。未分配长期持仓或仅观察时不给持仓退出意见。"
-        "source=demo须标明合成。不得编造财报、宏观数据或价格；data_as_of使用日线收盘时点，缺少则填未知。"
+        "角色：严谨的二级市场标的复核员。仅依据下方脱敏 JSON 用简体中文输出高度标准化、零废话的结构化复核，严禁调用工具、读文件、联网或交易。\n"
+        "核心铁律（去仓位化 + 去废话）：\n"
+        "1. 严格采用「标的独立视角」：不要假设用户已持仓或空仓，严禁提及、推测或基于账户持仓、仓位占比、加减仓手数或模拟账户状态展开评价；只聚焦标的本身的趋势结构、关键价位、估值/ETF特征、风险与宏观底色。\n"
+        "2. 篇幅与格式硬约束（禁止客套、背景复述、免责声明与空洞形容词）：\n"
+        "   - stance_tag：4~10 字核心定性标签（如「上升趋势·等回踩」「高位过热·忌追高」「空头破位·观望」「巨震冷静·待企稳」）。\n"
+        "   - action：从 observe/wait/hold/review_entry/review_exit/review_stop/review_profit 中选最匹配标的当前客观状态的一项（未持仓视角优先 observe/wait/review_entry/review_stop/review_profit）。\n"
+        "   - conclusion：限 2 句以内、总字数 <= 95 字，直接给「方向定性 + 核心矛盾（点位/估值/波动）+ 客观操作倾向」。\n"
+        "   - key_levels：严格 2~3 条，仅写「锚点名 精确价位（简短依据）」，每条 <= 24 字。\n"
+        "   - evidence：严格 3 条，每条 <= 35 字，格式为「[维度] 具体数据 → 结论」（必须引用快照数值）。\n"
+        "   - risks：严格 2~3 条，每条 <= 35 字，直指估值/数据局限、波动风险或跨资产冲击。\n"
+        "   - confirmation_conditions：严格 2~3 条，每条 <= 35 字，写可量化触发条件（「若…则…」）。\n"
+        "3. 专业口径红线：\n"
+        "   - 先辨识 instrument.asset_type / is_fund：个股结合 PE/PB/股债利差（yield_gap_pp 与 real_yield_gap_pp，均非预期回报）与盈利局限（PE<=0 亏损按 loss_profile 提示核对现金流/稀释）；ETF/基金严禁讨论单公司财报或基金 PE/PB，改按追踪基准、52周回撤、Yang-Zhang 波动率与通道评估（杠杆/反向 ETF 须标明日度再平衡损耗）。\n"
+        "   - 可引用 academic_factors（残差动量、FIP、52周高点比、下行Beta、MAX5）与 forecast.risk_budget（60日移动保护位）。\n"
+        "   - macro_regime（流动性象限、红灯、VIX/VIX3M、cross_asset）仅作风险环境底色；若触发 cooling_off（防接飞刀冷静期）、vol_regime_shift 或 cross_asset 冲击警报，须在 conclusion/risks 中辨析「一次性流动性错杀 vs 破坏中长期盈利/CapEx/货币信用假设的范式拐点」，切忌机械低吸。\n"
+        "   - extended_hours 仅结合盘外成交额作开盘预案参考，不改写常规收盘结论；技术分不能单独触发买卖。\n"
+        "   - fresh=false 或关键输入缺失时直接说明数据不足；source=demo 须标注「合成演示数据」；绝不编造数据；data_as_of 填日线收盘时点（缺则填未知）。"
     )
     if schema_dict is not None:
         schema_str = json.dumps(schema_dict, ensure_ascii=False)
@@ -494,7 +498,7 @@ class AntigravityAcpBridge:
         assert self.executable is not None
         directory = self.store.directory / "agent-exports" / f"antigravity-{job['id']}"
         directory.mkdir(parents=True, exist_ok=True)
-        schema = AnalysisResult.model_json_schema()
+        schema = AnalysisResult.strict_output_schema()
         (directory / "schema.json").write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
         snapshot_str = json.dumps(job["snapshot"], ensure_ascii=False, allow_nan=False)
         (directory / "snapshot.json").write_text(snapshot_str, encoding="utf-8")

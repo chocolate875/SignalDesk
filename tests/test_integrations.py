@@ -139,9 +139,11 @@ def test_vault_encrypted_and_private_snapshot(tmp_path, monkeypatch):
         "quote": {"last": 100, "timestamp": "now"},
     }
     snapshot = safe_snapshot(stock, "demo")
-    assert snapshot["position_weight_percent"] == 2.1
+    assert snapshot["position_agnostic"] is True
+    assert "position_weight_percent" not in snapshot
+    assert "long_position_assigned" not in snapshot
     encoded = json.dumps(snapshot)
-    for field in ["broker_quantity", "cost_price", "account_id", "net_assets", "TEST_ACCOUNT_ID"]:
+    for field in ["broker_quantity", "cost_price", "account_id", "net_assets", "TEST_ACCOUNT_ID", "position_weight_percent"]:
         assert field not in encoded
     monkeypatch.setenv("LONGPORT_ACCESS_TOKEN", "BROKER_CANARY")
     monkeypatch.setenv("QQ_APP_SECRET", "QQ_CANARY")

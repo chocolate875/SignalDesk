@@ -18,7 +18,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { encodeQrMatrix, qrMatrixToSvgPath } from "./qr";
-import { api, time, type LanStatus } from "./types";
+import { api, time, type BacktestCacheStats, type LanStatus } from "./types";
 
 type BrokerAuth = {
   method: "oauth" | "apikey" | null;
@@ -53,10 +53,19 @@ export default function SettingsPanel({
   const [selectedUrlIdx, setSelectedUrlIdx] = useState(0);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renamingText, setRenamingText] = useState("");
+  const [btCache, setBtCache] = useState<BacktestCacheStats | null>(null);
+  const [btCacheErr, setBtCacheErr] = useState(false);
+  const [btCacheBusy, setBtCacheBusy] = useState(false);
   useEffect(() => {
     api("/settings")
       .then(setData)
       .catch((e) => notify(e.message));
+    api<BacktestCacheStats>("/cache/backtest")
+      .then((res) => {
+        setBtCache(res);
+        setBtCacheErr(false);
+      })
+      .catch(() => setBtCacheErr(true));
   }, []);
   const lanInfo: LanStatus | null = data?.lan ?? null;
   const pairExpiresMs = lanInfo?.pair?.expires_at ? Date.parse(lanInfo.pair.expires_at) : 0;
@@ -1141,6 +1150,41 @@ export default function SettingsPanel({
                         }}
                       >
                         恢复推荐权重
+                      </button>
+                    </div>
+                    <div className="setting-row">
+                      <div>
+                        <b>回测临时 K 线缓存管理</b>
+                        <small>
+                          {btCache
+                            ? `当前缓存 ${btCache.total_symbols} 只标的 · ${btCache.total_rows.toLocaleString()} 条日线（约 ${btCache.total_mb_estimate.toFixed(2)} MB）。清理仅释放回测临时分区，绝不影响自选持仓与分析归档。`
+                            : btCacheErr
+                              ? "暂时无法读取回测缓存统计，可重新打开设置重试。"
+                              : "正在统计回测临时缓存占用…"}
+                        </small>
+                      </div>
+                      <button
+                        type="button"
+                        className="button secondary"
+                        disabled={btCacheBusy || !btCache || btCache.total_rows === 0}
+                        onClick={async () => {
+                          setBtCacheBusy(true);
+                          try {
+                            const res = await api<{
+                              deleted_rows: number;
+                              stats: BacktestCacheStats;
+                            }>("/cache/backtest/clear", { method: "POST" });
+                            setBtCache(res.stats);
+                            notify(`已清理 ${res.deleted_rows.toLocaleString()} 条回测临时缓存`);
+                          } catch (e: any) {
+                            notify(e.message || "清理回测缓存失败");
+                          } finally {
+                            setBtCacheBusy(false);
+                          }
+                        }}
+                      >
+                        <Trash2 size={14} aria-hidden="true" />
+                        <span>{btCacheBusy ? "清理中…" : "清理回测缓存"}</span>
                       </button>
                     </div>
                     <p className="muted">

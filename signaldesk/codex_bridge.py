@@ -238,7 +238,7 @@ class CodexBridge:
         directory = self.store.directory / "codex-exports" / job["id"]
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "schema.json").write_text(
-            json.dumps(AnalysisResult.model_json_schema()), encoding="utf-8"
+            json.dumps(AnalysisResult.strict_output_schema()), encoding="utf-8"
         )
         snapshot = json.dumps(job["snapshot"], ensure_ascii=False, allow_nan=False)
         (directory / "snapshot.json").write_text(snapshot, encoding="utf-8")

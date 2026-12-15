@@ -28,9 +28,12 @@ from .models import (
     AgentProviderId,
     Allocation,
     AnalyzeRequest,
+    BacktestCompareRequest,
+    BacktestRequest,
     Credentials,
     NotificationEnvelope,
     Settings,
+    StrategyPortfolio,
     utcnow,
 )
 from .operators import REGISTRY
@@ -637,6 +640,63 @@ def create_app(
             gold=monitor.gold_snapshot(macro=macro),
         )
         return {"job_id": job_id, "agent": resolved_agent, "status": "queued"}
+
+    # ------------------------------------------------------------------
+    # 阶段 2：策略与回测独立工作台 API（仅本机可用，LAN 只读自动返回 403）
+    # ------------------------------------------------------------------
+    @app.get("/api/backtest/strategies")
+    async def backtest_strategies():
+        return _sanitize_json(monitor.backtest_catalog())
+
+    @app.get("/api/strategy-portfolios")
+    async def list_strategy_portfolios():
+        return _sanitize_json({"portfolios": monitor.strategy_portfolios()})
+
+    @app.post("/api/strategy-portfolios")
+    async def create_strategy_portfolio(portfolio: StrategyPortfolio):
+        try:
+            saved = monitor.save_strategy_portfolio(portfolio)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json({"ok": True, "portfolio": saved, "portfolios": monitor.strategy_portfolios()})
+
+    @app.put("/api/strategy-portfolios/{portfolio_id}")
+    async def update_strategy_portfolio(portfolio_id: str, portfolio: StrategyPortfolio):
+        try:
+            saved = monitor.save_strategy_portfolio(portfolio, portfolio_id=portfolio_id)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json({"ok": True, "portfolio": saved, "portfolios": monitor.strategy_portfolios()})
+
+    @app.delete("/api/strategy-portfolios/{portfolio_id}")
+    async def delete_strategy_portfolio(portfolio_id: str):
+        if not monitor.delete_strategy_portfolio(portfolio_id):
+            raise HTTPException(404, "未找到指定的模拟策略组合")
+        return _sanitize_json({"ok": True, "portfolios": monitor.strategy_portfolios()})
+
+    @app.post("/api/backtest")
+    async def run_backtest_endpoint(payload: BacktestRequest):
+        try:
+            result = await monitor.run_backtest_job(payload)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json(result)
+
+    @app.post("/api/backtest/compare")
+    async def compare_backtest_endpoint(payload: BacktestCompareRequest):
+        try:
+            result = await monitor.compare_backtest_jobs(payload)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json(result)
+
+    @app.get("/api/cache/backtest")
+    async def backtest_cache_info():
+        return _sanitize_json(monitor.backtest_cache_stats())
+
+    @app.post("/api/cache/backtest/clear")
+    async def clear_backtest_cache_endpoint():
+        return _sanitize_json(monitor.clear_backtest_cache())
 
     @app.websocket("/api/stream")
     async def stream(socket: WebSocket):

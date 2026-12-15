@@ -1954,16 +1954,31 @@ export default function StockInspector({
                   <strong>
                     {labels[analysis.result.action] ?? analysis.result.action}
                   </strong>
+                  {analysis.result.stance_tag && (
+                    <span className="codex-stance-pill">
+                      {analysis.result.stance_tag}
+                    </span>
+                  )}
                   <span className="agent-source-pill">
                     {(analysis.agent ?? "codex") === "antigravity"
                       ? "Antigravity ACP"
                       : "Codex CLI"}
                   </span>
-                  <span>
+                  <span className="codex-verdict-time">
                     依据 {time(analysis.result.data_as_of, stock?.market.timezone)}
                   </span>
                 </div>
                 <p className="codex-conclusion">{analysis.result.conclusion}</p>
+
+                {(analysis.result.key_levels?.length ?? 0) > 0 && (
+                  <div className="codex-levels-strip" aria-label="关键价位锚点">
+                    {(analysis.result.key_levels ?? []).map((lvl, idx) => (
+                      <span className="codex-level-chip" key={idx}>
+                        {lvl}
+                      </span>
+                    ))}
+                  </div>
+                )}
 
                 <div className="codex-block">
                   <h4>核心依据</h4>
@@ -1984,7 +1999,7 @@ export default function StockInspector({
                 </div>
 
                 <div className="codex-block">
-                  <h4>改变计划的条件</h4>
+                  <h4>转向条件</h4>
                   <ul>
                     {(analysis.result.confirmation_conditions ?? []).map(
                       (item, idx) => (

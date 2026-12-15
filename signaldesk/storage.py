@@ -101,6 +101,8 @@ class Store:
             return "live-fwd-v3"
         if source == "macro-live":
             return "macro-live-fwd-v3"
+        if source == "backtest-live":
+            return "backtest-live-fwd-v3"
         return source
 
     def put_bars(self, source: str, symbol: str, timeframe: str, bars: list[dict]):
@@ -139,6 +141,59 @@ class Store:
                 (source, symbol, timeframe, count),
             ).fetchall()
         return [json.loads(r[0]) for r in reversed(rows)]
+
+    def bar_source_stats(self, source: str | None = None) -> dict:
+        """统计指定或全部 K 线分区的记录数、标的数量与近似磁盘占用（字节）。"""
+        with self.lock:
+            if source is not None:
+                resolved = self._bar_source(source)
+                row = self.db.execute(
+                    """SELECT COUNT(*) AS rows, COUNT(DISTINCT symbol) AS symbols,
+                              COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0) AS bytes_estimate
+                       FROM bars WHERE source=?""",
+                    (resolved,),
+                ).fetchone()
+                return {
+                    "source": resolved,
+                    "rows": int(row["rows"]) if row else 0,
+                    "symbols": int(row["symbols"]) if row else 0,
+                    "bytes_estimate": int(row["bytes_estimate"]) if row else 0,
+                }
+            rows = self.db.execute(
+                """SELECT source, COUNT(*) AS rows, COUNT(DISTINCT symbol) AS symbols,
+                          COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0) AS bytes_estimate
+                   FROM bars GROUP BY source ORDER BY source"""
+            ).fetchall()
+            sources = [
+                {
+                    "source": str(r["source"]),
+                    "rows": int(r["rows"]),
+                    "symbols": int(r["symbols"]),
+                    "bytes_estimate": int(r["bytes_estimate"]),
+                }
+                for r in rows
+            ]
+            return {
+                "rows": sum(item["rows"] for item in sources),
+                "symbols": sum(item["symbols"] for item in sources),
+                "bytes_estimate": sum(item["bytes_estimate"] for item in sources),
+                "sources": sources,
+            }
+
+    def clear_bar_source(self, source: str) -> dict:
+        """仅清空指定 K 线缓存分区（例如回测临时缓存 backtest-live-fwd-v3），绝不触碰其他分区或持仓配置。"""
+        resolved = self._bar_source(source)
+        with self.lock, self.db:
+            before = self.db.execute(
+                "SELECT COUNT(*) AS rows, COUNT(DISTINCT symbol) AS symbols FROM bars WHERE source=?",
+                (resolved,),
+            ).fetchone()
+            deleted_rows = self.db.execute("DELETE FROM bars WHERE source=?", (resolved,)).rowcount
+            return {
+                "source": resolved,
+                "deleted_rows": int(deleted_rows if deleted_rows >= 0 else (before["rows"] if before else 0)),
+                "deleted_symbols": int(before["symbols"]) if before else 0,
+            }
 
     def event(self, event: dict) -> bool:
         with self.lock, self.db:

@@ -212,15 +212,15 @@ def demo_extended_quote(symbol: str, regular_close: float, regular_end: datetime
 
 
 def make_benchmark_bars(symbol: str, now: datetime) -> list[dict]:
-    """为全市场基准 ETF（SPY/QQQ/RSP/IWM/HYG/IEF）生成确定性常规日线，独立于演示自选股。"""
+    """为全市场基准 ETF（SPY/QQQ/RSP/IWM/HYG/IEF 等）生成 1,000 根确定性常规日线，独立于演示自选股。"""
     base, drift = DEMO_BENCHMARKS.get(symbol, (100.0, 0.0003))
     seed = 7100 + sum((idx + 1) * ord(ch) for idx, ch in enumerate(symbol))
     rng = np.random.default_rng(seed)
     cal = calendar()
-    end_day = pd.Timestamp(now.astimezone(NY).date())
-    days = cal.sessions_in_range(end_day - pd.Timedelta(days=620), end_day)
+    end_day = min(pd.Timestamp(now.astimezone(NY).date()), cal.last_session)
+    days = cal.sessions_in_range(max(cal.first_session, end_day - pd.Timedelta(days=1550)), end_day)
     clocks = []
-    for day in days[-340:]:
+    for day in days[-1000:]:
         ts = cal.session_open(day).to_pydatetime()
         if bar_end(ts, "day") <= now:
             clocks.append((ts, "regular"))
@@ -255,13 +255,18 @@ def make_benchmark_bars(symbol: str, now: datetime) -> list[dict]:
 
 
 def make_bars(symbol: str, timeframe: str, now: datetime) -> list[dict]:
-    n = (
-        next(i for i, item in enumerate(DEMO_NAMES) if item[0] == symbol)
-        if symbol in {x[0] for x in DEMO_NAMES}
-        else 1
-    )
-    _, _, base, _, _, drift = DEMO_NAMES[n]
-    rng = np.random.default_rng(2000 + n + (0 if timeframe == "day" else 100))
+    known = {x[0]: i for i, x in enumerate(DEMO_NAMES)}
+    if symbol in known:
+        n = known[symbol]
+        _, _, base, _, _, drift = DEMO_NAMES[n]
+        seed = 2000 + n + (0 if timeframe == "day" else 100)
+    else:
+        # 自由输入不在演示列表中的代码时，生成独立且确定性的合成行情，便于策略回测离线体验
+        symbol_hash = sum((idx + 1) * ord(ch) for idx, ch in enumerate(symbol))
+        base = round(45.0 + (symbol_hash % 320), 2)
+        drift = ((symbol_hash % 17) - 6) * 0.00009
+        seed = 9000 + symbol_hash + (0 if timeframe == "day" else 100)
+    rng = np.random.default_rng(seed)
     venue = market_for(symbol)
     cal = calendar(venue)
     end_day = min(pd.Timestamp(now.astimezone(venue.timezone).date()), cal.last_session)

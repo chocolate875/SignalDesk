@@ -1907,3 +1907,327 @@ def demo_fred_bundle(now: datetime) -> dict:
         "total_count": len(FRED_SERIES_IDS),
         "refresh_failed": False,
     }
+
+
+MACRO_VINTAGE_NOTE = (
+    "宏观历史回放已严格按官方发布时刻截断（如 H.4.1 次周四 16:30 ET、NFCI 次周三 09:30 ET），"
+    "10 年分位仅用当日之前的滚动样本；FRED 公开 CSV 不含 ALFRED 历史修订快照，周频宏观序列存在事后修订边界。"
+)
+
+
+def rolling_macro_regime(
+    fred_bundle: dict | None,
+    benchmark_frames: dict[str, pd.DataFrame] | None,
+    dates: list[str],
+) -> pd.DataFrame:
+    """按交易日严格因果回放宏观四象限、红灯计数、板块广度与跨资产挤兑状态（零前视）。
+
+    - 对 FRED 每条序列预先计算 `release_datetime(series_id, obs_day)`，在目标日 `d` 收盘
+      （16:00 ET）时仅读取 `release_dt <= T_close` 的已发布观测；
+    - 对基准 ETF（SPY/HYG/IEF/11 GICS/IBIT/GLD）仅读取 `bar_date <= d` 的常规收盘序列；
+    - 严禁全样本分位或未来数据泄露，可直接作为回测「宏观大势避险开关」输入。
+    """
+    cols = [
+        "date",
+        "macro_available",
+        "quadrant_code",
+        "red_count",
+        "green_count",
+        "vix_term_ratio",
+        "vix_term_inverted",
+        "sector_above_ma50_pct",
+        "sector_narrow_divergence",
+        "liquidity_crunch",
+        "macro_headwind_flag",
+        "macro_exposure_multiplier",
+    ]
+    if not dates:
+        return pd.DataFrame(columns=cols)
+
+    series_map = (fred_bundle or {}).get("series") or {}
+    bm = benchmark_frames or {}
+
+    # 1. 预处理 FRED 序列按 release_dt 升序排列
+    released_map: dict[str, list[tuple[datetime, str, float]]] = {}
+    for sid in ("WALCL", "WTREGEN", "RRPONTSYD", "NFCI", "BAMLH0A0HYM2", "BAA10Y", "VIXCLS", "VXVCLS", "DTWEXBGS", "DFII10"):
+        raw = series_map.get(sid) or []
+        items: list[tuple[datetime, str, float]] = []
+        for pair in raw:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                continue
+            try:
+                obs_day = date.fromisoformat(str(pair[0]))
+                val = float(pair[1])
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(val):
+                continue
+            items.append((release_datetime(sid, obs_day), str(pair[0]), val))
+        items.sort(key=lambda item: (item[0], item[1]))
+        released_map[sid] = items
+
+    # 2. 预处理基准 ETF 的日期 -> (close, ma50, ma200, ret_5d_pct, ret_20d_pct) 严格因果查找表
+    def _prep_bm(symbol: str) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        frame = bm.get(symbol)
+        if frame is None or frame.empty:
+            return [], np.array([]), np.array([]), np.array([]), np.array([])
+        reg = frame[frame["session"] == "regular"] if "session" in frame.columns else frame
+        if reg.empty:
+            return [], np.array([]), np.array([]), np.array([]), np.array([])
+        ts = pd.to_datetime(reg["timestamp"], utc=True, errors="coerce")
+        closes = pd.to_numeric(reg["close"], errors="coerce")
+        valid = ts.notna() & closes.notna() & np.isfinite(closes) & (closes > 0)
+        sub = pd.DataFrame({"d": ts[valid].dt.tz_convert(NY).dt.strftime("%Y-%m-%d"), "c": closes[valid].to_numpy(dtype=float)})
+        sub = sub.drop_duplicates("d", keep="last").sort_values("d", kind="stable")
+        if sub.empty:
+            return [], np.array([]), np.array([]), np.array([]), np.array([])
+        c_ser = pd.Series(sub["c"].to_numpy(dtype=float))
+        ma50 = c_ser.rolling(50, min_periods=50).mean().to_numpy(dtype=float)
+        ma200 = c_ser.rolling(200, min_periods=200).mean().to_numpy(dtype=float)
+        r5 = ((c_ser / c_ser.shift(5)) - 1.0).to_numpy(dtype=float) * 100.0
+        return sub["d"].tolist(), c_ser.to_numpy(dtype=float), ma50, ma200, r5
+
+    bm_cache: dict[str, tuple[list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    sector_syms = [s for s in ("XLK.US", "XLY.US", "XLC.US", "XLF.US", "XLI.US", "XLE.US", "XLB.US", "XLRE.US", "XLV.US", "XLP.US", "XLU.US") if s in bm]
+    for sym in ("SPY.US", "HYG.US", "IEF.US", "IBIT.US", "GLD.US", *sector_syms):
+        if sym in bm:
+            bm_cache[sym] = _prep_bm(sym)
+
+    def _bm_at(sym: str, day_str: str) -> tuple[float | None, float | None, float | None, float | None]:
+        pack = bm_cache.get(sym)
+        if not pack or not pack[0]:
+            return None, None, None, None
+        d_list, c_arr, m50_arr, m200_arr, r5_arr = pack
+        pos = bisect_right(d_list, day_str) - 1
+        if pos < 0:
+            return None, None, None, None
+        return (
+            finite(c_arr[pos]),
+            finite(m50_arr[pos]),
+            finite(m200_arr[pos]),
+            finite(r5_arr[pos]),
+        )
+
+    # 3. 逐日推进严格因果指针（dates 若非升序也能通过 bisect_right 保持零前视）
+    fred_times = {sid: [item[0] for item in items] for sid, items in released_map.items()}
+    fred_vals = {sid: [item[2] for item in items] for sid, items in released_map.items()}
+    fred_dates = {sid: [item[1] for item in items] for sid, items in released_map.items()}
+
+    def _fred_prefix(sid: str, cutoff: datetime) -> list[float]:
+        times = fred_times.get(sid) or []
+        if not times:
+            return []
+        end = bisect_right(times, cutoff)
+        return fred_vals[sid][:end]
+
+    def _fred_prefix_pairs(sid: str, cutoff: datetime) -> tuple[list[str], list[float]]:
+        times = fred_times.get(sid) or []
+        if not times:
+            return [], []
+        end = bisect_right(times, cutoff)
+        return fred_dates[sid][:end], fred_vals[sid][:end]
+
+    rows_out: list[dict[str, Any]] = []
+    for day_str in dates:
+        try:
+            d_obj = date.fromisoformat(str(day_str)[:10])
+        except ValueError:
+            rows_out.append(
+                {
+                    "date": str(day_str),
+                    "macro_available": False,
+                    "quadrant_code": "unavailable",
+                    "red_count": 0,
+                    "green_count": 0,
+                    "vix_term_ratio": np.nan,
+                    "vix_term_inverted": False,
+                    "sector_above_ma50_pct": np.nan,
+                    "sector_narrow_divergence": False,
+                    "liquidity_crunch": False,
+                    "macro_headwind_flag": False,
+                    "macro_exposure_multiplier": 1.0,
+                }
+            )
+            continue
+
+        cutoff = datetime(d_obj.year, d_obj.month, d_obj.day, 16, 0, tzinfo=NY)
+
+        # ① 央行净流动性（WALCL - TGA - RRP*1000）近 13 周变化
+        walcl = _fred_prefix("WALCL", cutoff)
+        tga = _fred_prefix("WTREGEN", cutoff)
+        rrp = _fred_prefix("RRPONTSYD", cutoff)
+        p1_light = "unavailable"
+        if len(walcl) >= 14 and len(tga) >= 14:
+            rrp_now = rrp[-1] * 1000.0 if rrp else 0.0
+            rrp_prev = rrp[-65] * 1000.0 if len(rrp) >= 65 else rrp_now
+            net_now = (walcl[-1] - tga[-1] - rrp_now) / 1000.0
+            net_prev = (walcl[-14] - tga[-14] - rrp_prev) / 1000.0
+            net_chg = net_now - net_prev
+            if net_chg <= -250.0:
+                p1_light = "red"
+            elif net_chg <= -50.0:
+                p1_light = "yellow"
+            else:
+                p1_light = "green"
+
+        # ② 金融条件 NFCI
+        nfci = _fred_prefix("NFCI", cutoff)
+        p2_light = "unavailable"
+        if nfci:
+            nf_now = nfci[-1]
+            nf_chg = nf_now - nfci[-14] if len(nfci) >= 14 else 0.0
+            if nf_now > 0.0 or (nf_now > -0.15 and nf_chg > 0.20):
+                p2_light = "red"
+            elif nf_now > -0.25 or nf_chg > 0.12:
+                p2_light = "yellow"
+            else:
+                p2_light = "green"
+
+        # ③ 信用利差 HY OAS / BAA10Y
+        hy = _fred_prefix("BAMLH0A0HYM2", cutoff)
+        baa = _fred_prefix("BAA10Y", cutoff)
+        p3_light = "unavailable"
+        if hy:
+            hy_now = hy[-1]
+            hy_pct = causal_percentile(hy, 2520, 60)
+            if hy_now >= 5.0 or (hy_pct is not None and hy_pct >= 80.0):
+                p3_light = "red"
+            elif hy_now >= 4.0 or (hy_pct is not None and hy_pct >= 60.0):
+                p3_light = "yellow"
+            else:
+                p3_light = "green"
+        elif baa:
+            baa_now = baa[-1]
+            if baa_now >= 2.8:
+                p3_light = "red"
+            elif baa_now >= 2.2:
+                p3_light = "yellow"
+            else:
+                p3_light = "green"
+
+        # ④ 实际利率 DFII10
+        dfii = _fred_prefix("DFII10", cutoff)
+        p4_light = "unavailable"
+        if dfii:
+            r_now = dfii[-1]
+            r_chg_bp = (r_now - dfii[-22]) * 100.0 if len(dfii) >= 22 else 0.0
+            if r_now >= 2.2 and r_chg_bp >= 25.0:
+                p4_light = "red"
+            elif r_now >= 2.0 or r_chg_bp >= 35.0:
+                p4_light = "yellow"
+            else:
+                p4_light = "green"
+
+        # ⑤ 指数趋势与 11 板块广度
+        spy_c, spy_m50, spy_m200, spy_r5 = _bm_at("SPY.US", day_str)
+        trend_axis = "unavailable"
+        p5_light = "unavailable"
+        sector_above_pct = np.nan
+        narrow_div = False
+        if spy_c is not None and spy_m200 is not None:
+            above_200 = spy_c >= spy_m200
+            trend_axis = "up" if above_200 else "down"
+            sec_valid = 0
+            sec_above50 = 0
+            for s_sym in sector_syms:
+                sc, sm50, _, _ = _bm_at(s_sym, day_str)
+                if sc is not None and sm50 is not None:
+                    sec_valid += 1
+                    if sc >= sm50:
+                        sec_above50 += 1
+            if sec_valid >= 6:
+                sector_above_pct = round(sec_above50 / sec_valid * 100.0, 1)
+                narrow_div = bool(above_200 and sector_above_pct < 40.0)
+            if not above_200:
+                p5_light = "red"
+            elif narrow_div or (spy_m50 is not None and spy_c < spy_m50):
+                p5_light = "yellow"
+            else:
+                p5_light = "green"
+
+        # ⑥ 波动与期限结构 VIX / VIX3M（按观测日同日交集匹配，防单序列滞后错配）+ 美元
+        vix_d, vix = _fred_prefix_pairs("VIXCLS", cutoff)
+        vxv_d, vxv = _fred_prefix_pairs("VXVCLS", cutoff)
+        dxy = _fred_prefix("DTWEXBGS", cutoff)
+        vix_now = vix[-1] if vix else None
+        vix_ratio = None
+        if vix_d and vxv_d:
+            vxv_map = dict(zip(vxv_d[-30:], vxv[-30:]))
+            for od, ov in zip(reversed(vix_d[-30:]), reversed(vix[-30:])):
+                m_vxv = vxv_map.get(od)
+                if m_vxv is not None and m_vxv > 0:
+                    vix_ratio = round(ov / m_vxv, 3)
+                    break
+        vix_inv = bool(vix_ratio is not None and vix_ratio > 1.0)
+        p6_light = "unavailable"
+        if vix_now is not None:
+            dxy_chg = ((dxy[-1] / dxy[-65]) - 1.0) * 100.0 if len(dxy) >= 65 and dxy[-65] > 0 else 0.0
+            if vix_inv or vix_now >= 25.0:
+                p6_light = "red"
+            elif (vix_ratio is not None and vix_ratio >= 0.95) or vix_now >= 20.0 or dxy_chg >= 5.0:
+                p6_light = "yellow"
+            else:
+                p6_light = "green"
+
+        # 跨资产全面流动性挤兑检测（股 + 金/币同跌且 VIX 飙升或倒挂）
+        _, _, _, gld_r5 = _bm_at("GLD.US", day_str)
+        _, _, _, ibit_r5 = _bm_at("IBIT.US", day_str)
+        crunch = bool(
+            spy_r5 is not None
+            and spy_r5 <= -3.0
+            and (vix_inv or (vix_now is not None and vix_now >= 26.0))
+            and (
+                (gld_r5 is not None and gld_r5 <= -1.5)
+                or (ibit_r5 is not None and ibit_r5 <= -6.0)
+            )
+        )
+
+        lights = [p1_light, p2_light, p3_light, p4_light, p5_light, p6_light]
+        avail_cnt = sum(1 for x in lights if x != "unavailable")
+        red_cnt = sum(1 for x in lights if x == "red")
+        green_cnt = sum(1 for x in lights if x == "green")
+
+        liq_lights = [x for x in (p1_light, p2_light, p3_light) if x != "unavailable"]
+        if len(liq_lights) < 2:
+            liq_axis = "unavailable"
+        else:
+            s_map = {"green": 1, "yellow": 0, "red": -1}
+            liq_axis = "tightening" if ("red" in liq_lights or sum(s_map[x] for x in liq_lights) < 0) else "easing"
+
+        if liq_axis == "easing" and trend_axis == "up":
+            q_code = "tailwind"
+        elif liq_axis == "tightening" and trend_axis == "up":
+            q_code = "divergence"
+        elif liq_axis == "easing" and trend_axis == "down":
+            q_code = "repair"
+        elif liq_axis == "tightening" and trend_axis == "down":
+            q_code = "headwind"
+        else:
+            q_code = "unavailable"
+
+        headwind = bool(red_cnt >= 4 or q_code == "headwind" or vix_inv or crunch)
+        if headwind:
+            mult = 0.70
+        elif red_cnt == 3 or q_code == "divergence" or narrow_div:
+            mult = 0.85
+        else:
+            mult = 1.0
+
+        rows_out.append(
+            {
+                "date": day_str,
+                "macro_available": avail_cnt >= 2,
+                "quadrant_code": q_code,
+                "red_count": red_cnt,
+                "green_count": green_cnt,
+                "vix_term_ratio": vix_ratio if vix_ratio is not None else np.nan,
+                "vix_term_inverted": vix_inv,
+                "sector_above_ma50_pct": sector_above_pct,
+                "sector_narrow_divergence": narrow_div,
+                "liquidity_crunch": crunch,
+                "macro_headwind_flag": headwind,
+                "macro_exposure_multiplier": mult,
+            }
+        )
+
+    return pd.DataFrame(rows_out, columns=cols)
