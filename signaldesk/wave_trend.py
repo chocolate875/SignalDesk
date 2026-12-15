@@ -563,7 +563,8 @@ def compute_wave_trend(frame: pd.DataFrame | None, summary: dict, market: Market
     # Dow Theory structure summary from recent confirmed swings.
     confirmed_h = [s for s in swings if s["kind"] == "H" and s["confirmed"]]
     confirmed_l = [s for s in swings if s["kind"] == "L" and s["confirmed"]]
-    recent_struct = [s["structure"] for s in swings[-4:] if s["structure"] in {"HH", "HL", "LH", "LL"}]
+    confirmed = [s for s in swings if s["confirmed"]]
+    recent_struct = [s["structure"] for s in confirmed[-4:] if s["structure"] in {"HH", "HL", "LH", "LL"}]
     hh_hl = sum(1 for code in recent_struct if code in {"HH", "HL"})
     lh_ll = sum(1 for code in recent_struct if code in {"LH", "LL"})
     dow_bias = 1 if hh_hl > lh_ll else (-1 if lh_ll > hh_hl else 0)

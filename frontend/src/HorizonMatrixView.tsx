@@ -1,0 +1,544 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  BookmarkPlus,
+  CandlestickChart as CandleIcon,
+  Grid2x2,
+  Loader2,
+  RefreshCw,
+} from "lucide-react";
+import type {
+  BacktestOverlayOptions,
+  CustomScriptConfig,
+  HorizonCell,
+  HorizonCellStatus,
+  HorizonMatrixRequestPayload,
+  HorizonMatrixResult,
+  HorizonWindowMode,
+  StrategyId,
+} from "./types";
+
+type ApiFn = <T = Record<string, unknown>>(
+  path: string,
+  init?: RequestInit & { timeoutMs?: number },
+) => Promise<T>;
+
+type Props = {
+  api: ApiFn;
+  symbols: string[];
+  strategyId: StrategyId;
+  strategyName: string;
+  strategyParams: Record<string, number | boolean>;
+  customScript: CustomScriptConfig | null;
+  overlays: BacktestOverlayOptions;
+  defaultCostBps: number;
+  startDate: string;
+  endDate: string;
+  onJumpReplay: (symbol: string, startDate: string, endDate: string) => void;
+  onPrefillDraft: (symbol: string, effectiveDate: string) => void;
+};
+
+const HORIZON_OPTIONS: { months: number; label: string }[] = [
+  { months: 3, label: "3 个月" },
+  { months: 6, label: "6 个月" },
+  { months: 12, label: "12 个月" },
+  { months: 24, label: "24 个月" },
+  { months: 36, label: "36 个月" },
+  { months: 60, label: "60 个月" },
+  { months: 120, label: "120 个月" },
+  { months: 0, label: "完整样本" },
+];
+
+const STATUS_META: Record<
+  HorizonCellStatus,
+  { code: string; label: string; symbol: string }
+> = {
+  dual_pass: { code: "j", label: "跑赢且回撤不增（双达标）", symbol: "★" },
+  beat_return_only: { code: "w", label: "只跑赢收益", symbol: "▲" },
+  lower_dd_only: { code: "d", label: "只降回撤", symbol: "◆" },
+  flat: { code: "e", label: "持平", symbol: "=" },
+  worse: { code: "l", label: "未改善", symbol: "▼" },
+  no_entry: { code: "n", label: "未入场（计入分母）", symbol: "—" },
+  missing: { code: "m", label: "数据不足（排除分母）", symbol: "缺" },
+};
+
+function fmtSigned(v: number | null | undefined, digits = 2): string {
+  if (v == null || !Number.isFinite(v)) return "—";
+  const prefix = v > 0 ? "+" : v < 0 ? "−" : "";
+  return `${prefix}${Math.abs(v).toFixed(digits)}`;
+}
+
+function shortMonth(ym: string): string {
+  return ym.length >= 7 ? `${ym.slice(2, 4)}.${ym.slice(5, 7)}` : ym;
+}
+
+function todayIso(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+export function HorizonMatrixView({
+  api,
+  symbols,
+  strategyId,
+  strategyName,
+  strategyParams,
+  customScript,
+  overlays,
+  defaultCostBps,
+  startDate,
+  endDate,
+  onJumpReplay,
+  onPrefillDraft,
+}: Props) {
+  const [horizonMonths, setHorizonMonths] = useState<number>(12);
+  const [windowMode, setWindowMode] = useState<HorizonWindowMode>("rolling");
+  const [costChoice, setCostChoice] = useState<"sync" | "10" | "25">("sync");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [matrix, setMatrix] = useState<HorizonMatrixResult | null>(null);
+  const [selectedCell, setSelectedCell] = useState<HorizonCell | null>(null);
+  const reqIdRef = useRef(0);
+
+  const activeCostBps =
+    costChoice === "10" ? 10 : costChoice === "25" ? 25 : defaultCostBps;
+
+  const configSig = useMemo(
+    () =>
+      JSON.stringify({
+        symbols,
+        strategyId,
+        strategyParams,
+        customScript: strategyId === "custom_script" ? customScript : null,
+        overlays,
+        horizonMonths,
+        windowMode,
+        activeCostBps,
+        startDate,
+        endDate,
+      }),
+    [
+      activeCostBps,
+      customScript,
+      endDate,
+      horizonMonths,
+      overlays,
+      startDate,
+      strategyId,
+      strategyParams,
+      symbols,
+      windowMode,
+    ],
+  );
+
+  const runMatrix = useCallback(async () => {
+    if (!symbols.length) {
+      setError("请先在左侧至少选择 1 只标的");
+      return;
+    }
+    const myId = ++reqIdRef.current;
+    setLoading(true);
+    setError("");
+    const payload: HorizonMatrixRequestPayload = {
+      symbols,
+      strategy_id: strategyId,
+      strategy_params: strategyParams,
+      custom_script: strategyId === "custom_script" ? customScript : null,
+      overlays,
+      horizon_months: horizonMonths,
+      window_mode: windowMode,
+      cost_bps: activeCostBps,
+      start_date: startDate || null,
+      end_date: endDate || null,
+      min_warmup_bars: 252,
+    };
+    try {
+      const res = await api<HorizonMatrixResult>("/backtest/horizons", {
+        method: "POST",
+        body: JSON.stringify(payload),
+        timeoutMs: 60000,
+      });
+      if (myId !== reqIdRef.current) return;
+      if (!res.available) {
+        setMatrix(null);
+        setSelectedCell(null);
+        setError(res.reason || "未能生成多起点回测矩阵，请检查历史日线长度或缩短评价期限");
+        return;
+      }
+      setMatrix(res);
+      // 默认选中首个非缺失格，若全缺失则选首格
+      const allCells = (res.rows ?? []).flatMap((r) => r.cells);
+      const firstValid =
+        allCells.find((c) => c.status !== "missing") ?? allCells[0] ?? null;
+      setSelectedCell(firstValid);
+    } catch (err) {
+      if (myId !== reqIdRef.current) return;
+      setError(err instanceof Error ? err.message : "多起点回测请求失败");
+    } finally {
+      if (myId === reqIdRef.current) {
+        setLoading(false);
+      }
+    }
+  }, [
+    activeCostBps,
+    api,
+    customScript,
+    endDate,
+    horizonMonths,
+    overlays,
+    startDate,
+    strategyId,
+    strategyParams,
+    symbols,
+    windowMode,
+  ]);
+
+  // 配置变更时自动刷新矩阵（复用后端本机缓存，切换期限毫秒响应）
+  useEffect(() => {
+    void runMatrix();
+  }, [configSig, runMatrix]);
+
+  const summary = matrix?.summary;
+  const rows = matrix?.rows ?? [];
+  const startMonths = matrix?.start_months ?? [];
+
+  return (
+    <section className="hm-root" aria-label="多起点多周期回测看板">
+      <div className="hm-header">
+        <div className="hm-title-wrap">
+          <div className="hm-title-row">
+            <Grid2x2 size={16} aria-hidden="true" />
+            <h3>多起点回测矩阵</h3>
+            <span className="hm-fixed-pill" title="切换评价期限时严格固定同一策略与参数，绝不重选参">
+              固定策略：{strategyName}
+            </span>
+            {matrix?.cached && <span className="hm-cache-pill">命中本地缓存</span>}
+          </div>
+          <p className="hm-subtitle">
+            回答「如果换一个月开始，这套规则还成立吗？」— 每格独立从 100% 现金起算、同标的同区间同成本对照买入持有。
+          </p>
+        </div>
+
+        <div className="hm-controls" aria-label="多起点回测控制栏">
+          <label className="hm-ctrl-field">
+            <span>评价期限</span>
+            <select
+              aria-label="选择评价期限"
+              value={horizonMonths}
+              disabled={loading}
+              onChange={(e) => setHorizonMonths(Number(e.target.value))}
+            >
+              {HORIZON_OPTIONS.map((opt) => (
+                <option key={opt.months} value={opt.months}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <div className="hm-mode-toggle" role="group" aria-label="窗口切分方式">
+            <button
+              type="button"
+              className={windowMode === "rolling" ? "active" : ""}
+              disabled={loading || horizonMonths === 0}
+              onClick={() => setWindowMode("rolling")}
+            >
+              逐月滚动
+            </button>
+            <button
+              type="button"
+              className={windowMode === "disjoint" ? "active" : ""}
+              disabled={loading || horizonMonths === 0}
+              onClick={() => setWindowMode("disjoint")}
+            >
+              不重叠
+            </button>
+          </div>
+
+          <label className="hm-ctrl-field">
+            <span>单边成本</span>
+            <select
+              aria-label="选择单边交易成本"
+              value={costChoice}
+              disabled={loading}
+              onChange={(e) => setCostChoice(e.target.value as "sync" | "10" | "25")}
+            >
+              <option value="sync">跟随配置 ({defaultCostBps} bp)</option>
+              <option value="10">10 bp（标准对照）</option>
+              <option value="25">25 bp（高成本压力）</option>
+            </select>
+          </label>
+
+          <button
+            type="button"
+            className="button secondary hm-refresh-btn"
+            disabled={loading}
+            onClick={() => void runMatrix()}
+          >
+            {loading ? (
+              <Loader2 size={14} className="spin" aria-hidden="true" />
+            ) : (
+              <RefreshCw size={14} aria-hidden="true" />
+            )}
+            <span>{loading ? "计算中…" : "重算"}</span>
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className="bt-warn-inline" role="status">
+          <AlertTriangle size={14} aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
+
+      {matrix?.data_notes && matrix.data_notes.length > 0 && (
+        <div className="bt-warn-inline" role="status">
+          {matrix.data_notes.join("；")}
+        </div>
+      )}
+
+      {loading && !matrix ? (
+        <div className="hm-loading-box">
+          <Loader2 size={22} className="spin" aria-hidden="true" />
+          <span>正在按月切分完整窗口并逐格独立模拟…</span>
+        </div>
+      ) : summary ? (
+        <>
+          {/* 汇总指标条 */}
+          <div className="hm-summary-strip" aria-label="多起点回测汇总指标">
+            <div className="hm-stat primary">
+              <span>双达标率</span>
+              <strong className="tabular">
+                {summary.dual_pass_rate_pct != null ? `${summary.dual_pass_rate_pct.toFixed(1)}%` : "—"}
+              </strong>
+              <small className="tabular">
+                {summary.dual_pass_count} / {summary.comparable_count} 可比窗口
+              </small>
+            </div>
+            <div className="hm-stat">
+              <span>收益差中位数</span>
+              <strong className="tabular">
+                {fmtSigned(summary.median_excess_pp, 2)} pp
+              </strong>
+              <small>相对同窗买入持有</small>
+            </div>
+            <div className="hm-stat">
+              <span>回撤改善中位数</span>
+              <strong className="tabular">
+                {fmtSigned(summary.median_dd_improvement_pp, 2)} pp
+              </strong>
+              <small>正值代表回撤更浅</small>
+            </div>
+            <div className="hm-stat">
+              <span>窗口入场率</span>
+              <strong className="tabular">
+                {summary.entry_rate_pct != null ? `${summary.entry_rate_pct.toFixed(1)}%` : "—"}
+              </strong>
+              <small className="tabular">未入场 {summary.no_entry_count} 格（计入分母）</small>
+            </div>
+            <div className="hm-stat">
+              <span>数据不足</span>
+              <strong className="tabular">{summary.missing_count} 格</strong>
+              <small>排除分母 · 绝不补零</small>
+            </div>
+          </div>
+
+          {/* 矩阵滚动容器（窄屏固定股票列，矩阵内部横向滚动） */}
+          <div
+            className="hm-scroll"
+            tabIndex={0}
+            aria-label="按标的和起始月份查看相对买入持有的累计收益差"
+          >
+            <table className="hm-table">
+              <thead>
+                <tr>
+                  <th className="hm-sticky-col" scope="col">
+                    标的 \ 起始月
+                  </th>
+                  {startMonths.map((ym) => (
+                    <th key={ym} scope="col" className="tabular">
+                      {shortMonth(ym)}
+                    </th>
+                  ))}
+                  <th scope="col" className="hm-tail-col">
+                    达标
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((row) => (
+                  <tr key={row.symbol}>
+                    <th className="hm-sticky-col" scope="row" title={`${row.symbol} ${row.name}`}>
+                      <span className="hm-sym" translate="no">
+                        {row.symbol.replace(/\.US$/, "")}
+                      </span>
+                      <span className="hm-sym-name">{row.name}</span>
+                    </th>
+                    {row.cells.map((cell) => {
+                      const meta = STATUS_META[cell.status];
+                      const isPressed =
+                        selectedCell?.symbol === cell.symbol &&
+                        selectedCell?.start_month === cell.start_month;
+                      const cellText =
+                        cell.status === "missing"
+                          ? "缺"
+                          : cell.status === "no_entry"
+                            ? "—"
+                            : fmtSigned(cell.excess_return_pp, 1);
+                      const ariaText =
+                        cell.status === "missing"
+                          ? `${cell.symbol} ${cell.start_month} 数据不足：${cell.missing_reason ?? ""}`
+                          : cell.status === "no_entry"
+                            ? `${cell.symbol} ${cell.start_month} 未入场，基准收益 ${fmtSigned(cell.hold_return_pct, 1)}%`
+                            : `${cell.symbol} ${cell.start_month} 超额 ${fmtSigned(cell.excess_return_pp, 1)} 个百分点，${meta.label}`;
+                      return (
+                        <td key={`${row.symbol}-${cell.start_month}`}>
+                          <button
+                            type="button"
+                            className={`hm-cell hm-c-${meta.code} tabular`}
+                            aria-pressed={isPressed}
+                            aria-label={ariaText}
+                            onClick={() => setSelectedCell(cell)}
+                            onFocus={() => setSelectedCell(cell)}
+                          >
+                            {cellText}
+                          </button>
+                        </td>
+                      );
+                    })}
+                    <td className="hm-tail-col tabular">
+                      {row.comparable_count > 0
+                        ? `${row.dual_pass_count}/${row.comparable_count}`
+                        : "—"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {/* 7 状态图例 */}
+          <div className="hm-legend" aria-label="矩阵色块图例">
+            {(
+              [
+                "dual_pass",
+                "beat_return_only",
+                "lower_dd_only",
+                "flat",
+                "worse",
+                "no_entry",
+                "missing",
+              ] as HorizonCellStatus[]
+            ).map((st) => (
+              <span className="hm-legend-item" key={st}>
+                <i className={`hm-swatch hm-c-${STATUS_META[st].code}`} aria-hidden="true" />
+                <span>{STATUS_META[st].label}</span>
+              </span>
+            ))}
+          </div>
+
+          {/* 选中单格详情与快捷操作 */}
+          {selectedCell && (
+            <div className="hm-inspector" aria-live="polite">
+              <div className="hm-insp-head">
+                <div className="hm-insp-title">
+                  <strong translate="no">{selectedCell.symbol}</strong>
+                  {selectedCell.start_date && selectedCell.end_date ? (
+                    <span className="tabular">
+                      {selectedCell.start_date} 至 {selectedCell.end_date}（
+                      {selectedCell.trading_days} 个交易日）
+                    </span>
+                  ) : (
+                    <span>起始月 {selectedCell.start_month}</span>
+                  )}
+                  <span
+                    className={`hm-status-pill hm-c-${STATUS_META[selectedCell.status].code}`}
+                  >
+                    {STATUS_META[selectedCell.status].label}
+                  </span>
+                </div>
+
+                {selectedCell.status !== "missing" &&
+                  selectedCell.start_date &&
+                  selectedCell.end_date && (
+                    <div className="hm-insp-actions">
+                      <button
+                        type="button"
+                        className="button secondary hm-act-btn"
+                        onClick={() =>
+                          onJumpReplay(
+                            selectedCell.symbol,
+                            selectedCell.start_date!,
+                            selectedCell.end_date!,
+                          )
+                        }
+                      >
+                        <CandleIcon size={14} aria-hidden="true" />
+                        <span>同窗 K 线复盘</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="button secondary hm-act-btn"
+                        title="用该标的预填模拟组合草稿，生效日起自今日起显式指定（绝不追认历史生效）"
+                        onClick={() => onPrefillDraft(selectedCell.symbol, todayIso())}
+                      >
+                        <BookmarkPlus size={14} aria-hidden="true" />
+                        <span>预填组合草稿</span>
+                      </button>
+                    </div>
+                  )}
+              </div>
+
+              {selectedCell.status === "missing" ? (
+                <p className="hm-insp-missing">
+                  不可比原因：{selectedCell.missing_reason || "数据不足"}
+                </p>
+              ) : (
+                <div className="hm-insp-metrics tabular">
+                  <div>
+                    <span>策略收益</span>
+                    <strong>{fmtSigned(selectedCell.strategy_return_pct, 2)}%</strong>
+                  </div>
+                  <div>
+                    <span>持有收益</span>
+                    <strong>{fmtSigned(selectedCell.hold_return_pct, 2)}%</strong>
+                  </div>
+                  <div>
+                    <span>收益差</span>
+                    <strong>{fmtSigned(selectedCell.excess_return_pp, 2)} pp</strong>
+                  </div>
+                  <div>
+                    <span>策略最大回撤</span>
+                    <strong>{fmtSigned(selectedCell.strategy_max_dd_pct, 2)}%</strong>
+                  </div>
+                  <div>
+                    <span>持有最大回撤</span>
+                    <strong>{fmtSigned(selectedCell.hold_max_dd_pct, 2)}%</strong>
+                  </div>
+                  <div>
+                    <span>平均在场 / 平仓</span>
+                    <strong>
+                      {selectedCell.avg_exposure_pct != null
+                        ? `${selectedCell.avg_exposure_pct.toFixed(1)}%`
+                        : "—"}{" "}
+                      · {selectedCell.closed_trades} 次
+                    </strong>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 严谨统计边界提示 */}
+          <p className="hm-footnote">
+            {matrix.overlapping_warning} 按 T 日收盘决策、T+1 开盘执行、期末收盘净值结算，现金不计息。
+          </p>
+        </>
+      ) : null}
+    </section>
+  );
+}

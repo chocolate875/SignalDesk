@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import calendar as pycal
 import math
 from dataclasses import dataclass
 from datetime import date
@@ -21,14 +22,25 @@ import pandas as pd
 
 from .factors import rolling_academic_panel
 from .forecast import rolling_price_levels
+from .history_sources import detect_unadjusted_split_gaps
 from .instruments import classify_instrument
 from .macro import MACRO_VINTAGE_NOTE, rolling_macro_regime
 from .markets import US, market_for, normalize_symbol
 from .models import (
     BacktestOverlayOptions,
     BacktestRequest,
+    CustomScriptConfig,
+    HorizonMatrixRequest,
     StrategyId,
     StrategyPortfolioItem,
+)
+from .strategy_dsl import (
+    SCRIPT_STARTER_EXAMPLES,
+    ScriptValidationError,
+    eval_scalar_boolean,
+    eval_vector_boolean,
+    precompute_pure_calls,
+    validate_script_bundle,
 )
 from .wave_trend import rolling_wave_trend_signals
 
@@ -179,6 +191,19 @@ STRATEGY_CATALOG: list[dict[str, Any]] = [
         },
         "robustness_param": "entry_window",
     },
+    {
+        "id": "custom_script",
+        "name": "自定义脚本 · 开放因子表达式策略",
+        "style": "自定义脚本",
+        "category": "custom",
+        "badges": ["全因子开放", "零eval安全AST", "严格因果"],
+        "buy_rule": "由用户自定义买入条件表达式控制（开放价格均线/趋势动量/波浪通道/点位筹码/学术因子/宏观大势）。",
+        "sell_rule": "由用户自定义卖出条件表达式控制（支持引用持仓天数、浮盈与滚动函数）。",
+        "stop_rule": "可选自定义止损条件表达式（触发标记为 X 止损退出，亦可叠加全局 ATR 移动止损）。",
+        "best_for": "自由组合平台全部已验证因子，零代码编译门槛快速验证自己的交易想法",
+        "default_params": {},
+        "robustness_param": None,
+    },
 ]
 
 STRATEGY_BY_ID: dict[str, dict[str, Any]] = {item["id"]: item for item in STRATEGY_CATALOG}
@@ -188,7 +213,7 @@ OVERLAY_SPECS: list[dict[str, str]] = [
         "key": "residual_mom_positive",
         "label": "残差动量 > 0 过滤",
         "group": "学术过滤",
-        "desc": "仅在扣除大盘 Beta 后的特质残差动量为正时允许新开仓。",
+        "desc": "仅在扣除大盘 Beta 后的特质残差动量有效且为正时允许新开仓（SPY 自身残差缺失时开关放行，脚本直接比较则返回 False）。",
     },
     {
         "key": "avoid_fip_jump",
@@ -312,12 +337,140 @@ def _safe_round(val: float | None, digits: int = 2) -> float | None:
     return round(float(val), digits)
 
 
+def _build_dsl_env(
+    prepared: PreparedSymbolData,
+    macro_by_date: dict[str, dict[str, Any]] | None,
+) -> dict[str, np.ndarray]:
+    """构建自定义脚本引擎的严格因果因子向量字典（点位/筹码列全部显式 shift(1) 防当日穿越）。"""
+    df = prepared.frame
+    dates = prepared.dates
+    n = len(df)
+
+    def _f(frame: pd.DataFrame | None, col: str) -> np.ndarray:
+        if frame is not None and col in frame.columns:
+            return pd.to_numeric(frame[col], errors="coerce").to_numpy(dtype=float)
+        return np.full(n, np.nan, dtype=float)
+
+    def _shift1(arr: np.ndarray) -> np.ndarray:
+        out = np.full(n, np.nan, dtype=float)
+        if n > 1:
+            out[1:] = arr[:-1]
+        return out
+
+    opens = _f(df, "open")
+    highs = _f(df, "high")
+    lows = _f(df, "low")
+    closes = _f(df, "close")
+    vols = _f(df, "volume")
+    atr14 = _f(df, "atr")
+    bb_upper = _f(df, "bb_upper")
+    bb_mid = _f(df, "bb_middle")
+    bb_lower = _f(df, "bb_lower")
+    with np.errstate(divide="ignore", invalid="ignore"):
+        atr_pct = np.where(closes > 1e-9, (atr14 / closes) * 100.0, np.nan)
+        bb_span = bb_upper - bb_lower
+        bb_pos = np.where(bb_span > 1e-9, (closes - bb_lower) / bb_span, np.nan)
+
+    wdf = prepared.wave
+    w_dir = wdf["trend_direction"].fillna("unavailable").to_numpy(dtype=object) if (wdf is not None and "trend_direction" in wdf.columns) else np.full(n, "unavailable", dtype=object)
+    w_avail = wdf["wave_available"].fillna(False).to_numpy(dtype=bool) if (wdf is not None and "wave_available" in wdf.columns) else np.zeros(n, dtype=bool)
+
+    ldf = prepared.levels
+    adf = prepared.academic
+
+    macro_avail = np.zeros(n, dtype=bool)
+    macro_red = np.full(n, np.nan, dtype=float)
+    macro_hw = np.full(n, np.nan, dtype=float)
+    macro_mult = np.full(n, np.nan, dtype=float)
+    if macro_by_date:
+        for i, d_s in enumerate(dates):
+            row = macro_by_date.get(d_s)
+            if row and row.get("macro_available"):
+                macro_avail[i] = True
+                macro_red[i] = float(row.get("red_count", 0))
+                macro_hw[i] = 1.0 if bool(row.get("macro_headwind_flag", False)) else 0.0
+                m_val = row.get("macro_exposure_multiplier", 1.0)
+                macro_mult[i] = float(m_val) if (m_val is not None and math.isfinite(float(m_val))) else np.nan
+
+    return {
+        # 1. 价格与均线
+        "open": opens,
+        "high": highs,
+        "low": lows,
+        "close": closes,
+        "volume": vols,
+        "ma20": _f(df, "ma20"),
+        "ma50": _f(df, "ma50"),
+        "ma200": _f(df, "ma200"),
+        "ema20": _f(df, "ema20"),
+        "ema50": _f(df, "ema50"),
+        "atr14": atr14,
+        "atr_pct": atr_pct,
+        # 2. 趋势动量
+        "score": _f(df, "score"),
+        "trend_score": _f(df, "trend"),
+        "momentum_score": _f(df, "momentum"),
+        "volume_score": _f(df, "volume_score"),
+        "rsi14": _f(df, "rsi"),
+        "macd": _f(df, "macd"),
+        "macd_signal": _f(df, "macd_signal"),
+        "macd_hist": _f(df, "macd_hist"),
+        "rvol": _f(df, "rvol"),
+        "bb_upper": bb_upper,
+        "bb_mid": bb_mid,
+        "bb_lower": bb_lower,
+        "bb_pos": bb_pos,
+        # 3. 波浪与 126 日通道
+        "wave_uptrend": w_avail & (w_dir == "uptrend"),
+        "wave_downtrend": w_avail & (w_dir == "downtrend"),
+        "channel_upper": _f(wdf, "channel_upper"),
+        "channel_mid": _f(wdf, "channel_mid"),
+        "channel_lower": _f(wdf, "channel_lower"),
+        "channel_pos_pct": _f(wdf, "channel_pos_pct"),
+        "channel_slope_20d": _f(wdf, "channel_slope_20d"),
+        "breakout_level": _shift1(_f(wdf, "breakout_level")),
+        "invalidation_level": _shift1(_f(wdf, "invalidation_level")),
+        "last_confirmed_low": _shift1(_f(wdf, "last_confirmed_low")),
+        # 4. 因果点位与筹码锚点（严格 T-1 shift(1)）
+        "buy_low": _shift1(_f(ldf, "buy_low")),
+        "buy_high": _shift1(_f(ldf, "buy_high")),
+        "sell_low": _shift1(_f(ldf, "sell_low")),
+        "sell_high": _shift1(_f(ldf, "sell_high")),
+        "stop_loss": _shift1(_f(ldf, "stop_loss")),
+        "entry_rr": _shift1(_f(ldf, "entry_risk_reward_ratio")),
+        "ideal_buy": _shift1(_f(ldf, "ideal_buy")),
+        "defense_level": _shift1(_f(ldf, "defense_level")),
+        "trailing_stop": _shift1(_f(ldf, "trailing_stop")),
+        "peak_60d": _shift1(_f(ldf, "peak_60d")),
+        "buy_discount_pct": _shift1(_f(ldf, "buy_discount_pct")),
+        # 5. 严格因果学术因子
+        "residual_mom_z": _f(adf, "residual_mom_z"),
+        "info_discreteness": _f(adf, "info_discreteness"),
+        "high_52w_ratio": _f(adf, "high_52w_ratio"),
+        "yz_hv10": _f(adf, "yang_zhang_hv10_pct"),
+        "yz_hv20": _f(adf, "yang_zhang_hv20_pct"),
+        "yz_hv60": _f(adf, "yang_zhang_hv60_pct"),
+        "vol_accel_ratio": _f(adf, "vol_accel_ratio"),
+        "max5_21d_pct": _f(adf, "max5_21d_pct"),
+        "overnight_20d_pct": _f(adf, "overnight_20d_pct"),
+        "intraday_20d_pct": _f(adf, "intraday_20d_pct"),
+        "skew_60d": _f(adf, "realized_skew_60d"),
+        "amihud_20d": _f(adf, "amihud_20d"),
+        # 6. 宏观（按发布时刻严格截断；缺失时为 NaN，严禁视作风险解除）
+        "macro_available": macro_avail,
+        "macro_red_count": macro_red,
+        "macro_headwind": macro_hw,
+        "macro_exposure_mult": macro_mult,
+    }
+
+
 def run_single_asset_strategy(
     prepared: PreparedSymbolData,
     strategy_id: StrategyId,
     *,
     cost_bps: float = 10.0,
     params: dict[str, Any] | None = None,
+    custom_script: CustomScriptConfig | None = None,
     overlays: BacktestOverlayOptions | None = None,
     macro_by_date: dict[str, dict[str, Any]] | None = None,
     start_date: str | None = None,
@@ -472,6 +625,42 @@ def run_single_asset_strategy(
     rsi_sell_th = _clamp_param("rsi_sell", 70.0, 50.0, 92.0)
     max_hold_days = int(_clamp_param("max_hold_days", 20.0, 3.0, 120.0))
 
+    # 若为自定义脚本策略，预先安全解析并向量化纯表达式（零 eval，零未来泄露）
+    dsl_env: dict[str, np.ndarray] | None = None
+    dsl_buy_vec: np.ndarray | None = None
+    dsl_sell_vec: np.ndarray | None = None
+    dsl_stop_vec: np.ndarray | None = None
+    dsl_sell_comp = None
+    dsl_stop_comp = None
+    dsl_sell_pre: dict[int, np.ndarray] = {}
+    dsl_stop_pre: dict[int, np.ndarray] = {}
+    if strategy_id == "custom_script":
+        script_cfg = custom_script or CustomScriptConfig(
+            buy_expr=SCRIPT_STARTER_EXAMPLES[0]["buy_expr"],
+            sell_expr=SCRIPT_STARTER_EXAMPLES[0]["sell_expr"],
+            stop_expr=SCRIPT_STARTER_EXAMPLES[0]["stop_expr"],
+        )
+        try:
+            validated = validate_script_bundle(
+                script_cfg.buy_expr, script_cfg.sell_expr, script_cfg.stop_expr
+            )
+        except ScriptValidationError as err:
+            return {"available": False, "reason": f"自定义脚本校验未通过：{err}"}
+        dsl_env = _build_dsl_env(prepared, macro_by_date)
+        comp = validated["compiled"]
+        dsl_buy_vec = eval_vector_boolean(comp["buy"], dsl_env, n)
+        if comp["sell"].uses_position_state:
+            dsl_sell_comp = comp["sell"]
+            dsl_sell_pre = precompute_pure_calls(dsl_sell_comp, dsl_env, n)
+        else:
+            dsl_sell_vec = eval_vector_boolean(comp["sell"], dsl_env, n)
+        if comp["stop"] is not None:
+            if comp["stop"].uses_position_state:
+                dsl_stop_comp = comp["stop"]
+                dsl_stop_pre = precompute_pure_calls(dsl_stop_comp, dsl_env, n)
+            else:
+                dsl_stop_vec = eval_vector_boolean(comp["stop"], dsl_env, n)
+
     for t in range(eval_start, eval_end + 1):
         # 1) 隔夜收益结算（t-1 收盘 -> t 开盘）
         if t == eval_start:
@@ -570,10 +759,12 @@ def run_single_asset_strategy(
             else np.nan
         )
 
-        # 读取宏观增强状态（严格当日已发布）
+        # 读取宏观增强状态（严格当日已发布；缺失时不视为顺风解除）
         m_row = macro_by_date.get(dates[t]) if macro_by_date else None
+        m_ok = bool(m_row and m_row.get("macro_available"))
         macro_headwind = bool(ov.macro_headwind_defense and m_row and m_row.get("macro_headwind_flag"))
-        macro_mult = float(m_row.get("macro_exposure_multiplier", 1.0)) if (ov.macro_headwind_defense and m_row) else 1.0
+        raw_mult = m_row.get("macro_exposure_multiplier", 1.0) if (ov.macro_headwind_defense and m_row and (m_ok or macro_headwind)) else 1.0
+        macro_mult = float(raw_mult) if (raw_mult is not None and math.isfinite(float(raw_mult))) else 1.0
 
         want_buy = False
         want_sell = False
@@ -742,6 +933,38 @@ def run_single_asset_strategy(
                 want_sell, sell_kind = True, "X"
                 sell_reason = f"跌破前 {exit_win} 日低点 {prev_low_exit[t]:.2f}（严格 shift(1)）"
 
+        elif strategy_id == "custom_script" and dsl_env is not None:
+            if not in_pos:
+                if dsl_buy_vec is not None and bool(dsl_buy_vec[t]):
+                    want_buy = True
+                    buy_reason = "自定义脚本买入条件触发"
+            else:
+                unreal_pct = ((c_t / entry_price - 1.0) * 100.0) if entry_price > 0 else float("nan")
+                pos_ctx: dict[str, float | bool] = {
+                    "in_position": True,
+                    "hold_days": float(hold_days),
+                    "entry_price": float(entry_price),
+                    "unrealized_pnl_pct": float(unreal_pct),
+                    "peak_close_prev": float(peak_close_prev) if peak_close_prev > 0 else float("nan"),
+                }
+                stop_hit = False
+                if dsl_stop_vec is not None:
+                    stop_hit = bool(dsl_stop_vec[t])
+                elif dsl_stop_comp is not None:
+                    stop_hit = eval_scalar_boolean(dsl_stop_comp, dsl_env, pos_ctx, t, dsl_stop_pre)
+                if stop_hit:
+                    want_sell, sell_kind = True, "X"
+                    sell_reason = "自定义脚本止损条件触发"
+                else:
+                    sell_hit = False
+                    if dsl_sell_vec is not None:
+                        sell_hit = bool(dsl_sell_vec[t])
+                    elif dsl_sell_comp is not None:
+                        sell_hit = eval_scalar_boolean(dsl_sell_comp, dsl_env, pos_ctx, t, dsl_sell_pre)
+                    if sell_hit:
+                        want_sell, sell_kind = True, "S"
+                        sell_reason = "自定义脚本卖出条件触发"
+
         # 5) 学术 + 宏观增强层（默认全关，严格仅使用 T 日已知状态）
         if in_pos and (not want_sell) and ov.atr_trailing_stop:
             if np.isfinite(trailing_stop_line) and c_t <= trailing_stop_line:
@@ -856,6 +1079,7 @@ def run_single_asset_strategy(
             "open_position": open_position,
         }
 
+    avg_exposure_pct = round(float(np.mean(sub_pos)) * 100.0, 1) if len(sub_pos) > 0 else 0.0
     return {
         "available": True,
         "symbol": prepared.symbol,
@@ -868,6 +1092,7 @@ def run_single_asset_strategy(
         "cost_drag": sub_cd,
         "trades": trades,
         "open_position": open_position,
+        "avg_exposure_pct": avg_exposure_pct,
         "replay": replay_payload,
     }
 
@@ -1476,6 +1701,7 @@ def _run_portfolio_pass(
     rebalance: str,
     cost_bps: float,
     strategy_params: dict[str, Any],
+    custom_script: CustomScriptConfig | None = None,
     overlays: BacktestOverlayOptions,
     macro_by_date: dict[str, dict[str, Any]] | None,
     start_date: str | None,
@@ -1495,6 +1721,7 @@ def _run_portfolio_pass(
             sid,
             cost_bps=cost_bps,
             params=strategy_params,
+            custom_script=custom_script,
             overlays=overlays,
             macro_by_date=macro_by_date,
             start_date=start_date,
@@ -1542,7 +1769,29 @@ def run_backtest(
         return {"available": False, "reason": "请至少选择 1 只标的后再运行回测"}
 
     ov = request.overlays
-    need_academic = any(
+    uses_custom_script = request.strategy_id == "custom_script" or any(
+        (it.strategy_id == "custom_script") for it in norm_items
+    )
+    script_needs = {"wave": False, "levels": False, "academic": False, "macro": False}
+    if uses_custom_script:
+        if request.custom_script is None or not request.custom_script.buy_expr.strip():
+            return {"available": False, "reason": "自定义脚本策略需要填写买入条件与卖出条件表达式"}
+        try:
+            v_info = validate_script_bundle(
+                request.custom_script.buy_expr,
+                request.custom_script.sell_expr,
+                request.custom_script.stop_expr,
+            )
+        except ScriptValidationError as err:
+            return {"available": False, "reason": f"自定义脚本校验未通过：{err}"}
+        script_needs = {
+            "wave": bool(v_info["needs_wave"]),
+            "levels": bool(v_info["needs_levels"]),
+            "academic": bool(v_info["needs_academic"]),
+            "macro": bool(v_info["needs_macro"]),
+        }
+
+    need_academic = script_needs["academic"] or any(
         (
             ov.residual_mom_positive,
             ov.avoid_fip_jump,
@@ -1567,8 +1816,16 @@ def run_backtest(
         if f is None:
             f = bm_frames.get(it.symbol)
         leg_sid = it.strategy_id or request.strategy_id
-        leg_need_levels = (leg_sid == "level_band") or (it.symbol == replay_sym)
-        leg_need_wave = leg_need_levels or (leg_sid in {"wave_pullback", "wave_breakout"})
+        leg_need_levels = (
+            (leg_sid == "level_band")
+            or (it.symbol == replay_sym)
+            or (leg_sid == "custom_script" and script_needs["levels"])
+        )
+        leg_need_wave = (
+            leg_need_levels
+            or (leg_sid in {"wave_pullback", "wave_breakout"})
+            or (leg_sid == "custom_script" and script_needs["wave"])
+        )
         prep = prepare_symbol_data(
             it.symbol,
             f,
@@ -1588,9 +1845,9 @@ def run_backtest(
             "reason": f"未能获取到足够的历史前复权日线（{', '.join(missing_symbols)}），请检查标的或稍后重试",
         }
 
-    # 仅在开启宏观避险时计算严格按发布时刻截断的因果宏观表
+    # 仅在开启宏观避险或自定义脚本引用宏观因子时计算严格按发布时刻截断的因果宏观表
     macro_by_date: dict[str, dict[str, Any]] | None = None
-    if ov.macro_headwind_defense:
+    if ov.macro_headwind_defense or script_needs["macro"]:
         all_dates = sorted({d for prep in prepared_map.values() for d in prep.dates})
         m_df = rolling_macro_regime(fred_bundle, bm_frames, all_dates)
         macro_by_date = {
@@ -1616,6 +1873,7 @@ def run_backtest(
         rebalance=request.rebalance,
         cost_bps=request.cost_bps,
         strategy_params=request.strategy_params,
+        custom_script=request.custom_script,
         overlays=ov,
         macro_by_date=macro_by_date,
         start_date=request.start_date,
@@ -1703,8 +1961,9 @@ def run_backtest(
             rebalance=request.rebalance,
             cost_bps=request.cost_bps,
             strategy_params=request.strategy_params,
+            custom_script=request.custom_script,
             overlays=BacktestOverlayOptions(),
-            macro_by_date=None,
+            macro_by_date=macro_by_date if script_needs["macro"] else None,
             start_date=dates[0],
             end_date=dates[-1],
             replay_symbol=None,
@@ -1726,8 +1985,9 @@ def run_backtest(
                     rebalance=request.rebalance,
                     cost_bps=request.cost_bps,
                     strategy_params=request.strategy_params,
+                    custom_script=request.custom_script,
                     overlays=single_ov,
-                    macro_by_date=macro_by_date if key == "macro_headwind_defense" else None,
+                    macro_by_date=macro_by_date if (key == "macro_headwind_defense" or script_needs["macro"]) else None,
                     start_date=dates[0],
                     end_date=dates[-1],
                     replay_symbol=None,
@@ -1836,6 +2096,49 @@ def run_backtest(
             pass
     date_adjusted_note = "；".join(date_notes) if date_notes else None
 
+    data_notes: list[str] = []
+    # 1) 未复权拆股断点提醒
+    for sym, prep in prepared_map.items():
+        gaps = detect_unadjusted_split_gaps(prep.frame, market=market_for(sym))
+        if gaps:
+            data_notes.append(
+                f"{sym} 历史日线在 {gaps[-1]['date']} 存在疑似未复权拆股断点（比例 {gaps[-1]['open_ratio']:.2f}），建议在设置中刷新干净复权源"
+            )
+    # 2) SPY 自身残差动量缺失差异说明
+    script_refs = set()
+    if request.strategy_id == "custom_script" and request.custom_script is not None:
+        try:
+            script_refs = set(
+                validate_script_bundle(
+                    request.custom_script.buy_expr,
+                    request.custom_script.sell_expr,
+                    request.custom_script.stop_expr,
+                )["referenced_factors"]
+            )
+        except ScriptValidationError:
+            script_refs = set()
+    if "SPY.US" in prepared_map and (ov.residual_mom_positive or "residual_mom_z" in script_refs):
+        data_notes.append(
+            "SPY.US 相对自身无特质残差动量（residual_mom_z 恒为缺失）：脚本中直接比较不会触发，增强开关「残差动量 > 0」在缺值时放行"
+        )
+    # 3) 宏观数据缺失显式提示（绝不把未知当成风险解除）
+    if (ov.macro_headwind_defense or script_needs["macro"]) and macro_by_date is not None:
+        unavail_days = sum(1 for d_s in dates if not (macro_by_date.get(d_s) or {}).get("macro_available"))
+        if unavail_days > 0:
+            data_notes.append(
+                f"宏观数据在 {unavail_days}/{len(dates)} 个交易日缺失，缺失日不视为风险解除（脚本 macro_headwind/red_count 均按 NaN 处理）"
+            )
+    # 4) 稀疏成交样本量提示
+    avg_exposure_pct = round(max(0.0, 100.0 - float(port["cash_reserve_pct"])), 1)
+    sparse_signal = bool(
+        request.strategy_id != "buy_and_hold"
+        and (trade_stats["trade_count"] <= 3 or avg_exposure_pct < 10.0)
+    )
+    if sparse_signal:
+        data_notes.append(
+            f"当前策略信号偏稀少（已平仓 {trade_stats['trade_count']} 次 · 平均在场 {avg_exposure_pct:.1f}%），回撤偏低可能源于长时间空仓，请结合多起点回测审慎评估"
+        )
+
     return {
         "available": True,
         "version": BACKTEST_VERSION,
@@ -1854,10 +2157,13 @@ def run_backtest(
         "requested_start_date": request.start_date,
         "requested_end_date": request.end_date,
         "date_adjusted_note": date_adjusted_note,
+        "data_notes": data_notes,
+        "sparse_signal": sparse_signal,
         "trading_days": len(dates),
         "missing_symbols": missing_symbols,
         "items": items_summary,
         "cash_reserve_pct": port["cash_reserve_pct"],
+        "avg_exposure_pct": avg_exposure_pct,
         "overlays_enabled": [spec["label"] for spec in OVERLAY_SPECS if getattr(ov, spec["key"], False)],
         "headline": {
             "total_return_pct": metrics["total_return_pct"],
@@ -1872,6 +2178,7 @@ def run_backtest(
             "win_rate_pct": trade_stats["win_rate_pct"],
             "payoff_ratio": trade_stats["payoff_ratio"],
             "avg_hold_days": trade_stats["avg_hold_days"],
+            "avg_exposure_pct": avg_exposure_pct,
             "split_status": split_diag["status"],
             "split_label": split_diag["label"],
             "split_tone": split_diag["tone"],
@@ -1890,7 +2197,7 @@ def run_backtest(
         "trades": port["trades"][-120:],
         "open_positions": port["open_positions"],
         "replay": replay,
-        "macro_vintage_note": MACRO_VINTAGE_NOTE if ov.macro_headwind_defense else "",
+        "macro_vintage_note": MACRO_VINTAGE_NOTE if (ov.macro_headwind_defense or script_needs["macro"]) else "",
         "disclaimer": BACKTEST_DISCLAIMER,
     }
 
@@ -1966,4 +2273,575 @@ def compare_backtests(
         "end_date": common_dates[-1],
         "trading_days": len(common_dates),
         "series": series_list,
+    }
+
+
+def _median_or_none(vals: list[float]) -> float | None:
+    clean = sorted(v for v in vals if math.isfinite(v))
+    if not clean:
+        return None
+    m = len(clean)
+    return round((clean[m // 2] + clean[(m - 1) // 2]) / 2.0, 2)
+
+
+def _classify_horizon_cell(active: bool, excess_pp: float, dd_imp_pp: float) -> tuple[str, bool]:
+    """将单格结果归类为 6 种有效状态（另有 missing 缺失态）：
+    dual_pass / beat_return_only / lower_dd_only / flat / worse / no_entry。
+    """
+    if not active:
+        return "no_entry", False
+    dual_pass = excess_pp > 1e-7 and dd_imp_pp >= -1e-7
+    if dual_pass:
+        return "dual_pass", True
+    if excess_pp > 1e-7:
+        return "beat_return_only", False
+    if dd_imp_pp > 1e-7:
+        return "lower_dd_only", False
+    if abs(excess_pp) <= 1e-7 and abs(dd_imp_pp) <= 1e-7:
+        return "flat", False
+    return "worse", False
+
+
+def _find_large_date_gaps(dates: list[str], max_calendar_days: int = 18) -> list[tuple[str, str]]:
+    """检测相邻交易日之间超过阈值的异常数据断档（节假日/春节休市通常 <= 12 天）。"""
+    gaps: list[tuple[str, str]] = []
+    prev_d: date | None = None
+    prev_s = ""
+    for d_s in dates:
+        try:
+            cur_d = date.fromisoformat(d_s[:10])
+        except ValueError:
+            continue
+        if prev_d is not None and (cur_d - prev_d).days > max_calendar_days:
+            gaps.append((prev_s, d_s))
+        prev_d, prev_s = cur_d, d_s
+    return gaps
+
+
+def _build_horizon_windows(
+    dates: list[str],
+    *,
+    horizon_months: int,
+    window_mode: str,
+    start_date: str | None,
+    end_date: str | None,
+    min_warmup_bars: int,
+) -> tuple[list[tuple[int, int, int, str]], str | None]:
+    """构造完整月度窗口列表 `(offset, start_idx, end_idx_exclusive, start_month)`。"""
+    n = len(dates)
+    if n < 6:
+        return [], "有效日线不足 6 根"
+
+    idx_start = 0
+    if start_date:
+        for i, d_s in enumerate(dates):
+            if d_s >= start_date:
+                idx_start = i
+                break
+        else:
+            return [], f"历史数据早于起点 {start_date}"
+    else:
+        # 自动定位首个满足 min_warmup_bars 的完整起始月首日
+        if n <= min_warmup_bars + 5:
+            return [], f"可用日线仅 {n} 根，不足预热要求（需 > {min_warmup_bars} 根）"
+        first_ok_m = dates[min_warmup_bars][:7]
+        # 若 min_warmup_bars 落在月中，则顺延至下月首日；若恰好落在月初（前一日为上月），则取本月首日
+        if min_warmup_bars > 0 and dates[min_warmup_bars - 1][:7] == first_ok_m:
+            found = False
+            for i in range(min_warmup_bars, n):
+                if dates[i][:7] != first_ok_m:
+                    idx_start = i
+                    found = True
+                    break
+            if not found:
+                return [], f"满足 {min_warmup_bars} 根预热后剩余完整月份不足"
+        else:
+            idx_start = min_warmup_bars
+
+    idx_end = n - 1
+    if end_date:
+        for i in range(n - 1, -1, -1):
+            if dates[i] <= end_date:
+                idx_end = i
+                break
+        else:
+            return [], f"历史数据晚于终点 {end_date}"
+
+    if idx_end - idx_start < 5:
+        return [], "研究区间内有效交易日不足 6 天"
+
+    # 若评价期限 > 0 且末月尚未接近月末（距月底 > 4 天），剔除不完整尾月，严格只显示完整窗口
+    if horizon_months > 0:
+        try:
+            d_last = date.fromisoformat(dates[idx_end][:10])
+            last_dom = pycal.monthrange(d_last.year, d_last.month)[1]
+            if (last_dom - d_last.day) > 4:
+                trailing_m = dates[idx_end][:7]
+                while idx_end >= idx_start and dates[idx_end][:7] == trailing_m:
+                    idx_end -= 1
+        except ValueError:
+            pass
+        if idx_end - idx_start < 5:
+            return [], "剔除未完结当月后无完整评价窗口"
+
+    # 切分每个完整自然月的起始下标
+    edges: list[int] = [idx_start]
+    prev_m = dates[idx_start][:7]
+    for i in range(idx_start + 1, idx_end + 1):
+        m_cur = dates[i][:7]
+        if m_cur != prev_m:
+            edges.append(i)
+            prev_m = m_cur
+    edges.append(idx_end + 1)
+
+    if horizon_months == 0:
+        return [(0, edges[0], edges[-1], dates[edges[0]][:7])], None
+
+    num_months = len(edges) - 1
+    if num_months < horizon_months:
+        return [], f"完整月数仅 {num_months} 个月，不足 {horizon_months} 个月评价窗口"
+
+    step = horizon_months if window_mode == "disjoint" else 1
+    jobs: list[tuple[int, int, int, str]] = []
+    for off in range(0, num_months - horizon_months + 1, step):
+        a = edges[off]
+        b = edges[off + horizon_months]
+        jobs.append((off, a, b, dates[a][:7]))
+    return jobs, None
+
+
+def run_horizon_matrix(
+    request: HorizonMatrixRequest,
+    frames_by_symbol: dict[str, pd.DataFrame],
+    *,
+    benchmark_frames: dict[str, pd.DataFrame] | None = None,
+    fred_bundle: dict | None = None,
+    names_by_symbol: dict[str, str] | None = None,
+    prepared_override: dict[str, PreparedSymbolData] | None = None,
+) -> dict[str, Any]:
+    """多起点、多时间尺度回测矩阵引擎（严格单格独立从现金起算、同标的同区间同成本基准对照）。
+
+    核心铁律：
+    - 一次固定一套策略和一组参数，切换评价期限绝不重选参数；
+    - 每格以该月第一个交易日收盘作为首次决策点、次日开盘执行（基准亦次日开盘买入），
+      仅借用窗口前历史预热指标，绝不继承前序持仓、成本、峰值或待执行指令，期末按收盘净值结算；
+    - 未入场窗口计入可比窗口分母但不算双达标；预热不足、未复权拆股断点或数据断档标为 missing 并注明原因，绝不补零；
+    - 严禁将各格最优策略拼接成单一收益曲线。
+    """
+    bm_frames = benchmark_frames or {}
+    names = names_by_symbol or {}
+    ov = request.overlays or BacktestOverlayOptions()
+    strat_meta = STRATEGY_BY_ID.get(request.strategy_id, {})
+
+    symbols: list[str] = []
+    seen: set[str] = set()
+    for raw_sym in request.symbols:
+        sym = normalize_symbol(raw_sym)
+        if sym and sym not in seen:
+            seen.add(sym)
+            symbols.append(sym)
+    if not symbols:
+        return {"available": False, "reason": "请至少选择 1 只标的进行多起点回测"}
+
+    script_cfg = request.custom_script
+    script_validated: dict[str, Any] | None = None
+    script_needs = {"wave": False, "levels": False, "academic": False, "macro": False}
+    if request.strategy_id == "custom_script":
+        if script_cfg is None:
+            script_cfg = CustomScriptConfig(
+                buy_expr=SCRIPT_STARTER_EXAMPLES[0]["buy_expr"],
+                sell_expr=SCRIPT_STARTER_EXAMPLES[0]["sell_expr"],
+                stop_expr=SCRIPT_STARTER_EXAMPLES[0]["stop_expr"],
+            )
+        try:
+            script_validated = validate_script_bundle(
+                script_cfg.buy_expr, script_cfg.sell_expr, script_cfg.stop_expr
+            )
+        except ScriptValidationError as err:
+            return {"available": False, "reason": f"自定义脚本校验未通过：{err}"}
+        script_needs = {
+            "wave": bool(script_validated["needs_wave"]),
+            "levels": bool(script_validated["needs_levels"]),
+            "academic": bool(script_validated["needs_academic"]),
+            "macro": bool(script_validated["needs_macro"]),
+        }
+
+    need_academic = script_needs["academic"] or any(
+        (
+            ov.residual_mom_positive,
+            ov.avoid_fip_jump,
+            ov.avoid_max5_lottery,
+            ov.avoid_tug_of_war,
+            ov.vol_target_sizing,
+        )
+    )
+    need_levels = (request.strategy_id == "level_band") or (
+        request.strategy_id == "custom_script" and script_needs["levels"]
+    )
+    need_wave = (
+        need_levels
+        or (request.strategy_id in {"wave_pullback", "wave_breakout"})
+        or (request.strategy_id == "custom_script" and script_needs["wave"])
+    )
+    spy_frame = bm_frames.get("SPY.US") if "SPY.US" in bm_frames else frames_by_symbol.get("SPY.US")
+
+    prepared_map: dict[str, PreparedSymbolData] = {}
+    symbol_errors: dict[str, str] = {}
+    for sym in symbols:
+        if prepared_override and sym in prepared_override:
+            prepared_map[sym] = prepared_override[sym]
+            continue
+        f = frames_by_symbol.get(sym)
+        if f is None:
+            f = bm_frames.get(sym)
+        prep = prepare_symbol_data(
+            sym,
+            f,
+            spy_frame=spy_frame,
+            need_wave=need_wave,
+            need_levels=need_levels,
+            need_academic=need_academic,
+        )
+        if prep is None:
+            symbol_errors[sym] = "缺少足够前复权日线（需 ≥ 30 根）"
+        else:
+            prepared_map[sym] = prep
+
+    if not prepared_map:
+        return {"available": False, "reason": "所选标的均缺少足够的历史前复权日线"}
+
+    macro_by_date: dict[str, dict[str, Any]] | None = None
+    if ov.macro_headwind_defense or script_needs["macro"]:
+        all_dates = sorted({d for p in prepared_map.values() for d in p.dates})
+        m_df = rolling_macro_regime(fred_bundle, bm_frames, all_dates)
+        macro_by_date = {
+            str(row["date"]): {
+                "macro_available": bool(row["macro_available"]),
+                "quadrant_code": str(row["quadrant_code"]),
+                "red_count": int(row["red_count"]),
+                "macro_headwind_flag": bool(row["macro_headwind_flag"]),
+                "macro_exposure_multiplier": float(row["macro_exposure_multiplier"]),
+            }
+            for _, row in m_df.iterrows()
+        }
+
+    # 是否可走严格等价的快速向量化通道（无持仓状态、无止损式、无增强开关的纯布尔脚本）
+    fast_dsl = bool(
+        request.strategy_id == "custom_script"
+        and script_validated is not None
+        and not ov.any_enabled()
+        and not script_validated["compiled"]["sell"].uses_position_state
+        and script_validated["compiled"]["stop"] is None
+    )
+    cost_rate = max(0.0, float(request.cost_bps)) / 10000.0
+
+    cells_by_sym: dict[str, dict[str, dict[str, Any]]] = {sym: {} for sym in symbols}
+    all_months_set: set[str] = set()
+    data_notes: list[str] = []
+
+    if "SPY.US" in prepared_map and (
+        ov.residual_mom_positive
+        or (script_validated is not None and "residual_mom_z" in script_validated["referenced_factors"])
+    ):
+        data_notes.append(
+            "SPY.US 对自身无残差动量（residual_mom_z 缺失）：脚本直接比较不会触发，残差过滤开关在缺值时放行"
+        )
+
+    for sym in symbols:
+        prep = prepared_map.get(sym)
+        if prep is None:
+            continue
+        dates = prep.dates
+        jobs, err_reason = _build_horizon_windows(
+            dates,
+            horizon_months=request.horizon_months,
+            window_mode=request.window_mode,
+            start_date=request.start_date,
+            end_date=request.end_date,
+            min_warmup_bars=request.min_warmup_bars,
+        )
+        if err_reason or not jobs:
+            symbol_errors[sym] = err_reason or "无完整评价窗口"
+            continue
+
+        split_gaps = detect_unadjusted_split_gaps(prep.frame, market=market_for(sym))
+        split_dates = [g["date"] for g in split_gaps]
+        if split_dates:
+            data_notes.append(f"{sym} 存在未复权拆股断点（{', '.join(split_dates[:2])}），受影响窗口已标为数据不足")
+        date_gaps = _find_large_date_gaps(dates)
+
+        if fast_dsl and script_validated is not None:
+            env = _build_dsl_env(prep, macro_by_date)
+            n_tot = len(dates)
+            buy_vec = eval_vector_boolean(script_validated["compiled"]["buy"], env, n_tot)
+            sell_vec = eval_vector_boolean(script_validated["compiled"]["sell"], env, n_tot)
+            closes = prep.frame["close"].to_numpy(dtype=float)
+            opens = prep.frame["open"].to_numpy(dtype=float)
+        else:
+            buy_vec = sell_vec = closes = opens = None
+
+        for off, a, b, start_m in jobs:
+            all_months_set.add(start_m)
+            s_d = dates[a]
+            e_d = dates[b - 1]
+            # 1) 预热与数据完整性严格校验（绝不补零）
+            miss_reason: str | None = None
+            if a < request.min_warmup_bars:
+                miss_reason = f"预热不足（起点前仅 {a} 根，需 ≥ {request.min_warmup_bars} 根连续日线）"
+            elif b - a < 6:
+                miss_reason = "窗口内有效交易日不足 6 天"
+            else:
+                hit_split = next((sd for sd in split_dates if s_d < sd <= e_d), None)
+                if hit_split:
+                    miss_reason = f"区间内检测到未复权拆股断点（{hit_split}）"
+                else:
+                    hit_gap = next(((g0, g1) for g0, g1 in date_gaps if s_d <= g0 and g1 <= e_d), None)
+                    if hit_gap:
+                        miss_reason = f"区间内存在数据断档（{hit_gap[0]} → {hit_gap[1]}）"
+
+            if miss_reason is not None:
+                cells_by_sym[sym][start_m] = {
+                    "symbol": sym,
+                    "start_month": start_m,
+                    "start_date": s_d,
+                    "end_date": e_d,
+                    "trading_days": b - a,
+                    "status": "missing",
+                    "missing_reason": miss_reason,
+                    "active": False,
+                    "dual_pass": False,
+                    "strategy_return_pct": None,
+                    "hold_return_pct": None,
+                    "excess_return_pp": None,
+                    "strategy_max_dd_pct": None,
+                    "hold_max_dd_pct": None,
+                    "dd_improvement_pp": None,
+                    "avg_exposure_pct": None,
+                    "closed_trades": 0,
+                }
+                continue
+
+            # 2) 单格完全独立模拟（与 run_single_asset_strategy 逐日等价）
+            if fast_dsl and buy_vec is not None and sell_vec is not None and closes is not None and opens is not None:
+                win_len = b - a
+                pos = np.zeros(win_len, dtype=bool)
+                for i_t in range(a + 1, b):
+                    pos[i_t - a] = (not sell_vec[i_t - 1]) if pos[i_t - a - 1] else bool(buy_vec[i_t - 1])
+                prev_pos = np.r_[False, pos[:-1]]
+                trades_mask = pos != prev_pos
+                closed_cnt = int((prev_pos & ~pos).sum())
+                c_slice = closes[a:b]
+                o_slice = opens[a:b]
+                ret = np.where(prev_pos, o_slice / np.roll(c_slice, 1), 1.0) * np.where(pos, c_slice / o_slice, 1.0)
+                eq = np.cumprod(ret * (1.0 - cost_rate * trades_mask))
+                hold = c_slice / o_slice[1] * (1.0 - cost_rate)
+                hold[0] = 1.0
+                strat_ret = float((eq[-1] - 1.0) * 100.0)
+                hold_ret = float((hold[-1] - 1.0) * 100.0)
+                strat_dd = float(np.min(eq / np.maximum.accumulate(eq) - 1.0) * 100.0)
+                hold_dd = float(np.min(hold / np.maximum.accumulate(hold) - 1.0) * 100.0)
+                avg_exp = float(np.mean(pos) * 100.0)
+                active = bool(pos.any())
+            else:
+                res_s = run_single_asset_strategy(
+                    prep,
+                    request.strategy_id,
+                    cost_bps=request.cost_bps,
+                    params=request.strategy_params,
+                    custom_script=script_cfg,
+                    overlays=ov,
+                    macro_by_date=macro_by_date,
+                    start_date=s_d,
+                    end_date=e_d,
+                    include_replay=False,
+                )
+                res_b = run_single_asset_strategy(
+                    prep,
+                    "buy_and_hold",
+                    cost_bps=request.cost_bps,
+                    start_date=s_d,
+                    end_date=e_d,
+                    include_replay=False,
+                )
+                if not res_s.get("available") or not res_b.get("available"):
+                    cells_by_sym[sym][start_m] = {
+                        "symbol": sym,
+                        "start_month": start_m,
+                        "start_date": s_d,
+                        "end_date": e_d,
+                        "trading_days": b - a,
+                        "status": "missing",
+                        "missing_reason": str(res_s.get("reason") or res_b.get("reason") or "单窗模拟失败"),
+                        "active": False,
+                        "dual_pass": False,
+                        "strategy_return_pct": None,
+                        "hold_return_pct": None,
+                        "excess_return_pp": None,
+                        "strategy_max_dd_pct": None,
+                        "hold_max_dd_pct": None,
+                        "dd_improvement_pp": None,
+                        "avg_exposure_pct": None,
+                        "closed_trades": 0,
+                    }
+                    continue
+                eq = np.asarray(res_s["equity"], dtype=float)
+                hold = np.asarray(res_b["equity"], dtype=float)
+                pos_arr = np.asarray(res_s["positions"], dtype=float)
+                strat_ret = float((eq[-1] - 1.0) * 100.0)
+                hold_ret = float((hold[-1] - 1.0) * 100.0)
+                strat_dd = float(np.min(eq / np.maximum.accumulate(eq) - 1.0) * 100.0)
+                hold_dd = float(np.min(hold / np.maximum.accumulate(hold) - 1.0) * 100.0)
+                avg_exp = float(np.mean(pos_arr) * 100.0)
+                active = bool(np.any(pos_arr > 1e-6))
+                closed_cnt = len(res_s["trades"])
+
+            excess_pp = strat_ret - hold_ret
+            dd_imp_pp = strat_dd - hold_dd
+            status, dual_pass = _classify_horizon_cell(active, excess_pp, dd_imp_pp)
+            cells_by_sym[sym][start_m] = {
+                "symbol": sym,
+                "start_month": start_m,
+                "start_date": s_d,
+                "end_date": e_d,
+                "trading_days": b - a,
+                "status": status,
+                "missing_reason": None,
+                "active": active,
+                "dual_pass": dual_pass,
+                "strategy_return_pct": round(strat_ret, 2),
+                "hold_return_pct": round(hold_ret, 2),
+                "excess_return_pp": round(excess_pp, 2),
+                "strategy_max_dd_pct": round(strat_dd, 2),
+                "hold_max_dd_pct": round(hold_dd, 2),
+                "dd_improvement_pp": round(dd_imp_pp, 2),
+                "avg_exposure_pct": round(avg_exp, 1),
+                "closed_trades": closed_cnt,
+            }
+
+    start_months = sorted(all_months_set)
+    if not start_months:
+        first_err = next(iter(symbol_errors.values()), "所选标的均无满足条件的完整评价窗口")
+        return {
+            "available": False,
+            "reason": f"未能生成完整多起点窗口：{first_err}",
+            "symbol_errors": symbol_errors,
+        }
+
+    # 汇总矩阵行（对缺失的 (symbol, start_month) 格显式标记 missing 与原因，绝不补零）
+    rows_out: list[dict[str, Any]] = []
+    comp_excess: list[float] = []
+    comp_dd_imp: list[float] = []
+    comp_exp: list[float] = []
+    comparable_count = 0
+    missing_count = 0
+    dual_pass_count = 0
+    beat_return_count = 0
+    active_count = 0
+    no_entry_count = 0
+
+    for sym in symbols:
+        sym_cells_map = cells_by_sym[sym]
+        row_cells: list[dict[str, Any]] = []
+        row_dual = 0
+        row_comp = 0
+        for m_col in start_months:
+            cell = sym_cells_map.get(m_col)
+            if cell is None:
+                cell = {
+                    "symbol": sym,
+                    "start_month": m_col,
+                    "start_date": None,
+                    "end_date": None,
+                    "trading_days": 0,
+                    "status": "missing",
+                    "missing_reason": symbol_errors.get(sym) or "该起始月历史未覆盖或预热不足",
+                    "active": False,
+                    "dual_pass": False,
+                    "strategy_return_pct": None,
+                    "hold_return_pct": None,
+                    "excess_return_pp": None,
+                    "strategy_max_dd_pct": None,
+                    "hold_max_dd_pct": None,
+                    "dd_improvement_pp": None,
+                    "avg_exposure_pct": None,
+                    "closed_trades": 0,
+                }
+            row_cells.append(cell)
+            if cell["status"] == "missing":
+                missing_count += 1
+            else:
+                comparable_count += 1
+                row_comp += 1
+                if cell["active"]:
+                    active_count += 1
+                else:
+                    no_entry_count += 1
+                if cell["dual_pass"]:
+                    dual_pass_count += 1
+                    row_dual += 1
+                if cell["excess_return_pp"] is not None:
+                    comp_excess.append(float(cell["excess_return_pp"]))
+                    if float(cell["excess_return_pp"]) > 1e-7 and cell["active"]:
+                        beat_return_count += 1
+                if cell["dd_improvement_pp"] is not None:
+                    comp_dd_imp.append(float(cell["dd_improvement_pp"]))
+                if cell["avg_exposure_pct"] is not None:
+                    comp_exp.append(float(cell["avg_exposure_pct"]))
+
+        rows_out.append(
+            {
+                "symbol": sym,
+                "name": names.get(sym, sym),
+                "comparable_count": row_comp,
+                "dual_pass_count": row_dual,
+                "dual_pass_rate_pct": round(100.0 * row_dual / row_comp, 1) if row_comp > 0 else None,
+                "error": symbol_errors.get(sym),
+                "cells": row_cells,
+            }
+        )
+
+    overlap_warning = (
+        "当前为逐月滚动窗口，相邻窗口区间高度重叠，同月不同标的亦可能高度相关；"
+        "严禁将各格最优策略拼接为单一收益曲线，也不应把单一历史窗口的胜出直接外推为未来绑定规则。"
+        if request.window_mode == "rolling" and request.horizon_months > 1
+        else (
+            "当前为首月锚定的不重叠独立窗口（同月不同标的仍可能存在市场相关性）；"
+            "严禁按历史单格结果追认生效或拼接为单一收益曲线。"
+        )
+    )
+
+    return {
+        "available": True,
+        "version": BACKTEST_VERSION,
+        "strategy_id": request.strategy_id,
+        "strategy_name": strat_meta.get("name", request.strategy_id),
+        "strategy_params": request.strategy_params,
+        "custom_script": script_cfg.model_dump() if script_cfg is not None else None,
+        "overlays_enabled": [spec["label"] for spec in OVERLAY_SPECS if getattr(ov, spec["key"], False)],
+        "horizon_months": request.horizon_months,
+        "window_mode": request.window_mode,
+        "cost_bps": request.cost_bps,
+        "min_warmup_bars": request.min_warmup_bars,
+        "start_months": start_months,
+        "rows": rows_out,
+        "summary": {
+            "symbol_count": len(symbols),
+            "month_count": len(start_months),
+            "total_cells": len(symbols) * len(start_months),
+            "comparable_count": comparable_count,
+            "missing_count": missing_count,
+            "active_count": active_count,
+            "no_entry_count": no_entry_count,
+            "dual_pass_count": dual_pass_count,
+            "dual_pass_rate_pct": round(100.0 * dual_pass_count / comparable_count, 1) if comparable_count > 0 else None,
+            "beat_return_count": beat_return_count,
+            "beat_return_rate_pct": round(100.0 * beat_return_count / comparable_count, 1) if comparable_count > 0 else None,
+            "entry_rate_pct": round(100.0 * active_count / comparable_count, 1) if comparable_count > 0 else None,
+            "median_excess_pp": _median_or_none(comp_excess),
+            "median_dd_improvement_pp": _median_or_none(comp_dd_imp),
+            "median_exposure_pct": _median_or_none(comp_exp),
+        },
+        "data_notes": data_notes,
+        "overlapping_warning": overlap_warning,
+        "disclaimer": BACKTEST_DISCLAIMER,
     }

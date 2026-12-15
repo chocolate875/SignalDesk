@@ -894,6 +894,117 @@ def last_bar_date_str(bars: list[dict[str, Any]], market: Market) -> str | None:
         return None
 
 
+_CANONICAL_SPLIT_RATIOS: tuple[float, ...] = (
+    1.0 / 2.0,
+    1.0 / 3.0,
+    1.0 / 4.0,
+    1.0 / 5.0,
+    1.0 / 7.0,
+    1.0 / 10.0,
+    1.0 / 20.0,
+    2.0 / 3.0,
+    3.0 / 2.0,
+    2.0,
+    3.0,
+    4.0,
+    5.0,
+    10.0,
+    20.0,
+)
+
+
+def detect_unadjusted_split_gaps(
+    bars: list[dict[str, Any]] | pd.DataFrame | None,
+    market: Market = US,
+    *,
+    open_tol: float = 0.04,
+    close_tol: float = 0.06,
+    max_intraday_move: float = 0.08,
+    level_tol: float = 0.12,
+) -> list[dict[str, Any]]:
+    """检测已确认常规日线内部是否存在未复权的拆股/合股阶跃断点（如 2025-12-05 XLK/XLY/XLU/XLB ~50% 跳断）。
+
+    仅在同时满足以下四项条件时判定为未复权拆股断点，绝不误判已连续复权序列（如 XLE）或单日暴跌事件：
+    1. 隔夜开盘比 `open[i] / close[i-1]` 紧贴常见拆股/合股比（1/2, 1/3, ..., 2, 3, ...，相对误差 <= 4%）；
+    2. 收盘比 `close[i] / close[i-1]` 同方向贴近该比例（<= 6%）；
+    3. 当日盘中波幅 `|close[i] / open[i] - 1| <= 8%`（区分纯除权台阶与剧烈盘中崩盘）；
+    4. 若前后各有 >= 3 根有效日线，前后 3 日收盘中位数比亦落在同一台阶区间（<= 12%），排除单日脏数据毛刺。
+    """
+    if bars is None:
+        return []
+    rows: list[tuple[str, float, float]] = []
+    if isinstance(bars, pd.DataFrame):
+        if bars.empty:
+            return []
+        reg = bars[bars["session"] == "regular"] if "session" in bars.columns else bars
+        for _, r in reg.iterrows():
+            try:
+                ts_raw = r["timestamp"]
+                dt = ts_raw.to_pydatetime() if hasattr(ts_raw, "to_pydatetime") else datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
+                day_str = dt.astimezone(market.timezone).date().isoformat()
+                op = float(r["open"])
+                cl = float(r["close"])
+            except Exception:
+                continue
+            if math.isfinite(op) and math.isfinite(cl) and op > 0 and cl > 0:
+                rows.append((day_str, op, cl))
+    else:
+        for b in bars:
+            if b.get("session", "regular") != "regular":
+                continue
+            ts_raw = b.get("timestamp") or b.get("time")
+            if not ts_raw:
+                continue
+            try:
+                dt = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
+                day_str = dt.astimezone(market.timezone).date().isoformat()
+                op = float(b["open"])
+                cl = float(b["close"])
+            except Exception:
+                continue
+            if math.isfinite(op) and math.isfinite(cl) and op > 0 and cl > 0:
+                rows.append((day_str, op, cl))
+
+    if len(rows) < 2:
+        return []
+
+    gaps: list[dict[str, Any]] = []
+    n = len(rows)
+    for i in range(1, n):
+        _, _, prev_c = rows[i - 1]
+        day_str, op, cl = rows[i]
+        o_ratio = op / prev_c
+        c_ratio = cl / prev_c
+        if abs(cl / op - 1.0) > max_intraday_move:
+            continue
+        matched_ratio: float | None = None
+        for r_target in _CANONICAL_SPLIT_RATIOS:
+            if abs(o_ratio / r_target - 1.0) <= open_tol and abs(c_ratio / r_target - 1.0) <= close_tol:
+                matched_ratio = r_target
+                break
+        if matched_ratio is None:
+            continue
+        # 若前后各有至少 3 根 K 线，校验中位数台阶持续性，排除单日异常毛刺
+        if i >= 3 and (n - i) >= 3:
+            pre_med = sorted(rows[j][2] for j in range(i - 3, i))[1]
+            post_med = sorted(rows[j][2] for j in range(i, i + 3))[1]
+            if pre_med <= 0 or abs((post_med / pre_med) / matched_ratio - 1.0) > level_tol:
+                continue
+        gaps.append(
+            {
+                "date": day_str,
+                "index": i,
+                "open_ratio": round(o_ratio, 4),
+                "close_ratio": round(c_ratio, 4),
+                "expected_ratio": round(matched_ratio, 4),
+                "prev_close": round(prev_c, 4),
+                "open": round(op, 4),
+                "close": round(cl, 4),
+            }
+        )
+    return gaps
+
+
 __all__ = [
     "EASTMONEY_STATIC_US_SECID",
     "EastMoneyHistorySource",
@@ -902,6 +1013,7 @@ __all__ = [
     "ReadOnlyHistorySource",
     "TENCENT_STATIC_US_CODE",
     "TencentHistorySource",
+    "detect_unadjusted_split_gaps",
     "filter_confirmed_daily_bars",
     "last_bar_date_str",
     "parse_eastmoney_klines",

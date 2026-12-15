@@ -215,16 +215,48 @@ StrategyId = Literal[
     "buy_and_hold",
     "macd_cross",
     "donchian_20_10",
+    "custom_script",
 ]
+
+
+class CustomScriptConfig(StrictModel):
+    buy_expr: str = Field(default="", max_length=600)
+    sell_expr: str = Field(default="", max_length=600)
+    stop_expr: str = Field(default="", max_length=600)
+
+
+class ScriptValidateRequest(StrictModel):
+    buy_expr: str = Field(default="", max_length=600)
+    sell_expr: str = Field(default="", max_length=600)
+    stop_expr: str = Field(default="", max_length=600)
 RebalanceFreq = Literal["none", "monthly", "quarterly"]
 WeightMode = Literal["equal", "custom", "inv_vol"]
 BenchmarkId = Literal["SPY.US", "QQQ.US", "60_40"]
+
+
+HorizonWindowMode = Literal["rolling", "disjoint"]
 
 
 class StrategyPortfolioItem(StrictModel):
     symbol: str = Field(min_length=1, max_length=24)
     weight: float = Field(default=1.0, gt=0.0, le=1.0)
     strategy_id: StrategyId | None = None
+    strategy_version: str = Field(default="", max_length=32)
+    effective_start_date: str | None = None
+    effective_end_date: str | None = None
+    custom_script: CustomScriptConfig | None = None
+
+    @model_validator(mode="after")
+    def _validate_effective_dates(self):
+        self.effective_start_date = _normalize_iso_date(self.effective_start_date)
+        self.effective_end_date = _normalize_iso_date(self.effective_end_date)
+        if (
+            self.effective_start_date
+            and self.effective_end_date
+            and self.effective_start_date >= self.effective_end_date
+        ):
+            raise ValueError("组合生效开始日期必须早于结束日期")
+        return self
 
 
 def _normalize_iso_date(value: str | None) -> str | None:
@@ -249,6 +281,7 @@ class StrategyPortfolio(StrictModel):
     rebalance: RebalanceFreq = "none"
     start_date: str | None = None
     end_date: str | None = None
+    custom_script: CustomScriptConfig | None = None
     items: list[StrategyPortfolioItem] = Field(min_length=1, max_length=20)
     created_at: float = 0.0
     updated_at: float = 0.0
@@ -297,6 +330,7 @@ class BacktestRequest(StrictModel):
     start_date: str | None = None
     end_date: str | None = None
     strategy_params: dict[str, float | int | bool] = Field(default_factory=dict)
+    custom_script: CustomScriptConfig | None = None
     overlays: BacktestOverlayOptions = Field(default_factory=BacktestOverlayOptions)
     include_replay_symbol: str | None = None
     compute_marginal_overlays: bool = True
@@ -313,3 +347,30 @@ class BacktestRequest(StrictModel):
 
 class BacktestCompareRequest(StrictModel):
     runs: list[BacktestRequest] = Field(min_length=2, max_length=4)
+
+
+class HorizonMatrixRequest(StrictModel):
+    """多起点、多时间尺度回测矩阵请求（一次固定一套策略和一组参数，切换期限绝不重选参）。"""
+
+    portfolio_id: str | None = None
+    symbols: list[str] = Field(default_factory=list, max_length=24)
+    strategy_id: StrategyId = "custom_script"
+    strategy_params: dict[str, float | int | bool] = Field(default_factory=dict)
+    custom_script: CustomScriptConfig | None = None
+    overlays: BacktestOverlayOptions = Field(default_factory=BacktestOverlayOptions)
+    horizon_months: int = Field(default=12, ge=0, le=120)
+    window_mode: HorizonWindowMode = "rolling"
+    cost_bps: float = Field(default=10.0, ge=0.0, le=100.0)
+    start_date: str | None = None
+    end_date: str | None = None
+    min_warmup_bars: int = Field(default=252, ge=60, le=504)
+
+    @model_validator(mode="after")
+    def _validate_horizon_request(self):
+        self.start_date = _normalize_iso_date(self.start_date)
+        self.end_date = _normalize_iso_date(self.end_date)
+        if self.start_date and self.end_date and self.start_date >= self.end_date:
+            raise ValueError("研究开始日期必须早于结束日期")
+        if self.horizon_months not in {0, 3, 6, 12, 24, 36, 60, 120}:
+            raise ValueError("评价期限仅支持 0（完整样本）或 3 / 6 / 12 / 24 / 36 / 60 / 120 个月")
+        return self

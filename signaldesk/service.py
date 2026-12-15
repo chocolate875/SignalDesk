@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import math
 import time
 from datetime import datetime, timedelta
@@ -14,7 +16,9 @@ from .backtest import (
     OVERLAY_SPECS,
     STRATEGY_CATALOG,
     compare_backtests,
+    prepare_symbol_data,
     run_backtest,
+    run_horizon_matrix,
 )
 from .broker_oauth import BrokerOAuth, OAuthError
 from .calendar import NY, bar_end, calendar, latest_expected_end, session_for
@@ -27,6 +31,7 @@ from .history_sources import (
     EastMoneyHistorySource,
     HistoryBudgetManager,
     TencentHistorySource,
+    detect_unadjusted_split_gaps,
     last_bar_date_str,
 )
 from .indicators import chart_rows, enrich, summarize
@@ -42,6 +47,7 @@ from .models import (
     Allocation,
     BacktestCompareRequest,
     BacktestRequest,
+    HorizonMatrixRequest,
     RuleSettings,
     Settings,
     StrategyPortfolio,
@@ -53,6 +59,13 @@ from .providers import LongPortFeed, probe_fastest_broker_domain
 from .research import fetch_comex_gold, fetch_curve, gold_context, research_context
 from .security import Vault
 from .storage import Store
+from .strategy_dsl import (
+    FACTOR_CATALOG,
+    FUNCTION_CATALOG,
+    SCRIPT_STARTER_EXAMPLES,
+    ScriptValidationError,
+    validate_script_bundle,
+)
 from .wave_trend import compute_wave_trend
 
 # History is limited independently of the SDK's general QuoteContext rate limiter.
@@ -98,6 +111,8 @@ class Monitor:
         self.academic_factors = {}
         self.forecast_cache = {}
         self.live_eval_cache = {}
+        self.horizon_prepared_cache: dict[tuple, object] = {}
+        self.horizon_result_cache: dict[str, dict] = {}
         self.frame_lock = RLock()
         self.quotes = {}
         self.feed = None
@@ -393,6 +408,10 @@ class Monitor:
                     self.academic_factors.pop(key, None)
             self.forecast_cache.pop((mode, symbol), None)
             self.live_eval_cache.pop((mode, symbol), None)
+            self.horizon_prepared_cache = {
+                k: v for k, v in self.horizon_prepared_cache.items() if not (k[0] == mode and k[1] == symbol)
+            }
+            self.horizon_result_cache.clear()
             if symbol in MACRO_BENCHMARK_SYMBOLS:
                 self.macro_cache = None
         allocation = next((a for a in self.portfolio(mode) if a.symbol == symbol), None)
@@ -1934,9 +1953,10 @@ class Monitor:
 
         prev_rec = self.history_budget.provider_record(source, sym)
         prev_provider = str(prev_rec.get("provider")) if (prev_rec and prev_rec.get("provider")) else None
-        # 取 >= 65 根以准确判断本地缓存是否已满足最小长度，避免 len(existing) < 60 恒为真
-        existing = self.store.bars(source, sym, "day", count=65)
+        # 取近 260 根检查缓存长度与潜在未复权拆股断点（如 2025-12-05 板块 ETF 2:1 未复权台阶）
+        existing = self.store.bars(source, sym, "day", count=260)
         prev_last_date = last_bar_date_str(existing, venue) if existing else None
+        existing_split_gaps = detect_unadjusted_split_gaps(existing, market=venue) if existing else []
         if prev_provider is None and existing:
             # 历史旧缓存（阶段 2.5 升级前）默认视作 longport 来源
             prev_provider = "longport"
@@ -1957,7 +1977,7 @@ class Monitor:
         last_err_msg = ""
         for prov in plan:
             switching = prev_provider is not None and prev_provider != prov
-            need_full = (action == "full") or switching or (len(existing) < 60)
+            need_full = (action == "full") or switching or (len(existing) < 60) or bool(existing_split_gaps)
 
             bars: list[dict] = []
             if prov == "longport":
@@ -2008,6 +2028,15 @@ class Monitor:
             if not bars:
                 continue
 
+            # 未复权拆股断点质检：候选源自身若含未复权阶跃断点（如 2:1 拆股未前复权），严禁覆盖本地干净缓存
+            incoming_split_gaps = detect_unadjusted_split_gaps(bars, market=venue)
+            if incoming_split_gaps:
+                last_err_msg = (
+                    f"候选源 {prov} 检测到未复权拆股断点（{incoming_split_gaps[-1]['date']}），"
+                    "已跳过并尝试其他干净复权源"
+                )
+                continue
+
             # 切源安全阀：禁止用明显残缺或显著倒退的数据覆写本地既有完整缓存
             new_last_date = last_bar_date_str(bars, venue)
             if switching and len(existing) >= 60:
@@ -2045,7 +2074,7 @@ class Monitor:
                         except Exception:
                             pass
 
-            full_replace = switching or shifted or (not existing)
+            full_replace = switching or shifted or bool(existing_split_gaps) or (not existing)
             changed = (
                 self.store.replace_bars(source, sym, "day", bars)
                 if full_replace
@@ -2799,7 +2828,15 @@ class Monitor:
                 continue
             seen.add(sym)
             norm_items.append(
-                StrategyPortfolioItem(symbol=sym, weight=round(float(it.weight), 4), strategy_id=it.strategy_id)
+                StrategyPortfolioItem(
+                    symbol=sym,
+                    weight=round(float(it.weight), 4),
+                    strategy_id=it.strategy_id,
+                    strategy_version=it.strategy_version,
+                    effective_start_date=it.effective_start_date,
+                    effective_end_date=it.effective_end_date,
+                    custom_script=it.custom_script,
+                )
             )
         if not norm_items:
             raise ValueError("组合中至少需要 1 只有效证券代码")
@@ -2814,6 +2851,9 @@ class Monitor:
             default_strategy_id=portfolio.default_strategy_id,
             weight_mode=portfolio.weight_mode,
             rebalance=portfolio.rebalance,
+            start_date=portfolio.start_date,
+            end_date=portfolio.end_date,
+            custom_script=portfolio.custom_script,
             items=norm_items,
             created_at=float(prev["created_at"]) if prev else now_ts,
             updated_at=now_ts,
@@ -2837,6 +2877,9 @@ class Monitor:
             "version": BACKTEST_VERSION,
             "strategies": STRATEGY_CATALOG,
             "overlays": OVERLAY_SPECS,
+            "factors": FACTOR_CATALOG,
+            "functions": FUNCTION_CATALOG,
+            "script_examples": SCRIPT_STARTER_EXAMPLES,
             "disclaimer": BACKTEST_DISCLAIMER,
         }
 
@@ -2858,6 +2901,9 @@ class Monitor:
         r_live = self.store.clear_bar_source("backtest-live")
         r_demo = self.store.clear_bar_source("backtest-demo")
         self.history_budget.clear_provider_prefix("backtest-live")
+        with self.frame_lock:
+            self.horizon_prepared_cache.clear()
+            self.horizon_result_cache.clear()
         return {
             "ok": True,
             "deleted_rows": r_live["deleted_rows"] + r_demo["deleted_rows"],
@@ -3041,6 +3087,8 @@ class Monitor:
                 updates["start_date"] = found["start_date"]
             if "end_date" not in fields_set and found.get("end_date"):
                 updates["end_date"] = found["end_date"]
+            if "custom_script" not in fields_set and found.get("custom_script"):
+                updates["custom_script"] = found["custom_script"]
             return req.model_copy(update=updates)
         raise ValueError("请至少选择 1 只标的或指定一个已保存组合")
 
@@ -3059,6 +3107,20 @@ class Monitor:
                 benchmarks.add("IEF.US")
             if r.overlays.macro_headwind_defense:
                 need_macro = True
+            if r.custom_script and (
+                r.strategy_id == "custom_script"
+                or any(it.strategy_id == "custom_script" for it in r.items)
+            ):
+                try:
+                    info = validate_script_bundle(
+                        r.custom_script.buy_expr,
+                        r.custom_script.sell_expr,
+                        r.custom_script.stop_expr,
+                    )
+                    if info.get("needs_macro"):
+                        need_macro = True
+                except ScriptValidationError:
+                    pass
 
         frames_by_symbol: dict[str, object] = {}
         missing_reasons: dict[str, str] = {}
@@ -3127,4 +3189,173 @@ class Monitor:
             result["missing_reasons"] = missing_reasons
             if not result.get("available"):
                 result["reason"] = "；".join(f"{sym}：{msg}" for sym, msg in missing_reasons.items())
+        return result
+
+    @staticmethod
+    def _frame_fingerprint(frame) -> tuple:
+        if frame is None or frame.empty:
+            return (0, "", "", 0.0)
+        try:
+            first_ts = str(frame["timestamp"].iloc[0])
+            last_ts = str(frame["timestamp"].iloc[-1])
+            last_c = round(float(frame["close"].iloc[-1]), 6)
+            return (len(frame), first_ts, last_ts, last_c)
+        except Exception:
+            return (len(frame), "", "", 0.0)
+
+    async def run_horizon_matrix_job(self, req: HorizonMatrixRequest) -> dict:
+        """运行多起点、多时间尺度回测矩阵，并在本机复用日线、因果指标与矩阵结果缓存。"""
+        mode = self.settings.mode
+        resolved = req
+        if not req.symbols and req.portfolio_id:
+            found = next((p for p in self.strategy_portfolios(mode) if p["id"] == req.portfolio_id), None)
+            if not found:
+                raise ValueError("未找到指定的模拟策略组合")
+            fields_set = req.model_fields_set
+            updates: dict[str, object] = {"symbols": [it["symbol"] for it in found["items"]]}
+            if "strategy_id" not in fields_set:
+                updates["strategy_id"] = found["default_strategy_id"]
+            if "custom_script" not in fields_set and found.get("custom_script"):
+                updates["custom_script"] = found["custom_script"]
+            resolved = req.model_copy(update=updates)
+
+        symbols = list(dict.fromkeys(normalize_symbol(s) for s in resolved.symbols if normalize_symbol(s)))
+        if not symbols:
+            raise ValueError("请至少选择 1 只标的进行多起点回测")
+        resolved = resolved.model_copy(update={"symbols": symbols})
+
+        need_macro = bool(resolved.overlays.macro_headwind_defense)
+        need_wave = resolved.strategy_id in {"wave_pullback", "wave_breakout", "level_band"}
+        need_levels = resolved.strategy_id == "level_band"
+        need_academic = any(
+            (
+                resolved.overlays.residual_mom_positive,
+                resolved.overlays.avoid_fip_jump,
+                resolved.overlays.avoid_max5_lottery,
+                resolved.overlays.avoid_tug_of_war,
+                resolved.overlays.vol_target_sizing,
+            )
+        )
+        if resolved.strategy_id == "custom_script" and resolved.custom_script is not None:
+            try:
+                info = validate_script_bundle(
+                    resolved.custom_script.buy_expr,
+                    resolved.custom_script.sell_expr,
+                    resolved.custom_script.stop_expr,
+                )
+                need_wave = need_wave or bool(info.get("needs_wave"))
+                need_levels = need_levels or bool(info.get("needs_levels"))
+                need_academic = need_academic or bool(info.get("needs_academic"))
+                need_macro = need_macro or bool(info.get("needs_macro"))
+            except ScriptValidationError as err:
+                return {"available": False, "reason": f"自定义脚本校验未通过：{err}"}
+
+        frames_by_symbol: dict[str, object] = {}
+        missing_reasons: dict[str, str] = {}
+        for sym in symbols:
+            frame = await self.ensure_backtest_frame(sym, mode=mode, reasons_out=missing_reasons)
+            if frame is not None:
+                frames_by_symbol[sym] = frame
+
+        benchmark_frames: dict[str, object] = {}
+        with self.frame_lock:
+            for bm_sym, bm_df in self.macro_frames.items():
+                if bm_sym[0] == mode and bm_df is not None and not bm_df.empty:
+                    benchmark_frames[bm_sym[1]] = bm_df
+        if "SPY.US" not in benchmark_frames:
+            spy_df = await self.ensure_backtest_frame("SPY.US", mode=mode)
+            if spy_df is not None:
+                benchmark_frames["SPY.US"] = spy_df
+
+        fred_bundle = None
+        if need_macro:
+            fred_bundle = demo_fred_bundle(utcnow()) if mode == "demo" else self.store.get("macro-fred:live")
+
+        # 构造严格因果缓存键（覆盖标的、复权数据版本、规则与参数版本、脚本、起点、期限与成本）
+        spy_sig = self._frame_fingerprint(benchmark_frames.get("SPY.US"))
+        sym_sigs = {sym: self._frame_fingerprint(frames_by_symbol.get(sym)) for sym in symbols}
+        fred_sig = (fred_bundle or {}).get("fetched_at") if need_macro else None
+        key_payload = json.dumps(
+            {
+                "v": BACKTEST_VERSION,
+                "mode": mode,
+                "rules": self.settings.rules.model_dump(),
+                "symbols": symbols,
+                "sym_sigs": sym_sigs,
+                "spy_sig": spy_sig,
+                "fred_sig": fred_sig,
+                "strategy_id": resolved.strategy_id,
+                "strategy_params": resolved.strategy_params,
+                "custom_script": resolved.custom_script.model_dump() if resolved.custom_script else None,
+                "overlays": resolved.overlays.model_dump(),
+                "horizon_months": resolved.horizon_months,
+                "window_mode": resolved.window_mode,
+                "cost_bps": resolved.cost_bps,
+                "start_date": resolved.start_date,
+                "end_date": resolved.end_date,
+                "min_warmup_bars": resolved.min_warmup_bars,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        cache_key = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()
+        with self.frame_lock:
+            cached = self.horizon_result_cache.get(cache_key)
+        if cached is not None:
+            return {**cached, "cached": True}
+
+        # 复用单标的因果预计算（切换 3/6/12/24/36/60/120 月与滚动/不重叠不重算波浪与学术因子）
+        prepared_override: dict[str, object] = {}
+        spy_frame = benchmark_frames.get("SPY.US")
+        for sym, frame in frames_by_symbol.items():
+            p_key = (
+                mode,
+                sym,
+                sym_sigs[sym],
+                need_wave,
+                need_levels,
+                need_academic,
+                spy_sig if need_academic else (),
+            )
+            with self.frame_lock:
+                prep = self.horizon_prepared_cache.get(p_key)
+            if prep is None:
+                prep = await asyncio.to_thread(
+                    prepare_symbol_data,
+                    sym,
+                    frame,
+                    spy_frame=spy_frame,
+                    need_wave=need_wave,
+                    need_levels=need_levels,
+                    need_academic=need_academic,
+                )
+                if prep is not None:
+                    with self.frame_lock:
+                        if len(self.horizon_prepared_cache) >= 64:
+                            self.horizon_prepared_cache.pop(next(iter(self.horizon_prepared_cache)))
+                        self.horizon_prepared_cache[p_key] = prep
+            if prep is not None:
+                prepared_override[sym] = prep
+
+        names = self._names_lookup(mode)
+        result = await asyncio.to_thread(
+            run_horizon_matrix,
+            resolved,
+            frames_by_symbol,
+            benchmark_frames=benchmark_frames,
+            fred_bundle=fred_bundle,
+            names_by_symbol=names,
+            prepared_override=prepared_override,
+        )
+        if missing_reasons:
+            result["missing_reasons"] = missing_reasons
+            if not result.get("available"):
+                details = "；".join(f"{sym}：{msg}" for sym, msg in missing_reasons.items())
+                result["reason"] = details
+        if result.get("available"):
+            result["cached"] = False
+            with self.frame_lock:
+                if len(self.horizon_result_cache) >= 32:
+                    self.horizon_result_cache.pop(next(iter(self.horizon_result_cache)))
+                self.horizon_result_cache[cache_key] = result
         return result

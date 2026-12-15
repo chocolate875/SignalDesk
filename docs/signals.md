@@ -210,9 +210,27 @@ RVOL日线基准为此前20个已完成交易日的成交量均值；分时基�
    - **主公共源**：东方财富 `push2his.eastmoney.com`（`fqt=1` 原生前复权，`trust_env=False` 直连，搜索解析 `em-secid-map` 兼容 `BRK.B`/`BF.B` 与补零港股，A 股手数 `×100` 转股，`0.9s` 串行节流）；
    - **热备公共源**：腾讯证券 `web.ifzq.gtimg.cn`（`qfq` 原生前复权，长周期带重叠 2 年分段拼接且强制近期窗口成功才有效，A 股 `×100` 转股）；
    - **混合职责**：默认将 **22 只宏观基准 ETF**、**沪深 A 股与港股日线**、**回测临时试测标的（`backtest-live-fwd-v3`）** 及长桥 `301607` 满额降级分流至公开直连源；长桥专精实时报价、夜盘/盘外、持仓/自选、估值与 T0/T1 核心美股（长桥偶发 `301606` 临时限流对已有同源缓存等待冷却不震荡切源）。
-4. **两条数据一致性红线**：
+4. **两条数据一致性红线与未复权拆股断点检测**：
    - **严禁单标跨源混拼**：按 `(resolved_source, symbol)` 持久化记录 `history_provider`（`history-providers:live`）；同源增量仅拉取增量；一旦切源强制全量拉取、校验最小有效样本数与末日不显著倒退后原子 `replace_bars()` 整段替换；
-   - **严格因果收盘门禁**：所有公开直连源日线均经 `calendar.py` 校验 `ts in cal.sessions` 与 `bar_end(open_utc, "day", market) <= now`，当日盘中未收盘 K 线与日历越界日期绝不落盘。
+   - **严格因果收盘门禁**：所有公开直连源日线均经 `calendar.py` 校验 `ts in cal.sessions` 与 `bar_end(open_utc, "day", market) <= now`，当日盘中未收盘 K 线与日历越界日期绝不落盘；
+   - **未复权拆股断点检测（`detect_unadjusted_split_gaps`）**：对已确认常规日线检测贴近常见拆股/合股比例（`1/2, 1/3, ..., 2, 3, ...`）且隔夜跳断平滑、盘中波幅温和（`<= 8%`）、前后 3 日中位数台阶持续的未复权断点（如 2025-12-05 `XLK/XLY/XLU/XLB` 2:1 未复权台阶，绝不误判已连续复权的 `XLE` 或盘中巨震）；拉取阶段自动跳过带断点候选源，回测与多起点矩阵对受影响窗口显式告警/标为数据不足。
+
+## 策略脚本 DSL、口径统一与多起点回测（`bt-1.1.0`）
+
+1. **安全 AST 策略表达式引擎（`signaldesk/strategy_dsl.py`）**：
+   - 严禁 `eval`/`exec`/属性访问/下标/导入，仅允许 `ast.parse(..., mode="eval")` 白名单节点（最大长度 600 字符、节点数 <= 160、嵌套深度 <= 20），全部滚动窗口严格限定为正整数 `1..252`（禁止未来偏移）。
+   - 开放 6 组共 **67 个严格因果因子**（价格均线、趋势动量、波浪通道、严格 `shift(1)` 点位筹码、严格因果学术因子、按发布时刻截断宏观与持仓状态）及 **13 个因果函数**（`prev`/`sma`/`std`/`highest`/`lowest`/`cross_above`/`cross_below`/`pct_change`/`delta`/`abs`/`min`/`max`/`clip`）。
+   - 买入条件禁止引用持仓动态变量（`in_position`/`hold_days`/`entry_price`/`unrealized_pnl_pct`/`peak_close_prev`）；对任意缺失浮点值 `NaN`，比较与 `not` 一律返回 `False`，严禁将缺数误判为「风险解除」。
+   - 内置 4 项相互隔离的低参数独立基础规则（每个 `<= 1` 组可调参数）：通道回归（`channel_pos_pct <= 30 / >= 70`）、年度高点（`high_52w_ratio >= 0.80 / < 0.75`）、波浪前高（`close > breakout_level / < last_confirmed_low`）、波动加速（`vol_accel_ratio <= 1 / > 1.6`）；未经跨期限稳健性验收的多因子组合仅标注为可选实验模板。
+2. **看板与回测核心口径统一与边界**：
+   - **波浪趋势投票**：`wave_trend.py` `compute_wave_trend()` 趋势投票仅取最后 4 个已确认拐点（与 `rolling_wave_trend_signals()` 完全一致），同时保留末端未确认拐点用于图表绘制；
+   - **宏观看板与滚动回放统一**：`rolling_macro_regime()` 与 `compute_macro_regime()` 共用同一套六分项亮灯规则（含 `WALCL−TGA−RRP` `-1σ` 与 `SOFR−IORB > 0`、`NFCI`、`HY OAS / BAA10Y` 10 年分位与 `<10%` 过热、`DFII10` 与 `T10Y3M` 倒挂、`SPY/QQQ/RSP/IWM/HYG/IEF` + 11 板块广度与进攻防御风格、`VIX/VIX3M` 与 `SPY HV20` VRP）；缺数项显式计入 `unavailable_count` 与 `missing_pillars`，禁止将缺数判为风险解除；
+   - **满 252 日预热与 `SPY` 残差说明**：`high_52w_ratio` 在看板与滚动面板均要求满 252 根连续已确认常规日线（不足诚实返回 `None`/`NaN`，绝不填零）；`SPY.US` 对自身无残差动量（`residual_mom_z` 恒缺失），DSL 直接比较不触发，而「残差动量 > 0」过滤开关在缺值时放行，回测结果 `data_notes` 显式提示；
+   - **本地与第三方云端绩效隔离**：MACD 等递归 EMA 指标在区间起算预热深度不同（如 2023-01-01 截断后需等待 34 根预热），严禁混用长桥云端与本项目本地回测绩效。
+3. **多起点、多时间尺度回测矩阵（`run_horizon_matrix`）**：
+   - 一次固定同一套策略与参数（切换评价期限 `3/6/12/24/36/60/120` 个月或完整样本绝不重选参），支持逐月滚动（`rolling`）与首月锚定不重叠（`disjoint`）；
+   - 每格以该月首个交易日收盘为首次决策点、次日开盘执行（同标的基准次日开盘买入），仅使用窗口前历史预热指标，绝不继承前序持仓、成本、峰值或待执行指令，期末按收盘净值结算；
+   - 只展示完整窗口，预热不足（默认 `< 252` 根）、未复权拆股断点或超 18 天数据断档标记为 `missing` 排除分母并注明原因；未入场（`no_entry`）计入可比窗口分母且不算双达标；按 7 状态区分 `dual_pass`（跑赢收益且回撤不加深）、`beat_return_only`、`lower_dd_only`、`flat`、`worse`、`no_entry`、`missing`，禁止将各格最优策略拼接成单一收益曲线。
 
 ## 回放
 

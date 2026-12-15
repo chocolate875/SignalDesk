@@ -406,7 +406,10 @@ def test_backtest_api_portfolios_isolation_cache_clear_and_lan_boundary(tmp_path
         cat = client.get("/api/backtest/strategies")
         assert cat.status_code == 200
         cat_data = cat.json()
-        assert len(cat_data["strategies"]) == 9
+        ids = [item["id"] for item in cat_data["strategies"]]
+        assert len(ids) == len(set(ids))
+        assert set(ids) == {item["id"] for item in STRATEGY_CATALOG}
+        assert "custom_script" in ids
         assert len(cat_data["overlays"]) == 7
 
         # 2) 创建/更新/读取/删除模拟策略组合（绝不污染实盘自选）

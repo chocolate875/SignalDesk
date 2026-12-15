@@ -1003,7 +1003,140 @@ export type StrategyId =
   | "rsi_bb_pullback"
   | "buy_and_hold"
   | "macd_cross"
-  | "donchian_20_10";
+  | "donchian_20_10"
+  | "custom_script";
+
+export type CustomScriptConfig = {
+  buy_expr: string;
+  sell_expr: string;
+  stop_expr: string;
+};
+
+export type FactorSpec = {
+  name: string;
+  group: string;
+  label: string;
+  type: "num" | "bool" | string;
+  engine: string;
+};
+
+export type FunctionSpec = {
+  name: string;
+  syntax: string;
+  desc: string;
+};
+
+export type ScriptStarterExample = {
+  id: string;
+  name: string;
+  tier?: "elementary" | "experimental" | string;
+  primary?: boolean;
+  param_count?: number;
+  desc: string;
+  buy_expr: string;
+  sell_expr: string;
+  stop_expr: string;
+};
+
+export type ScriptValidateResponse = {
+  valid: boolean;
+  error?: string;
+  referenced_factors?: string[];
+  engines?: string[];
+};
+
+export type HorizonWindowMode = "rolling" | "disjoint";
+export type HorizonCellStatus =
+  | "dual_pass"
+  | "beat_return_only"
+  | "lower_dd_only"
+  | "flat"
+  | "worse"
+  | "no_entry"
+  | "missing";
+
+export type HorizonCell = {
+  symbol: string;
+  start_month: string;
+  start_date: string | null;
+  end_date: string | null;
+  trading_days: number;
+  status: HorizonCellStatus;
+  missing_reason: string | null;
+  active: boolean;
+  dual_pass: boolean;
+  strategy_return_pct: number | null;
+  hold_return_pct: number | null;
+  excess_return_pp: number | null;
+  strategy_max_dd_pct: number | null;
+  hold_max_dd_pct: number | null;
+  dd_improvement_pp: number | null;
+  avg_exposure_pct: number | null;
+  closed_trades: number;
+};
+
+export type HorizonMatrixRow = {
+  symbol: string;
+  name: string;
+  comparable_count: number;
+  dual_pass_count: number;
+  dual_pass_rate_pct: number | null;
+  error: string | null;
+  cells: HorizonCell[];
+};
+
+export type HorizonMatrixSummary = {
+  symbol_count: number;
+  month_count: number;
+  total_cells: number;
+  comparable_count: number;
+  missing_count: number;
+  active_count: number;
+  no_entry_count: number;
+  dual_pass_count: number;
+  dual_pass_rate_pct: number | null;
+  beat_return_count: number;
+  beat_return_rate_pct: number | null;
+  entry_rate_pct: number | null;
+  median_excess_pp: number | null;
+  median_dd_improvement_pp: number | null;
+  median_exposure_pct: number | null;
+};
+
+export type HorizonMatrixRequestPayload = {
+  portfolio_id?: string | null;
+  symbols: string[];
+  strategy_id: StrategyId;
+  strategy_params: Record<string, number | boolean>;
+  custom_script?: CustomScriptConfig | null;
+  overlays: BacktestOverlayOptions;
+  horizon_months: number;
+  window_mode: HorizonWindowMode;
+  cost_bps: number;
+  start_date?: string | null;
+  end_date?: string | null;
+  min_warmup_bars?: number;
+};
+
+export type HorizonMatrixResult = {
+  available: boolean;
+  reason?: string;
+  cached?: boolean;
+  version?: string;
+  strategy_id?: StrategyId;
+  strategy_name?: string;
+  horizon_months?: number;
+  window_mode?: HorizonWindowMode;
+  cost_bps?: number;
+  min_warmup_bars?: number;
+  start_months?: string[];
+  rows?: HorizonMatrixRow[];
+  summary?: HorizonMatrixSummary;
+  data_notes?: string[];
+  missing_reasons?: Record<string, string>;
+  overlapping_warning?: string;
+  disclaimer?: string;
+};
 
 export type RebalanceFreq = "none" | "monthly" | "quarterly";
 export type WeightMode = "equal" | "custom" | "inv_vol";
@@ -1044,6 +1177,9 @@ export type BacktestCatalog = {
   version: string;
   strategies: StrategyMeta[];
   overlays: OverlaySpec[];
+  factors?: FactorSpec[];
+  functions?: FunctionSpec[];
+  script_examples?: ScriptStarterExample[];
   disclaimer: string;
 };
 
@@ -1051,6 +1187,10 @@ export type StrategyPortfolioItem = {
   symbol: string;
   weight: number;
   strategy_id: StrategyId | null;
+  strategy_version?: string;
+  effective_start_date?: string | null;
+  effective_end_date?: string | null;
+  custom_script?: CustomScriptConfig | null;
 };
 
 export type StrategyPortfolio = {
@@ -1062,6 +1202,7 @@ export type StrategyPortfolio = {
   rebalance: RebalanceFreq;
   start_date?: string | null;
   end_date?: string | null;
+  custom_script?: CustomScriptConfig | null;
   items: StrategyPortfolioItem[];
   created_at: number;
   updated_at: number;
@@ -1079,6 +1220,7 @@ export type BacktestRequestPayload = {
   start_date?: string | null;
   end_date?: string | null;
   strategy_params: Record<string, number | boolean>;
+  custom_script?: CustomScriptConfig | null;
   overlays: BacktestOverlayOptions;
   include_replay_symbol?: string | null;
   compute_marginal_overlays?: boolean;
@@ -1183,6 +1325,9 @@ export type BacktestResult = {
   requested_start_date?: string | null;
   requested_end_date?: string | null;
   date_adjusted_note?: string | null;
+  data_notes?: string[];
+  sparse_signal?: boolean;
+  avg_exposure_pct?: number;
   trading_days: number;
   missing_symbols: string[];
   missing_reasons?: Record<string, string>;

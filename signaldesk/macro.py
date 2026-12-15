@@ -1707,6 +1707,9 @@ def compute_macro_regime(
 
     pillars = [p1, p2, p3, p4, p5, p6]
     available_count = sum(1 for p in pillars if p["light"] != "unavailable")
+    unavailable_count = 6 - available_count
+    missing_pillars = [str(p["key"]) for p in pillars if p["light"] == "unavailable"]
+    missing_labels = [str(p["label"]) for p in pillars if p["light"] == "unavailable"]
     red_count = sum(1 for p in pillars if p["light"] == "red")
     yellow_count = sum(1 for p in pillars if p["light"] == "yellow")
     green_count = sum(1 for p in pillars if p["light"] == "green")
@@ -1751,6 +1754,8 @@ def compute_macro_regime(
         risk_level_label, risk_level_tone = "下行风险偏高", "danger"
     elif red_count >= 1:
         risk_level_label, risk_level_tone = "局部压力提示", "warning"
+    elif available_count < 4 or q_code == "unavailable":
+        risk_level_label, risk_level_tone = "部分缺失 · 风险待确认", "muted"
     else:
         risk_level_label, risk_level_tone = "常规风险水位", "positive"
 
@@ -1781,6 +1786,10 @@ def compute_macro_regime(
             f"跨资产 20 日吸收率升至 {cross_asset['absorption']['ratio_20d'] * 100:.0f}%，大类资产趋于同涨同跌，市场脆弱度偏高。"
         )
 
+    if unavailable_count > 0:
+        alerts.append(
+            f"宏观分项存在 {unavailable_count}/6 项缺失（{'、'.join(missing_labels)}），缺数不视为风险解除。"
+        )
     latest_dates = [p["as_of"] for p in pillars if p.get("as_of")]
     as_of = max(latest_dates) if latest_dates else None
 
@@ -1807,6 +1816,8 @@ def compute_macro_regime(
             "yellow_count": yellow_count,
             "green_count": green_count,
             "available_count": available_count,
+            "unavailable_count": unavailable_count,
+            "missing_pillars": missing_pillars,
             "total_count": 6,
             "label": risk_level_label,
             "tone": risk_level_tone,
@@ -1919,13 +1930,16 @@ def rolling_macro_regime(
     fred_bundle: dict | None,
     benchmark_frames: dict[str, pd.DataFrame] | None,
     dates: list[str],
+    *,
+    cutoff_time: time = time(16, 0),
 ) -> pd.DataFrame:
-    """按交易日严格因果回放宏观四象限、红灯计数、板块广度与跨资产挤兑状态（零前视）。
+    """按交易日严格因果回放宏观六分项与四象限（与看板 `compute_macro_regime` 保持逐项同口径，零前视）。
 
-    - 对 FRED 每条序列预先计算 `release_datetime(series_id, obs_day)`，在目标日 `d` 收盘
-      （16:00 ET）时仅读取 `release_dt <= T_close` 的已发布观测；
-    - 对基准 ETF（SPY/HYG/IEF/11 GICS/IBIT/GLD）仅读取 `bar_date <= d` 的常规收盘序列；
-    - 严禁全样本分位或未来数据泄露，可直接作为回测「宏观大势避险开关」输入。
+    - 对 FRED 每条序列预先计算 `release_datetime(series_id, obs_day)`，在目标日 `d` 截止时刻
+      （默认收盘 `16:00 ET`）仅读取 `release_dt <= cutoff` 的已发布观测；
+    - 对基准与板块 ETF（SPY/QQQ/RSP/IWM/HYG/IEF/11 GICS/IBIT/GLD）仅读取 `bar_date <= d` 的已确认常规收盘序列；
+    - 六分项亮灯规则、流动性轴、四象限与 `compute_macro_regime(fred, None, bm, cutoff)` 严格一致；
+    - 缺失分项显式计入 `unavailable_count` / `missing_pillars`，缺数绝不视作「风险解除」。
     """
     cols = [
         "date",
@@ -1933,6 +1947,8 @@ def rolling_macro_regime(
         "quadrant_code",
         "red_count",
         "green_count",
+        "available_count",
+        "unavailable_count",
         "vix_term_ratio",
         "vix_term_inverted",
         "sector_above_ma50_pct",
@@ -1947,85 +1963,195 @@ def rolling_macro_regime(
     series_map = (fred_bundle or {}).get("series") or {}
     bm = benchmark_frames or {}
 
-    # 1. 预处理 FRED 序列按 release_dt 升序排列
-    released_map: dict[str, list[tuple[datetime, str, float]]] = {}
-    for sid in ("WALCL", "WTREGEN", "RRPONTSYD", "NFCI", "BAMLH0A0HYM2", "BAA10Y", "VIXCLS", "VXVCLS", "DTWEXBGS", "DFII10"):
+    # 1. 预处理 FRED 全部相关序列，按 release_dt 升序排列（保持 (obs_date, val, rel_dt) 结构复用看板同款工具函数）
+    fred_sids = (
+        "WALCL",
+        "WTREGEN",
+        "RRPONTSYD",
+        "SOFR",
+        "IORB",
+        "NFCI",
+        "BAMLH0A0HYM2",
+        "BAA10Y",
+        "VIXCLS",
+        "VXVCLS",
+        "DTWEXBGS",
+        "DFII10",
+        "T10Y3M",
+    )
+    released_rel: dict[str, list[datetime]] = {}
+    released_tuples: dict[str, list[tuple[str, float, datetime]]] = {}
+    for sid in fred_sids:
         raw = series_map.get(sid) or []
         items: list[tuple[datetime, str, float]] = []
         for pair in raw:
-            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            if not isinstance(pair, (list, tuple)) or len(pair) < 2:
                 continue
             try:
-                obs_day = date.fromisoformat(str(pair[0]))
+                day_s = str(pair[0])
+                obs_day = date.fromisoformat(day_s)
                 val = float(pair[1])
             except (TypeError, ValueError):
                 continue
             if not math.isfinite(val):
                 continue
-            items.append((release_datetime(sid, obs_day), str(pair[0]), val))
+            items.append((release_datetime(sid, obs_day), day_s, val))
         items.sort(key=lambda item: (item[0], item[1]))
-        released_map[sid] = items
+        released_rel[sid] = [it[0] for it in items]
+        released_tuples[sid] = [(it[1], it[2], it[0]) for it in items]
 
-    # 2. 预处理基准 ETF 的日期 -> (close, ma50, ma200, ret_5d_pct, ret_20d_pct) 严格因果查找表
-    def _prep_bm(symbol: str) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def _pub_prefix(sid: str, cutoff: datetime) -> list[tuple[str, float, datetime]]:
+        rels = released_rel.get(sid) or []
+        if not rels:
+            return []
+        end = bisect_right(rels, cutoff)
+        if end <= 0:
+            return []
+        seq = released_tuples[sid][:end]
+        # 与 published_series 一致按 obs_date 升序（正常发布单调时已自然有序）
+        if len(seq) > 1 and any(seq[i][0] > seq[i + 1][0] for i in range(len(seq) - 1)):
+            seq = sorted(seq, key=lambda x: x[0])
+        return seq
+
+    # 2. 预处理基准与板块 ETF 严格因果分段连续序列（绝不跨越断档或使用未来数据）
+    def _prep_bm(symbol: str) -> dict[str, Any]:
         frame = bm.get(symbol)
         if frame is None or frame.empty:
-            return [], np.array([]), np.array([]), np.array([]), np.array([])
+            return {"dates": [], "close": np.array([]), "ma50": np.array([]), "ma200": np.array([]), "r5": np.array([]), "hv20": np.array([]), "seg_len": np.array([])}
         reg = frame[frame["session"] == "regular"] if "session" in frame.columns else frame
         if reg.empty:
-            return [], np.array([]), np.array([]), np.array([]), np.array([])
+            return {"dates": [], "close": np.array([]), "ma50": np.array([]), "ma200": np.array([]), "r5": np.array([]), "hv20": np.array([]), "seg_len": np.array([])}
         ts = pd.to_datetime(reg["timestamp"], utc=True, errors="coerce")
-        closes = pd.to_numeric(reg["close"], errors="coerce")
-        valid = ts.notna() & closes.notna() & np.isfinite(closes) & (closes > 0)
-        sub = pd.DataFrame({"d": ts[valid].dt.tz_convert(NY).dt.strftime("%Y-%m-%d"), "c": closes[valid].to_numpy(dtype=float)})
-        sub = sub.drop_duplicates("d", keep="last").sort_values("d", kind="stable")
-        if sub.empty:
-            return [], np.array([]), np.array([]), np.array([]), np.array([])
-        c_ser = pd.Series(sub["c"].to_numpy(dtype=float))
-        ma50 = c_ser.rolling(50, min_periods=50).mean().to_numpy(dtype=float)
-        ma200 = c_ser.rolling(200, min_periods=200).mean().to_numpy(dtype=float)
-        r5 = ((c_ser / c_ser.shift(5)) - 1.0).to_numpy(dtype=float) * 100.0
-        return sub["d"].tolist(), c_ser.to_numpy(dtype=float), ma50, ma200, r5
+        closes = pd.to_numeric(reg["close"], errors="coerce").to_numpy(dtype=float)
+        highs = pd.to_numeric(reg["high"], errors="coerce").to_numpy(dtype=float) if "high" in reg.columns else closes
+        lows = pd.to_numeric(reg["low"], errors="coerce").to_numpy(dtype=float) if "low" in reg.columns else closes
+        opens = pd.to_numeric(reg["open"], errors="coerce").to_numpy(dtype=float) if "open" in reg.columns else None
+        valid = ts.notna().to_numpy(dtype=bool) & np.isfinite(closes) & (closes > 0) & np.isfinite(highs) & (highs > 0) & np.isfinite(lows) & (lows > 0) & (highs >= lows)
+        if opens is not None:
+            valid = valid & np.isfinite(opens) & (opens > 0) & (highs >= np.maximum(opens, closes) - 1e-9) & (lows <= np.minimum(opens, closes) + 1e-9)
+        d_raw = ts.dt.tz_convert(NY).dt.strftime("%Y-%m-%d").to_numpy(dtype=object)
+        # 按日期去重保留最后一条（同时保留有效位，让断档行重置连续段长度）
+        dedup_idx: dict[str, int] = {}
+        ordered_rows: list[tuple[str, float, bool]] = []
+        for idx_r in range(len(reg)):
+            d_val = d_raw[idx_r]
+            if not isinstance(d_val, str) or not d_val:
+                continue
+            item = (d_val, float(closes[idx_r]) if valid[idx_r] else np.nan, bool(valid[idx_r]))
+            if d_val in dedup_idx:
+                ordered_rows[dedup_idx[d_val]] = item
+            else:
+                dedup_idx[d_val] = len(ordered_rows)
+                ordered_rows.append(item)
+        ordered_rows.sort(key=lambda x: x[0])
+        m = len(ordered_rows)
+        if m == 0:
+            return {"dates": [], "close": np.array([]), "ma50": np.array([]), "ma200": np.array([]), "r5": np.array([]), "hv20": np.array([]), "seg_len": np.array([])}
+        d_list = [x[0] for x in ordered_rows]
+        c_arr = np.array([x[1] for x in ordered_rows], dtype=float)
+        v_arr = np.array([x[2] for x in ordered_rows], dtype=bool)
+        ma50 = np.full(m, np.nan, dtype=float)
+        ma200 = np.full(m, np.nan, dtype=float)
+        r5 = np.full(m, np.nan, dtype=float)
+        hv20 = np.full(m, np.nan, dtype=float)
+        seg_len = np.zeros(m, dtype=int)
+        run_len = 0
+        for i in range(m):
+            if not v_arr[i]:
+                run_len = 0
+                continue
+            run_len += 1
+            seg_len[i] = run_len
+            if run_len >= 50:
+                ma50[i] = float(np.mean(c_arr[i - 49 : i + 1]))
+            if run_len >= 200:
+                ma200[i] = float(np.mean(c_arr[i - 199 : i + 1]))
+            if run_len >= 6 and c_arr[i - 5] > 0:
+                r5[i] = round((c_arr[i] / c_arr[i - 5] - 1.0) * 100.0, 2)
+            if run_len >= 21:
+                lr = np.diff(np.log(c_arr[i - 20 : i + 1]))
+                hv_v = finite(float(np.std(lr, ddof=1) * math.sqrt(252.0) * 100.0))
+                if hv_v is not None:
+                    hv20[i] = round(hv_v, 2)
+        return {"dates": d_list, "close": c_arr, "ma50": ma50, "ma200": ma200, "r5": r5, "hv20": hv20, "seg_len": seg_len}
 
-    bm_cache: dict[str, tuple[list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-    sector_syms = [s for s in ("XLK.US", "XLY.US", "XLC.US", "XLF.US", "XLI.US", "XLE.US", "XLB.US", "XLRE.US", "XLV.US", "XLP.US", "XLU.US") if s in bm]
-    for sym in ("SPY.US", "HYG.US", "IEF.US", "IBIT.US", "GLD.US", *sector_syms):
+    core_sector_syms = ("XLK.US", "XLY.US", "XLC.US", "XLF.US", "XLI.US", "XLE.US", "XLB.US", "XLRE.US", "XLV.US", "XLP.US", "XLU.US")
+    sector_syms = [s for s in core_sector_syms if s in bm]
+    bm_cache: dict[str, dict[str, Any]] = {}
+    for sym in ("SPY.US", "QQQ.US", "RSP.US", "IWM.US", "HYG.US", "IEF.US", "IBIT.US", "GLD.US", *sector_syms):
         if sym in bm:
             bm_cache[sym] = _prep_bm(sym)
 
-    def _bm_at(sym: str, day_str: str) -> tuple[float | None, float | None, float | None, float | None]:
+    def _bm_at(sym: str, day_str: str) -> tuple[float | None, float | None, float | None, float | None, float | None]:
         pack = bm_cache.get(sym)
-        if not pack or not pack[0]:
-            return None, None, None, None
-        d_list, c_arr, m50_arr, m200_arr, r5_arr = pack
-        pos = bisect_right(d_list, day_str) - 1
+        if not pack or not pack["dates"]:
+            return None, None, None, None, None
+        pos = bisect_right(pack["dates"], day_str) - 1
         if pos < 0:
-            return None, None, None, None
+            return None, None, None, None, None
         return (
-            finite(c_arr[pos]),
-            finite(m50_arr[pos]),
-            finite(m200_arr[pos]),
-            finite(r5_arr[pos]),
+            finite(pack["close"][pos]),
+            finite(pack["ma50"][pos]),
+            finite(pack["ma200"][pos]),
+            finite(pack["r5"][pos]),
+            finite(pack["hv20"][pos]),
         )
 
-    # 3. 逐日推进严格因果指针（dates 若非升序也能通过 bisect_right 保持零前视）
-    fred_times = {sid: [item[0] for item in items] for sid, items in released_map.items()}
-    fred_vals = {sid: [item[2] for item in items] for sid, items in released_map.items()}
-    fred_dates = {sid: [item[1] for item in items] for sid, items in released_map.items()}
+    def _prep_ratio_pair(sym_a: str, sym_b: str) -> tuple[list[str], np.ndarray]:
+        pa, pb = bm_cache.get(sym_a), bm_cache.get(sym_b)
+        if not pa or not pb or not pa["dates"] or not pb["dates"]:
+            return [], np.array([])
+        mb = {d: float(c) for d, c in zip(pb["dates"], pb["close"]) if math.isfinite(c) and c > 0}
+        rd: list[str] = []
+        rv: list[float] = []
+        for d, ca in zip(pa["dates"], pa["close"]):
+            if not (math.isfinite(ca) and ca > 0):
+                continue
+            cb = mb.get(d)
+            if cb is not None and cb > 0:
+                rd.append(d)
+                rv.append(float(ca) / cb)
+        return rd, np.array(rv, dtype=float)
 
-    def _fred_prefix(sid: str, cutoff: datetime) -> list[float]:
-        times = fred_times.get(sid) or []
-        if not times:
-            return []
-        end = bisect_right(times, cutoff)
-        return fred_vals[sid][:end]
+    ratio_pairs = {
+        "rsp_spy": _prep_ratio_pair("RSP.US", "SPY.US"),
+        "iwm_spy": _prep_ratio_pair("IWM.US", "SPY.US"),
+        "hyg_ief": _prep_ratio_pair("HYG.US", "IEF.US"),
+        "xly_xlp": _prep_ratio_pair("XLY.US", "XLP.US"),
+        "xlk_xlu": _prep_ratio_pair("XLK.US", "XLU.US"),
+    }
 
-    def _fred_prefix_pairs(sid: str, cutoff: datetime) -> tuple[list[str], list[float]]:
-        times = fred_times.get(sid) or []
-        if not times:
-            return [], []
-        end = bisect_right(times, cutoff)
-        return fred_dates[sid][:end], fred_vals[sid][:end]
+    def _ratio_chg_at(key: str, day_str: str, window: int) -> float | None:
+        rd, rv = ratio_pairs[key]
+        if not rd:
+            return None
+        pos = bisect_right(rd, day_str) - 1
+        if pos < window:
+            return None
+        base = rv[pos - window]
+        if not (math.isfinite(base) and base > 0):
+            return None
+        return round((float(rv[pos]) / float(base) - 1.0) * 100.0, 2)
+
+    # 轻缓存避免周频净流动性与长分位重复运算
+    net_liq_cache: dict[tuple[int, int, int], list[tuple[str, float, datetime]]] = {}
+    pct_cache: dict[tuple[str, int], float | None] = {}
+
+    def _fast_percentile(tag: str, seq: list[tuple[str, float, datetime]], lookback: int, min_samples: int) -> float | None:
+        key = (tag, len(seq))
+        if key in pct_cache:
+            return pct_cache[key]
+        vals = [v for _, v, _ in seq[-lookback:] if math.isfinite(v)]
+        if len(vals) < min_samples:
+            pct_cache[key] = None
+            return None
+        arr = np.asarray(vals, dtype=float)
+        cur = arr[-1]
+        less = int(np.sum(arr < cur))
+        equal = int(np.sum(arr == cur))
+        res = round((less + 0.5 * equal) / len(arr) * 100.0, 1)
+        pct_cache[key] = res
+        return res
 
     rows_out: list[dict[str, Any]] = []
     for day_str in dates:
@@ -2039,139 +2165,212 @@ def rolling_macro_regime(
                     "quadrant_code": "unavailable",
                     "red_count": 0,
                     "green_count": 0,
+                    "available_count": 0,
+                    "unavailable_count": 6,
                     "vix_term_ratio": np.nan,
                     "vix_term_inverted": False,
                     "sector_above_ma50_pct": np.nan,
                     "sector_narrow_divergence": False,
                     "liquidity_crunch": False,
                     "macro_headwind_flag": False,
-                    "macro_exposure_multiplier": 1.0,
+                    "macro_exposure_multiplier": np.nan,
                 }
             )
             continue
 
-        cutoff = datetime(d_obj.year, d_obj.month, d_obj.day, 16, 0, tzinfo=NY)
+        cutoff = datetime.combine(d_obj, cutoff_time, tzinfo=NY)
 
-        # ① 央行净流动性（WALCL - TGA - RRP*1000）近 13 周变化
-        walcl = _fred_prefix("WALCL", cutoff)
-        tga = _fred_prefix("WTREGEN", cutoff)
-        rrp = _fred_prefix("RRPONTSYD", cutoff)
+        # ① 央行与财政水位（与 compute_macro_regime 完全一致：WALCL−TGA−RRP 13周变化 vs 10年 -1σ + SOFR−IORB > 0）
+        walcl = _pub_prefix("WALCL", cutoff)
+        wtregen = _pub_prefix("WTREGEN", cutoff)
+        rrp = _pub_prefix("RRPONTSYD", cutoff)
+        sofr = _pub_prefix("SOFR", cutoff)
+        iorb = _pub_prefix("IORB", cutoff)
+
+        sofr_iorb_bp: float | None = None
+        if sofr and iorb:
+            iorb_map = {d: v for d, v, _ in iorb[-30:]}
+            for d_s, sv, _ in reversed(sofr[-30:]):
+                iv = iorb_map.get(d_s)
+                if iv is not None:
+                    sofr_iorb_bp = round((sv - iv) * 100.0, 1)
+                    break
+
+        nl_key = (len(walcl), len(wtregen), len(rrp))
+        net_liq = net_liq_cache.get(nl_key)
+        if net_liq is None:
+            net_liq = _net_liquidity_series(walcl, wtregen, rrp)
+            net_liq_cache[nl_key] = net_liq
+
         p1_light = "unavailable"
-        if len(walcl) >= 14 and len(tga) >= 14:
-            rrp_now = rrp[-1] * 1000.0 if rrp else 0.0
-            rrp_prev = rrp[-65] * 1000.0 if len(rrp) >= 65 else rrp_now
-            net_now = (walcl[-1] - tga[-1] - rrp_now) / 1000.0
-            net_prev = (walcl[-14] - tga[-14] - rrp_prev) / 1000.0
-            net_chg = net_now - net_prev
-            if net_chg <= -250.0:
+        if net_liq:
+            nl_now = net_liq[-1][1]
+            nl_chg_13w = round(nl_now - net_liq[-14][1], 1) if len(net_liq) >= 14 else None
+            nl_diffs = [net_liq[i][1] - net_liq[i - 13][1] for i in range(13, len(net_liq))]
+            nl_sigma = float(np.std(nl_diffs[-520:], ddof=0)) if len(nl_diffs) >= 52 else None
+            pipe_stress = sofr_iorb_bp is not None and sofr_iorb_bp > 0.0
+            if pipe_stress or (nl_chg_13w is not None and nl_sigma is not None and nl_chg_13w < -nl_sigma):
                 p1_light = "red"
-            elif net_chg <= -50.0:
-                p1_light = "yellow"
-            else:
+            elif nl_chg_13w is not None and nl_chg_13w > 0:
                 p1_light = "green"
+            else:
+                p1_light = "yellow"
 
-        # ② 金融条件 NFCI
-        nfci = _fred_prefix("NFCI", cutoff)
+        # ② 金融条件 NFCI（与 compute_macro_regime 完全一致）
+        nfci = _pub_prefix("NFCI", cutoff)
         p2_light = "unavailable"
         if nfci:
-            nf_now = nfci[-1]
-            nf_chg = nf_now - nfci[-14] if len(nfci) >= 14 else 0.0
-            if nf_now > 0.0 or (nf_now > -0.15 and nf_chg > 0.20):
+            nf_now = nfci[-1][1]
+            nf_chg_13w = round(nf_now - nfci[-14][1], 3) if len(nfci) >= 14 else None
+            fast_tighten = nf_chg_13w is not None and nf_chg_13w >= 0.15
+            if nf_now > 0 and fast_tighten:
                 p2_light = "red"
-            elif nf_now > -0.25 or nf_chg > 0.12:
+            elif nf_now > 0 or fast_tighten:
                 p2_light = "yellow"
-            else:
+            elif nf_chg_13w is not None and nf_chg_13w <= 0.02:
                 p2_light = "green"
+            else:
+                p2_light = "yellow"
 
-        # ③ 信用利差 HY OAS / BAA10Y
-        hy = _fred_prefix("BAMLH0A0HYM2", cutoff)
-        baa = _fred_prefix("BAA10Y", cutoff)
+        # ③ 信用利差（与 compute_macro_regime 完全一致：HY OAS 满 2200 用 HY，否则自动 BAA10Y 计算 10 年分位；<10% 过热标黄）
+        hy_oas = _pub_prefix("BAMLH0A0HYM2", cutoff)
+        baa10y = _pub_prefix("BAA10Y", cutoff)
+        use_hy_primary = len(hy_oas) >= 2200
+        credit_main = hy_oas if use_hy_primary else (baa10y if baa10y else hy_oas)
         p3_light = "unavailable"
-        if hy:
-            hy_now = hy[-1]
-            hy_pct = causal_percentile(hy, 2520, 60)
-            if hy_now >= 5.0 or (hy_pct is not None and hy_pct >= 80.0):
+        if credit_main:
+            cr_now = credit_main[-1][1]
+            cr_tag = "hy" if (use_hy_primary or not baa10y) else "baa"
+            cr_pct = _fast_percentile(cr_tag, credit_main, 2520, 500)
+            cr_prior = _lookup_prior_by_days(credit_main, 91)
+            cr_chg_bp = round((cr_now - cr_prior[1]) * 100.0, 0) if cr_prior else None
+            hy_now = hy_oas[-1][1] if hy_oas else None
+            hy_prior = _lookup_prior_by_days(hy_oas, 91) if hy_oas else None
+            hy_chg_bp = round((hy_now - hy_prior[1]) * 100.0, 0) if (hy_now is not None and hy_prior) else None
+            widen_red = (hy_chg_bp is not None and hy_chg_bp >= 100) or (cr_chg_bp is not None and cr_chg_bp >= 100)
+            if widen_red or (cr_pct is not None and cr_pct >= 80.0):
                 p3_light = "red"
-            elif hy_now >= 4.0 or (hy_pct is not None and hy_pct >= 60.0):
-                p3_light = "yellow"
-            else:
-                p3_light = "green"
-        elif baa:
-            baa_now = baa[-1]
-            if baa_now >= 2.8:
-                p3_light = "red"
-            elif baa_now >= 2.2:
+            elif cr_pct is not None and cr_pct < 10.0:
                 p3_light = "yellow"
             else:
                 p3_light = "green"
 
-        # ④ 实际利率 DFII10
-        dfii = _fred_prefix("DFII10", cutoff)
+        # ④ 利率与曲线（与 compute_macro_regime 完全一致：DFII10 21日急升>=50bp 红；10Y-3M 倒挂/近126日曾倒挂/实际利率+25bp 黄）
+        dfii10 = _pub_prefix("DFII10", cutoff)
+        t10y3m = _pub_prefix("T10Y3M", cutoff)
+        real_10y = dfii10[-1][1] if dfii10 else None
+        real_21d_bp = round((dfii10[-1][1] - dfii10[-22][1]) * 100.0, 0) if len(dfii10) >= 22 else None
+        spread_10_3m_bp = round(t10y3m[-1][1] * 100.0, 2) if t10y3m else None
+        currently_inverted = spread_10_3m_bp is not None and spread_10_3m_bp < 0
+        recent_inverted_6m = (
+            any(v < 0 for _, v, _ in t10y3m[-126:])
+            if t10y3m
+            else currently_inverted
+        )
         p4_light = "unavailable"
-        if dfii:
-            r_now = dfii[-1]
-            r_chg_bp = (r_now - dfii[-22]) * 100.0 if len(dfii) >= 22 else 0.0
-            if r_now >= 2.2 and r_chg_bp >= 25.0:
+        if real_10y is not None:
+            if real_21d_bp is not None and real_21d_bp >= 50:
                 p4_light = "red"
-            elif r_now >= 2.0 or r_chg_bp >= 35.0:
+            elif currently_inverted or recent_inverted_6m or (real_21d_bp is not None and real_21d_bp >= 25):
                 p4_light = "yellow"
             else:
                 p4_light = "green"
 
-        # ⑤ 指数趋势与 11 板块广度
-        spy_c, spy_m50, spy_m200, spy_r5 = _bm_at("SPY.US", day_str)
+        # ⑤ 指数趋势与广度（与 compute_macro_regime 完全一致：SPY/QQQ MA200 + RSP/IWM/HYG 63日比值 + 11板块 MA50 广度 + 防御风格投票）
+        spy_c, _, spy_m200, spy_r5, spy_hv20 = _bm_at("SPY.US", day_str)
+        qqq_c, _, qqq_m200, _, _ = _bm_at("QQQ.US", day_str)
+        qqq_above_ma200 = (qqq_c >= qqq_m200) if (qqq_c is not None and qqq_m200 is not None) else None
+        rsp_spy_63 = _ratio_chg_at("rsp_spy", day_str, 63)
+        iwm_spy_63 = _ratio_chg_at("iwm_spy", day_str, 63)
+        hyg_ief_63 = _ratio_chg_at("hyg_ief", day_str, 63)
+        xly_xlp_20 = _ratio_chg_at("xly_xlp", day_str, 20)
+        xlk_xlu_20 = _ratio_chg_at("xlk_xlu", day_str, 20)
+
         trend_axis = "unavailable"
         p5_light = "unavailable"
         sector_above_pct = np.nan
         narrow_div = False
         if spy_c is not None and spy_m200 is not None:
-            above_200 = spy_c >= spy_m200
-            trend_axis = "up" if above_200 else "down"
+            spy_above_ma200 = spy_c >= spy_m200
             sec_valid = 0
             sec_above50 = 0
             for s_sym in sector_syms:
-                sc, sm50, _, _ = _bm_at(s_sym, day_str)
+                sc, sm50, _, _, _ = _bm_at(s_sym, day_str)
                 if sc is not None and sm50 is not None:
                     sec_valid += 1
                     if sc >= sm50:
                         sec_above50 += 1
-            if sec_valid >= 6:
+            if sec_valid > 0:
                 sector_above_pct = round(sec_above50 / sec_valid * 100.0, 1)
-                narrow_div = bool(above_200 and sector_above_pct < 40.0)
-            if not above_200:
-                p5_light = "red"
-            elif narrow_div or (spy_m50 is not None and spy_c < spy_m50):
-                p5_light = "yellow"
-            else:
-                p5_light = "green"
+            narrow_leadership = bool(sec_valid >= 8 and (sec_above50 / sec_valid) <= 0.40)
+            narrow_div = bool(spy_above_ma200 and narrow_leadership)
 
-        # ⑥ 波动与期限结构 VIX / VIX3M（按观测日同日交集匹配，防单序列滞后错配）+ 美元
-        vix_d, vix = _fred_prefix_pairs("VIXCLS", cutoff)
-        vxv_d, vxv = _fred_prefix_pairs("VXVCLS", cutoff)
-        dxy = _fred_prefix("DTWEXBGS", cutoff)
-        vix_now = vix[-1] if vix else None
-        vix_ratio = None
-        if vix_d and vxv_d:
-            vxv_map = dict(zip(vxv_d[-30:], vxv[-30:]))
-            for od, ov in zip(reversed(vix_d[-30:]), reversed(vix[-30:])):
-                m_vxv = vxv_map.get(od)
+            style_votes = 0
+            for val_20 in (xly_xlp_20, xlk_xlu_20):
+                if val_20 is not None:
+                    if val_20 >= 1.0:
+                        style_votes += 1
+                    elif val_20 <= -1.0:
+                        style_votes -= 1
+            if hyg_ief_63 is not None:
+                if hyg_ief_63 >= 0.5:
+                    style_votes += 1
+                elif hyg_ief_63 <= -0.5:
+                    style_votes -= 1
+            defensive_tilt = style_votes <= -2
+
+            hyg_down = hyg_ief_63 is not None and hyg_ief_63 < -0.5
+            rsp_down = rsp_spy_63 is not None and rsp_spy_63 < -1.0
+            iwm_down = iwm_spy_63 is not None and iwm_spy_63 < -1.0
+            breadth_diverging = (rsp_down and iwm_down) or narrow_leadership
+
+            if (not spy_above_ma200 and (hyg_down or qqq_above_ma200 is False)) or (
+                not spy_above_ma200 and hyg_ief_63 is None
+            ):
+                p5_light = "red"
+                trend_axis = "down"
+            elif spy_above_ma200 and not breadth_diverging and not hyg_down and not defensive_tilt:
+                p5_light = "green"
+                trend_axis = "up"
+            else:
+                p5_light = "yellow"
+                trend_axis = "up" if spy_above_ma200 else "down"
+
+        # ⑥ 波动与美元（与 compute_macro_regime 完全一致：VIX > 25 / VRP < 0 / VIX倒挂 红；美元13周>=5% / VIX>=20 / 趋平 黄）
+        vix = _pub_prefix("VIXCLS", cutoff)
+        vxv = _pub_prefix("VXVCLS", cutoff)
+        dxy = _pub_prefix("DTWEXBGS", cutoff)
+        vix_now = vix[-1][1] if vix else None
+        vix_ratio: float | None = None
+        if vix and vxv:
+            vxv_map = {d: val for d, val, _ in vxv[-30:] if val > 0}
+            for d_v, val_v, _ in reversed(vix[-30:]):
+                m_vxv = vxv_map.get(d_v)
                 if m_vxv is not None and m_vxv > 0:
-                    vix_ratio = round(ov / m_vxv, 3)
+                    vix_ratio = round(val_v / m_vxv, 3)
                     break
         vix_inv = bool(vix_ratio is not None and vix_ratio > 1.0)
+        vix_flat = bool(vix_ratio is not None and 0.95 <= vix_ratio <= 1.0)
         p6_light = "unavailable"
-        if vix_now is not None:
-            dxy_chg = ((dxy[-1] / dxy[-65]) - 1.0) * 100.0 if len(dxy) >= 65 and dxy[-65] > 0 else 0.0
-            if vix_inv or vix_now >= 25.0:
+        if vix or dxy or vxv:
+            dxy_now = dxy[-1][1] if dxy else None
+            dxy_prior = _lookup_prior_by_days(dxy, 91) if dxy else None
+            dxy_chg_13w_pct = (
+                round((dxy_now / dxy_prior[1] - 1.0) * 100.0, 2)
+                if (dxy_now is not None and dxy_prior and dxy_prior[1] > 0)
+                else None
+            )
+            vrp_var = round(vix_now * vix_now - spy_hv20 * spy_hv20, 1) if (vix_now is not None and spy_hv20 is not None) else None
+            if (vix_now is not None and vix_now > 25.0) or (vrp_var is not None and vrp_var < 0.0) or vix_inv:
                 p6_light = "red"
-            elif (vix_ratio is not None and vix_ratio >= 0.95) or vix_now >= 20.0 or dxy_chg >= 5.0:
+            elif (dxy_chg_13w_pct is not None and dxy_chg_13w_pct >= 5.0) or (vix_now is not None and vix_now >= 20.0) or vix_flat:
                 p6_light = "yellow"
             else:
                 p6_light = "green"
 
         # 跨资产全面流动性挤兑检测（股 + 金/币同跌且 VIX 飙升或倒挂）
-        _, _, _, gld_r5 = _bm_at("GLD.US", day_str)
-        _, _, _, ibit_r5 = _bm_at("IBIT.US", day_str)
+        _, _, _, gld_r5, _ = _bm_at("GLD.US", day_str)
+        _, _, _, ibit_r5, _ = _bm_at("IBIT.US", day_str)
         crunch = bool(
             spy_r5 is not None
             and spy_r5 <= -3.0
@@ -2184,6 +2383,7 @@ def rolling_macro_regime(
 
         lights = [p1_light, p2_light, p3_light, p4_light, p5_light, p6_light]
         avail_cnt = sum(1 for x in lights if x != "unavailable")
+        unavail_cnt = 6 - avail_cnt
         red_cnt = sum(1 for x in lights if x == "red")
         green_cnt = sum(1 for x in lights if x == "green")
 
@@ -2205,8 +2405,11 @@ def rolling_macro_regime(
         else:
             q_code = "unavailable"
 
+        macro_avail = avail_cnt >= 2 and q_code != "unavailable"
         headwind = bool(red_cnt >= 4 or q_code == "headwind" or vix_inv or crunch)
-        if headwind:
+        if not macro_avail and not headwind:
+            mult: float = np.nan
+        elif headwind:
             mult = 0.70
         elif red_cnt == 3 or q_code == "divergence" or narrow_div:
             mult = 0.85
@@ -2216,10 +2419,12 @@ def rolling_macro_regime(
         rows_out.append(
             {
                 "date": day_str,
-                "macro_available": avail_cnt >= 2,
+                "macro_available": macro_avail,
                 "quadrant_code": q_code,
                 "red_count": red_cnt,
                 "green_count": green_cnt,
+                "available_count": avail_cnt,
+                "unavailable_count": unavail_cnt,
                 "vix_term_ratio": vix_ratio if vix_ratio is not None else np.nan,
                 "vix_term_inverted": vix_inv,
                 "sector_above_ma50_pct": sector_above_pct,

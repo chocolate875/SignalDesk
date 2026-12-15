@@ -31,7 +31,9 @@ from .models import (
     BacktestCompareRequest,
     BacktestRequest,
     Credentials,
+    HorizonMatrixRequest,
     NotificationEnvelope,
+    ScriptValidateRequest,
     Settings,
     StrategyPortfolio,
     utcnow,
@@ -40,6 +42,7 @@ from .operators import REGISTRY
 from .security import data_directory, safe_snapshot, session_token
 from .service import Monitor
 from .storage import Store
+from .strategy_dsl import ScriptValidationError, validate_script_bundle
 
 
 def local_origin(origin: str | None, host: str | None) -> bool:
@@ -684,6 +687,20 @@ def create_app(
     async def backtest_strategies():
         return _sanitize_json(monitor.backtest_catalog())
 
+    @app.post("/api/backtest/validate-script")
+    async def validate_backtest_script(payload: ScriptValidateRequest):
+        try:
+            info = validate_script_bundle(payload.buy_expr, payload.sell_expr, payload.stop_expr)
+            return _sanitize_json(
+                {
+                    "valid": True,
+                    "referenced_factors": info["referenced_factors"],
+                    "engines": info["engines"],
+                }
+            )
+        except ScriptValidationError as error:
+            return _sanitize_json({"valid": False, "error": str(error)})
+
     @app.get("/api/strategy-portfolios")
     async def list_strategy_portfolios():
         return _sanitize_json({"portfolios": monitor.strategy_portfolios()})
@@ -722,6 +739,14 @@ def create_app(
     async def compare_backtest_endpoint(payload: BacktestCompareRequest):
         try:
             result = await monitor.compare_backtest_jobs(payload)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json(result)
+
+    @app.post("/api/backtest/horizons")
+    async def horizon_matrix_endpoint(payload: HorizonMatrixRequest):
+        try:
+            result = await monitor.run_horizon_matrix_job(payload)
         except ValueError as error:
             raise HTTPException(400, str(error)) from None
         return _sanitize_json(result)

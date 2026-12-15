@@ -1,5 +1,18 @@
 # 版本验收记录
 
+## 2026-12-15 开放因子脚本化、看板/回测口径统一修复与「多起点回测」多周期矩阵看板
+
+- **三轮回测研究结论落地与核心口径修复**
+  - **波浪未确认拐点投票修复（[wave_trend.py](../signaldesk/wave_trend.py)）**：合并 `review.patch`，将道氏结构趋势投票严格收敛至最后 4 个已确认拐点（保留末端未确认拐点用于图表绘制），消除看板 `compute_wave_trend()` 与滚动 `rolling_wave_trend_signals()` 的方向与防守位差异并新增回归单测。
+  - **宏观六分项口径统一与缺数诚实处理（[macro.py](../signaldesk/macro.py)、[strategy_dsl.py](../signaldesk/strategy_dsl.py)、[backtest.py](../signaldesk/backtest.py)）**：重构 `rolling_macro_regime()`，完整对齐 `compute_macro_regime()` 的全部六分项规则（含 `WALCL−TGA−RRP` 10 年 `-1σ` 与 `SOFR−IORB > 0`、`NFCI`、`HY OAS/BAA10Y` 10 年分位与 `<10%` 过热、`DFII10` 与 `T10Y3M` 倒挂、`SPY/QQQ/RSP/IWM/HYG/IEF` + 11 板块广度与进攻防御风格、`VIX/VIX3M` 与 `SPY HV20` VRP）；在真实 35 个月末研究样本（`2024-01` 至 `2026-11`，含 `2024-04-30`）上验证 `16:00 ET` 与 `16:30 ET` 两种截断下 **红灯差异 = `0/35`、象限差异 = `0/35`**（修复前为 `13/35` 与 `7/35`）；新增 `unavailable_count`/`missing_pillars` 及 `macro_available` 因子，宏观缺失时 `not macro_headwind` 返回 `False`，绝不把未知当成风险解除。
+  - **未复权拆股断点检测与 252 日预热收紧（[history_sources.py](../signaldesk/history_sources.py)、[service.py](../signaldesk/service.py)、[factors.py](../signaldesk/factors.py)）**：实现 `detect_unadjusted_split_gaps()` 并接入多源拉取与回测质检，实测精准捕获 2025-12-05 `XLK/XLY/XLU/XLB` 2:1 未复权台阶，对已连续复权的 `XLE`、16 只新组实盘样本及盘中暴跌零误报；`high_52w_ratio` 在看板与滚动面板均强制要求满 `252` 根连续已确认日线预热；在 `run_backtest()` 中透出 `SPY.US` 自身残差缺失差异说明与稀疏成交在场比例提示。
+- **开放因子安全脚本工作室、组合层契约预留与「多起点回测」多周期矩阵**
+  - **安全 AST 脚本引擎与前端工作室（[strategy_dsl.py](../signaldesk/strategy_dsl.py)、[models.py](../signaldesk/models.py)、[app.py](../signaldesk/app.py)、[StrategyLab.tsx](../frontend/src/StrategyLab.tsx)）**：开放 67 个严格因果因子与 13 个因果函数，支持 `POST /api/backtest/validate-script`（LAN 返回 `403`）、点击字典光标处插入、4 项低参数独立基础规则（通道回归 `30/70`、年度高点 `0.80/0.75`、波浪前高、波动加速，未经稳健性验收的多因子模板独立折叠标注为实验）；实测 MA200 / 金叉 / MACD / 唐奇安 20-10 内置策略与同规则 DSL 净值最大差 `<= 1e-12`；组合层 `StrategyPortfolioItem` 向后兼容预留 `strategy_version`、`effective_start_date`、`effective_end_date` 与 `custom_script`。
+  - **多起点多周期回测矩阵（[backtest.py](../signaldesk/backtest.py)、[service.py](../signaldesk/service.py)、[HorizonMatrixView.tsx](../frontend/src/HorizonMatrixView.tsx)、[style.css](../frontend/src/style.css)）**：新增 `run_horizon_matrix()` 与本地专用 `POST /api/backtest/horizons`（LAN `403`）及因果复用缓存；在研究新组 16 股（`2024-07` 至 `2026-11`，通道 `30/70`，单边 `10 bp`）上精确复现 **12 月滚动 `16 × 18` 双达标 `129/288`**、**12 月不重叠 `16 × 2` 双达标 `14/32`**，且与单次 `run_single_asset_strategy()` 逐格 `0.00` 误差对齐；前端提供 `3/6/12/24/36/60/120` 月与完整样本切换、逐月滚动/不重叠切换、7 状态明暗高对比度色块与图例、单格详情条、一键跳转同窗 K 线复盘与前瞻组合草稿预填。
+- **全量自动化门禁与四视口浏览器实机验收**
+  - 新增 [test_strategy_dsl_and_horizons.py](../tests/test_strategy_dsl_and_horizons.py)（8 大核心场景全覆盖）；全量门禁通过：`ruff check signaldesk tests` 0 告警、CSS 最小字号审计 **`488` 处全达标（`min=12.0px, bad=0`）**、前端 `tsc -b && vite build` 零错误构建、私有运行文件追踪检查通过、全量 `pytest -q` **193 项全部通过**（`192 passed` + 沙箱外 `test_installed_sdk_sends_vault_bearer_without_hmac` 通过）。
+  - 在隔离演示服务完成 **`1440×810`（亮色）、`1280×720`（深色）、`390×844`（深色）与 `360×640`（深色）** 四视口浏览器实机验收：脚本编辑器、67 因子/13 函数字典、语法校验、多起点矩阵滚动/不重叠与期限切换、单格详情与同窗 K 线复盘跳转、窄屏固定首列与矩阵内部横滑全部 `PASS`，全程 **Console errors = 0、Page errors = 0、HTTP >= 400 = 0**；并根据实测反馈即刻修复 `.hm-scroll` 横滑左侧 `5px` 首列漏边与窄侧栏搜索占位符微截断后重新构建审计通过。
+
 ## 2026-12-15 策略与回测工作台 UX 易用性重构（自定义时间区间、智能选股与紧凑策略排版）
 
 - **参考主流专业量化平台（TradingView Strategy Tester / Portfolio Visualizer / Composer / Koyfin）完成交互重构**

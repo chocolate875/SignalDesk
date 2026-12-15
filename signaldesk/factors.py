@@ -211,13 +211,13 @@ def compute_academic_factors(
         else None
     )
 
-    # 2. 全标的统一 52 周高点锚定（George & Hwang 2004）
+    # 2. 全标的统一 52 周高点锚定（George & Hwang 2004；严格要求满 252 根连续已确认日线，不足诚实返回 None）
     win_52w = tail.tail(252)
     high_52w = None
     low_52w = None
     high_52w_ratio = None
     drawdown_52w_pct = None
-    if len(win_52w) >= 60:
+    if len(win_52w) >= 252:
         h52 = finite(float(np.max(win_52w["high"].to_numpy(dtype=float))))
         l52 = finite(float(np.min(win_52w["low"].to_numpy(dtype=float))))
         if h52 is not None and h52 > 0:
@@ -838,8 +838,8 @@ def rolling_academic_panel(
             if k >= 5 and seg_c[k - 5] > 0:
                 ret5_arr[pos] = round((close_now / float(seg_c[k - 5]) - 1.0) * 100.0, 2)
 
-            if k + 1 >= 60:
-                w52_start = max(0, k + 1 - 252)
+            if k + 1 >= 252:
+                w52_start = k + 1 - 252
                 h52 = float(np.max(seg_h[w52_start : k + 1]))
                 if math.isfinite(h52) and h52 > 0:
                     h52_ratio_arr[pos] = round(close_now / h52, 4)
