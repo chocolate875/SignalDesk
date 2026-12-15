@@ -86,7 +86,6 @@ SignalDesk/
 │   ├── agent-workbench-api.md # 策略与回测工作台本机 Agent 操控接口使用指南与调用示例
 │   ├── signals.md           # 算子、fusion-2.0.0 公式、学术因子、宏观与多 Agent 口径字典
 │   ├── research.md          # 量化文献调研与本机 75 股 / 9,307 截面因果回放实证报告
-│   ├── research_todo.md     # 学术精简与高有效指标分阶段实施清单（已全部完成）
 │   └── verification.md      # 历次自动化测试与双分辨率实盘验收记录
 ├── AGENTS.md                # 协作者与 AI 智能体架构交接规范及工程红线
 ├── TODO.md                  # 里程碑归档与下一阶段路线图（选股推荐工作台等）
@@ -180,7 +179,6 @@ uv run signaldesk-replay --output .runtime\replay-demo.json
 - **本机数据目录**默认为 Windows 的 `%LOCALAPPDATA%\SignalDesk` 或 Linux 的 `$XDG_DATA_HOME/signaldesk`（未设置时为 `~/.local/share/signaldesk`）。需要更换目录时，在启动进程的环境中设置 `SIGNALDESK_DATA_DIR`。
 - **凭据加密**在 Windows 上由当前用户的 DPAPI 完成。Linux 用户如需保存或读取长桥、QQ 凭据，须在启动进程的环境中设置 `SIGNALDESK_VAULT_KEY`，并在后续启动时使用同一把 Fernet 密钥。服务默认绑定 `127.0.0.1` 并校验同源会话令牌。
 - **延伸文档**：
-  - 工程交接、Git 同步清单与待续任务说明：[docs/handover.md](docs/handover.md)
   - 个人 rebase、协作 merge、主分支保护与精简后的 GitHub 检查：[CONTRIBUTING.md](CONTRIBUTING.md)
   - 工程规范与模块交接字典：[AGENTS.md](AGENTS.md)
   - 算子、公式与风控口径：[docs/signals.md](docs/signals.md)
