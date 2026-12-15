@@ -11850,3 +11850,270 @@ html.theme-switching *::after {
   justify-content: space-between;
   gap: 8px;
 }
+
+/* ==========================================================================
+   方案配方速览条 + 多方案 PK 卡片与配方明细
+   ========================================================================== */
+
+.bt-recipe-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
+
+.bt-recipe-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--sub);
+  white-space: nowrap;
+}
+
+.bt-recipe-strat-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--soft-blue-bg);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.bt-recipe-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+.bt-recipe-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 7px;
+  background: var(--panel-alt);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.bt-recipe-chip strong {
+  font-weight: 700;
+}
+
+.bt-recipe-w {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.bt-recipe-s {
+  color: var(--sub);
+}
+
+.bt-recipe-more-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px dashed var(--line-strong);
+  background: transparent;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.bt-recipe-more-btn:hover {
+  background: var(--soft-blue-bg);
+}
+
+.bt-pk-head-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.bt-pk-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.bt-pk-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-top: 3px solid var(--accent);
+  min-width: 0;
+}
+
+.bt-pk-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bt-pk-card-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.bt-pk-card-name strong {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bt-pk-swatch {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.bt-pk-card-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.bt-pk-card-kpis {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 12.5px;
+  color: var(--sub);
+}
+
+.bt-pk-card-kpis b {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.bt-pk-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.bt-pk-ov-tag {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--soft-blue-bg);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.bt-pk-recipe-details {
+  border-top: 1px solid var(--line);
+  padding-top: 6px;
+}
+
+.bt-pk-recipe-details summary {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--sub);
+  cursor: pointer;
+}
+
+.bt-pk-recipe-details summary:hover {
+  color: var(--accent);
+}
+
+.bt-pk-recipe-body {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bt-pk-item-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.bt-pk-item-list li {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.bt-pk-item-list li em {
+  font-style: normal;
+  color: var(--sub);
+}
+
+.bt-pk-script-preview {
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: var(--sub);
+  word-break: break-all;
+}
+
+.bt-pk-tbl-name {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.bt-pk-tbl-name .bt-pk-swatch {
+  margin-top: 5px;
+}
+
+.bt-pk-tbl-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.bt-pk-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+@media (max-width: 960px) {
+  .bt-pk-cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

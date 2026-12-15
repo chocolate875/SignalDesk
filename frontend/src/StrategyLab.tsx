@@ -92,6 +92,42 @@ const SPLIT_STATUS_LABELS: Record<string, string> = {
   insufficient: "区间偏短 · 暂不拆段",
 };
 
+const COMPARE_PALETTE = ["#2563eb", "#059669", "#d97706", "#7c3aed"];
+
+const WEIGHT_MODE_LABELS: Record<WeightMode, string> = {
+  equal: "等权分配",
+  custom: "自定义配权",
+  inv_vol: "波动率倒数",
+};
+
+const REBALANCE_LABELS: Record<RebalanceFreq, string> = {
+  none: "不再平衡",
+  monthly: "月度再平衡",
+  quarterly: "季度再平衡",
+};
+
+const STRATEGY_SHORT_NAMES: Record<string, string> = {
+  wave_pullback: "波浪回踩",
+  level_band: "点位区间",
+  wave_breakout: "波浪突破",
+  fusion_score: "融合评分",
+  ma200_trend: "年线防守",
+  rsi_bb_pullback: "RSI低吸",
+  buy_and_hold: "买入持有",
+  macd_cross: "MACD交叉",
+  donchian_20_10: "唐奇安突破",
+  custom_script: "自定义脚本",
+};
+
+function shortTicker(sym: string): string {
+  return sym.replace(/\.US$/i, "");
+}
+
+function shortStrategyIdName(id: string | null | undefined, fallback?: string): string {
+  if (!id) return fallback || "";
+  return STRATEGY_SHORT_NAMES[id] ?? fallback ?? id;
+}
+
 function shortBenchmarkName(label: string): string {
   return label.replace(/（[^）]*）|\([^)]*\)/g, "").trim() || label;
 }
@@ -358,6 +394,7 @@ export function StrategyLab({
   const [compareResult, setCompareResult] = useState<BacktestCompareResult | null>(null);
   const [comparing, setComparing] = useState(false);
   const [lastRunSig, setLastRunSig] = useState<string>("");
+  const [recipeExpanded, setRecipeExpanded] = useState(false);
 
   // 本机 Agent 操控工作台联动状态与操作时间线
   const [agentActions, setAgentActions] = useState<WorkbenchActionRecord[]>([]);
@@ -1215,6 +1252,77 @@ export function StrategyLab({
     } finally {
       setComparing(false);
     }
+  };
+
+  const handleClearPk = () => {
+    setPkRuns([]);
+    setCompareResult(null);
+    if (stageTab === "compare" && result) {
+      setStageTab("curve");
+    }
+  };
+
+  const handleLoadPkRun = (run: { label: string; payload: BacktestRequestPayload }) => {
+    const pl = run.payload;
+    const nextItems = (pl.items ?? []).map((it) => ({ ...it }));
+    const hasPerStock = nextItems.some((it) => Boolean(it.strategy_id));
+    const nextStart = pl.start_date ?? "";
+    const nextEnd = pl.end_date ?? "";
+    const nextOverlays: BacktestOverlayOptions = {
+      ...DEFAULT_OVERLAYS,
+      ...(pl.overlays ?? {}),
+    };
+    const nextScript: CustomScriptConfig = pl.custom_script
+      ? {
+          buy_expr: pl.custom_script.buy_expr ?? "",
+          sell_expr: pl.custom_script.sell_expr ?? "",
+          stop_expr: pl.custom_script.stop_expr ?? "",
+        }
+      : customScript;
+    const nextParams = { ...(pl.strategy_params ?? {}) };
+
+    setItems(nextItems);
+    setPerStockStrategy(hasPerStock);
+    setStrategyId(pl.strategy_id);
+    setStrategyParams(nextParams);
+    if (pl.custom_script) {
+      setCustomScript(nextScript);
+      setScriptCheck(null);
+    }
+    setOverlays(nextOverlays);
+    setWeightMode(pl.weight_mode);
+    setRebalance(pl.rebalance);
+    setCostBps(pl.cost_bps);
+    setBenchmark(pl.benchmark);
+    setStartDate(nextStart);
+    setEndDate(nextEnd);
+    setDatePreset(nextStart || nextEnd ? "custom" : "all");
+    setComputeRobustness(Boolean(pl.compute_robustness));
+    setActivePortfolioId(null);
+    setReplaySymbol(pl.include_replay_symbol || nextItems[0]?.symbol || "");
+    setRecipeExpanded(false);
+    setStageTab("curve");
+    setNotice(`已载入 PK 方案「${run.label}」`);
+
+    const sig = JSON.stringify({
+      strategyId: pl.strategy_id,
+      items: nextItems.map((it) => ({
+        symbol: it.symbol,
+        weight: it.weight,
+        strategy_id: hasPerStock ? it.strategy_id : null,
+      })),
+      weightMode: pl.weight_mode,
+      rebalance: pl.rebalance,
+      benchmark: pl.benchmark,
+      costBps: pl.cost_bps,
+      startDate: nextStart,
+      endDate: nextEnd,
+      strategyParams: nextParams,
+      customScript: pl.strategy_id === "custom_script" ? nextScript : null,
+      overlays: nextOverlays,
+      computeRobustness: Boolean(pl.compute_robustness),
+    });
+    void executeBacktest(pl, sig);
   };
 
   const handleSwitchReplaySymbol = (sym: string) => {
@@ -2435,156 +2543,7 @@ export function StrategyLab({
             </div>
           ) : (
             <>
-              {result && (
-                <>
-                  {/* 顶部元信息与告警条 */}
-                  <header className="bt-result-header">
-                    <div className="bt-result-title">
-                      <h2>{result.name}</h2>
-                      <span className="bt-meta-pill tabular">
-                        {result.start_date} ~ {result.end_date}（{result.trading_days} 个交易日）
-                      </span>
-                      <span className="bt-meta-pill">单边费率 {result.cost_bps} bps</span>
-                      {result.cash_reserve_pct > 0 && (
-                        <span className="bt-meta-pill">现金留存 {result.cash_reserve_pct}%</span>
-                      )}
-                      {result.overlays_enabled.map((ovName) => (
-                        <span className="bt-meta-pill accent" key={ovName}>
-                          <Check size={12} aria-hidden="true" />
-                          {ovName}
-                        </span>
-                      ))}
-                    </div>
-                    {result.date_adjusted_note && (
-                      <div className="bt-warn-inline" role="status">
-                        {result.date_adjusted_note}
-                      </div>
-                    )}
-                    {result.data_notes && result.data_notes.length > 0 && (
-                      <div className="bt-warn-inline" role="status">
-                        {result.data_notes.join("；")}
-                      </div>
-                    )}
-                    {configDirty && (
-                      <div className="bt-dirty-banner" role="status">
-                        <span>策略、标的或时间区间已调整，当前仍显示上次结果。</span>
-                        <button
-                          type="button"
-                          className="bt-link-btn"
-                          disabled={running || dateInvalid}
-                          onClick={() => void executeBacktest()}
-                        >
-                          立即运行更新
-                        </button>
-                      </div>
-                    )}
-                    {result.missing_symbols.length > 0 && (
-                      <div className="bt-warn-inline">
-                        {result.missing_reasons && Object.keys(result.missing_reasons).length > 0
-                          ? result.missing_symbols
-                              .map((sym) =>
-                                result.missing_reasons?.[sym]
-                                  ? `${sym}（${result.missing_reasons[sym]}）`
-                                  : sym,
-                              )
-                              .join("；")
-                          : `以下标的暂无足够历史日线已跳过：${result.missing_symbols.join("、")}`}
-                      </div>
-                    )}
-                  </header>
-
-                  {/* 首屏 4 张大白话成绩单卡 */}
-                  <div className="bt-kpi-grid">
-                    <article
-                      className="bt-kpi-card"
-                      title={`策略累计 ${fmtPct(result.headline.total_return_pct, 1)}；相对一直持有 ${fmtPct(result.headline.excess_vs_buy_hold_pct, 1)}，相对 ${result.benchmark_label} ${fmtPct(result.headline.excess_vs_benchmark_pct, 1)}`}
-                    >
-                      <div className="bt-kpi-label">策略累计收益</div>
-                      <div className={`bt-kpi-value tabular ${toneClass(result.headline.total_return_pct)}`}>
-                        {fmtPct(result.headline.total_return_pct, 1)}
-                      </div>
-                      <div className="bt-kpi-sub tabular">
-                        <span>年化 {fmtPct(result.headline.cagr_pct, 1)}</span>
-                        <span>·</span>
-                        <span>一直持有 {fmtPct(result.headline.buy_hold_total_return_pct, 1)}</span>
-                      </div>
-                      <div className="bt-kpi-foot tabular">
-                        同期{shortBenchmarkName(result.benchmark_label)}{" "}
-                        {fmtPct(result.headline.benchmark_total_return_pct, 1)}
-                      </div>
-                    </article>
-
-                    <article
-                      className="bt-kpi-card"
-                      title="最大回撤：净值从高点回落到低点的最大跌幅；最长套牢：跌破前高到重新回本的最长交易日数；夏普越高代表每份波动换来的收益越高（>1 较优）"
-                    >
-                      <div className="bt-kpi-label">最大回撤</div>
-                      <div className="bt-kpi-value tabular tone-text-danger">
-                        {fmtPct(result.headline.max_drawdown_pct, 1, false)}
-                      </div>
-                      <div className="bt-kpi-sub tabular">
-                        <span>最长套牢 {result.headline.max_underwater_days} 个交易日</span>
-                      </div>
-                      <div className="bt-kpi-foot tabular">
-                        平均仓位 {result.trade_stats.avg_exposure_pct.toFixed(0)}% · 夏普{" "}
-                        {fmtNum(result.metrics.sharpe, 2)}
-                      </div>
-                    </article>
-
-                    <article
-                      className="bt-kpi-card"
-                      title={`胜率：盈利笔数占比；盈亏比：平均每笔盈利 ÷ 平均每笔亏损（>1.5 较佳）；手续费按单边 ${result.cost_bps} bps 估算`}
-                    >
-                      <div className="bt-kpi-label">买卖统计</div>
-                      <div className="bt-kpi-value tabular">
-                        {result.headline.trade_count}
-                        <small> 笔</small>
-                      </div>
-                      <div className="bt-kpi-sub tabular">
-                        <span>胜率 {fmtPct(result.headline.win_rate_pct, 1, false)}</span>
-                        <span>·</span>
-                        <span>盈亏比 {fmtNum(result.headline.payoff_ratio, 2)}</span>
-                      </div>
-                      <div className="bt-kpi-foot tabular">
-                        平均持股{" "}
-                        {result.headline.avg_hold_days != null
-                          ? `${result.headline.avg_hold_days.toFixed(0)} 天`
-                          : "—"}{" "}
-                        · 手续费 {result.trade_stats.cost_drag_pct.toFixed(2)}%
-                      </div>
-                    </article>
-
-                    <article
-                      className="bt-kpi-card"
-                      title={`将回测按时间分为前 2/3（早期）和后 1/3（近期）对比，检验策略是否近期失效。${result.split_diagnosis.summary || ""}`}
-                    >
-                      <div className="bt-kpi-label">近期是否依然有效</div>
-                      <div className="bt-kpi-badge-wrap">
-                        <span className={`bt-split-badge tone-${result.headline.split_tone}`}>
-                          {SPLIT_STATUS_LABELS[result.headline.split_status] ?? result.headline.split_label}
-                        </span>
-                      </div>
-                      <div className="bt-kpi-sub">
-                        {result.split_diagnosis.in_sample && result.split_diagnosis.out_sample ? (
-                          <span className="tabular">
-                            前段年化 {fmtPct(result.split_diagnosis.in_sample.cagr_pct, 1)} → 近段{" "}
-                            {fmtPct(result.split_diagnosis.out_sample.cagr_pct, 1)}
-                          </span>
-                        ) : (
-                          <span>需满 90 个交易日才拆段对比</span>
-                        )}
-                      </div>
-                      <div className="bt-kpi-foot">
-                        {result.split_diagnosis.split_date
-                          ? `近段：${result.split_diagnosis.split_date} 起（后 1/3）`
-                          : "当前区间交易日不足"}
-                      </div>
-                    </article>
-                  </div>
-                </>
-              )}
-
-              {/* 右侧主分析分页（零冗长堆叠，一键切曲线 / K线复盘 / 多方案PK / 专业报告） */}
+              {/* 顶部主视角分页：统一归属下方内容，消除「单次成绩单」与「多方案 PK / 多起点」口径错位 */}
               <div className="bt-stage-tabs" role="tablist" aria-label="回测结果分析分页">
                 <button
                   type="button"
@@ -2640,6 +2599,209 @@ export function StrategyLab({
                   <span>专业量化报告</span>
                 </button>
               </div>
+
+              {/* 单次方案专属抬头、配方速览条与 4 张核心成绩单（仅在单次视角显示） */}
+              {result && (stageTab === "curve" || stageTab === "replay" || stageTab === "report") && (() => {
+                const availItems = result.items.filter((it) => it.available);
+                const uniqueStrats = new Set(availItems.map((it) => it.strategy_id));
+                const isMixedStrat = uniqueStrats.size > 1;
+                const visibleItems = recipeExpanded ? availItems : availItems.slice(0, 5);
+                const hiddenCount = Math.max(0, availItems.length - visibleItems.length);
+                return (
+                  <>
+                    <header className="bt-result-header">
+                      <div className="bt-result-title">
+                        <h2>{result.name}</h2>
+                        <span className="bt-meta-pill tabular">
+                          {result.start_date} ~ {result.end_date}（{result.trading_days} 个交易日）
+                        </span>
+                        <span className="bt-meta-pill">单边费率 {result.cost_bps} bps</span>
+                        <span className="bt-meta-pill">
+                          {WEIGHT_MODE_LABELS[result.weight_mode] ?? result.weight_mode} ·{" "}
+                          {REBALANCE_LABELS[result.rebalance] ?? result.rebalance}
+                        </span>
+                        {result.cash_reserve_pct > 0 && (
+                          <span className="bt-meta-pill">现金留存 {result.cash_reserve_pct}%</span>
+                        )}
+                        {result.overlays_enabled.map((ovName) => (
+                          <span className="bt-meta-pill accent" key={ovName}>
+                            <Check size={12} aria-hidden="true" />
+                            {ovName}
+                          </span>
+                        ))}
+                      </div>
+
+                      {/* 方案配方速览条：一眼看清标的、权重与对应策略 */}
+                      {availItems.length > 0 && (
+                        <div className="bt-recipe-strip" aria-label="当前方案成分配方">
+                          <span className="bt-recipe-label">
+                            成分配方（{availItems.length} 只{isMixedStrat ? " · 分股策略" : ""}）
+                          </span>
+                          {!isMixedStrat && (
+                            <span className="bt-recipe-strat-pill">
+                              策略：{shortStrategyIdName(result.strategy_id, result.strategy_name)}
+                            </span>
+                          )}
+                          <div className="bt-recipe-chips">
+                            {visibleItems.map((it) => (
+                              <span
+                                className="bt-recipe-chip tabular"
+                                key={it.symbol}
+                                title={`${it.symbol} ${it.name} · 权重 ${it.weight_pct != null ? `${it.weight_pct.toFixed(0)}%` : "—"} · 策略：${it.strategy_name}`}
+                              >
+                                <strong translate="no">{shortTicker(it.symbol)}</strong>
+                                {availItems.length > 1 && it.weight_pct != null && (
+                                  <span className="bt-recipe-w">{it.weight_pct.toFixed(0)}%</span>
+                                )}
+                                {isMixedStrat && (
+                                  <span className="bt-recipe-s">
+                                    · {shortStrategyIdName(it.strategy_id, it.strategy_name)}
+                                  </span>
+                                )}
+                              </span>
+                            ))}
+                            {availItems.length > 5 && (
+                              <button
+                                type="button"
+                                className="bt-recipe-more-btn"
+                                onClick={() => setRecipeExpanded((v) => !v)}
+                              >
+                                {recipeExpanded ? "收起" : `+${hiddenCount} 只 · 展开`}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {result.date_adjusted_note && (
+                        <div className="bt-warn-inline" role="status">
+                          {result.date_adjusted_note}
+                        </div>
+                      )}
+                      {result.data_notes && result.data_notes.length > 0 && (
+                        <div className="bt-warn-inline" role="status">
+                          {result.data_notes.join("；")}
+                        </div>
+                      )}
+                      {configDirty && (
+                        <div className="bt-dirty-banner" role="status">
+                          <span>策略、标的或时间区间已调整，当前仍显示上次结果。</span>
+                          <button
+                            type="button"
+                            className="bt-link-btn"
+                            disabled={running || dateInvalid}
+                            onClick={() => void executeBacktest()}
+                          >
+                            立即运行更新
+                          </button>
+                        </div>
+                      )}
+                      {result.missing_symbols.length > 0 && (
+                        <div className="bt-warn-inline">
+                          {result.missing_reasons && Object.keys(result.missing_reasons).length > 0
+                            ? result.missing_symbols
+                                .map((sym) =>
+                                  result.missing_reasons?.[sym]
+                                    ? `${sym}（${result.missing_reasons[sym]}）`
+                                    : sym,
+                                )
+                                .join("；")
+                            : `以下标的暂无足够历史日线已跳过：${result.missing_symbols.join("、")}`}
+                        </div>
+                      )}
+                    </header>
+
+                    {/* 首屏 4 张大白话成绩单卡 */}
+                    <div className="bt-kpi-grid">
+                      <article
+                        className="bt-kpi-card"
+                        title={`策略累计 ${fmtPct(result.headline.total_return_pct, 1)}；相对一直持有 ${fmtPct(result.headline.excess_vs_buy_hold_pct, 1)}，相对 ${result.benchmark_label} ${fmtPct(result.headline.excess_vs_benchmark_pct, 1)}`}
+                      >
+                        <div className="bt-kpi-label">策略累计收益</div>
+                        <div className={`bt-kpi-value tabular ${toneClass(result.headline.total_return_pct)}`}>
+                          {fmtPct(result.headline.total_return_pct, 1)}
+                        </div>
+                        <div className="bt-kpi-sub tabular">
+                          <span>年化 {fmtPct(result.headline.cagr_pct, 1)}</span>
+                          <span>·</span>
+                          <span>一直持有 {fmtPct(result.headline.buy_hold_total_return_pct, 1)}</span>
+                        </div>
+                        <div className="bt-kpi-foot tabular">
+                          同期{shortBenchmarkName(result.benchmark_label)}{" "}
+                          {fmtPct(result.headline.benchmark_total_return_pct, 1)}
+                        </div>
+                      </article>
+
+                      <article
+                        className="bt-kpi-card"
+                        title="最大回撤：净值从高点回落到低点的最大跌幅；最长套牢：跌破前高到重新回本的最长交易日数；夏普越高代表每份波动换来的收益越高（>1 较优）"
+                      >
+                        <div className="bt-kpi-label">最大回撤</div>
+                        <div className="bt-kpi-value tabular tone-text-danger">
+                          {fmtPct(result.headline.max_drawdown_pct, 1, false)}
+                        </div>
+                        <div className="bt-kpi-sub tabular">
+                          <span>最长套牢 {result.headline.max_underwater_days} 个交易日</span>
+                        </div>
+                        <div className="bt-kpi-foot tabular">
+                          平均仓位 {result.trade_stats.avg_exposure_pct.toFixed(0)}% · 夏普{" "}
+                          {fmtNum(result.metrics.sharpe, 2)}
+                        </div>
+                      </article>
+
+                      <article
+                        className="bt-kpi-card"
+                        title={`胜率：盈利笔数占比；盈亏比：平均每笔盈利 ÷ 平均每笔亏损（>1.5 较佳）；手续费按单边 ${result.cost_bps} bps 估算`}
+                      >
+                        <div className="bt-kpi-label">买卖统计</div>
+                        <div className="bt-kpi-value tabular">
+                          {result.headline.trade_count}
+                          <small> 笔</small>
+                        </div>
+                        <div className="bt-kpi-sub tabular">
+                          <span>胜率 {fmtPct(result.headline.win_rate_pct, 1, false)}</span>
+                          <span>·</span>
+                          <span>盈亏比 {fmtNum(result.headline.payoff_ratio, 2)}</span>
+                        </div>
+                        <div className="bt-kpi-foot tabular">
+                          平均持股{" "}
+                          {result.headline.avg_hold_days != null
+                            ? `${result.headline.avg_hold_days.toFixed(0)} 天`
+                            : "—"}{" "}
+                          · 手续费 {result.trade_stats.cost_drag_pct.toFixed(2)}%
+                        </div>
+                      </article>
+
+                      <article
+                        className="bt-kpi-card"
+                        title={`将回测按时间分为前 2/3（早期）和后 1/3（近期）对比，检验策略是否近期失效。${result.split_diagnosis.summary || ""}`}
+                      >
+                        <div className="bt-kpi-label">近期是否依然有效</div>
+                        <div className="bt-kpi-badge-wrap">
+                          <span className={`bt-split-badge tone-${result.headline.split_tone}`}>
+                            {SPLIT_STATUS_LABELS[result.headline.split_status] ?? result.headline.split_label}
+                          </span>
+                        </div>
+                        <div className="bt-kpi-sub">
+                          {result.split_diagnosis.in_sample && result.split_diagnosis.out_sample ? (
+                            <span className="tabular">
+                              前段年化 {fmtPct(result.split_diagnosis.in_sample.cagr_pct, 1)} → 近段{" "}
+                              {fmtPct(result.split_diagnosis.out_sample.cagr_pct, 1)}
+                            </span>
+                          ) : (
+                            <span>需满 90 个交易日才拆段对比</span>
+                          )}
+                        </div>
+                        <div className="bt-kpi-foot">
+                          {result.split_diagnosis.split_date
+                            ? `近段：${result.split_diagnosis.split_date} 起（后 1/3）`
+                            : "当前区间交易日不足"}
+                        </div>
+                      </article>
+                    </div>
+                  </>
+                );
+              })()}
 
               {/* 分页 1：收益与回撤曲线 */}
               {stageTab === "curve" && result && (
@@ -2800,22 +2962,40 @@ export function StrategyLab({
                 />
               )}
 
-              {/* 分页 3：多方案同屏 PK */}
+              {/* 分页 3：多方案同屏 PK（独立抬头 + 方案配方卡 + 一键载入深挖） */}
               {stageTab === "compare" && (
-                <section className="bt-chart-card">
+                <section className="bt-chart-card bt-pk-stage">
                   <div className="bt-card-bar">
                     <div className="bt-card-title">
                       <GitCompareArrows size={16} aria-hidden="true" />
-                      <h3>多方案同屏收益 PK（最多 4 套）</h3>
+                      <h3>多方案同屏 PK</h3>
+                      {compareResult?.available && compareResult.start_date && compareResult.end_date && (
+                        <span className="bt-meta-pill tabular">
+                          共同对比区间：{compareResult.start_date} ~ {compareResult.end_date}（
+                          {compareResult.trading_days} 交易日）
+                        </span>
+                      )}
                     </div>
-                    <button
-                      type="button"
-                      className="bt-link-btn"
-                      disabled={running || comparing || !items.length}
-                      onClick={() => void handleAddToCompare()}
-                    >
-                      + 把当前配置加入 PK
-                    </button>
+                    <div className="bt-pk-head-actions">
+                      <button
+                        type="button"
+                        className="bt-link-btn"
+                        disabled={running || comparing || !items.length}
+                        onClick={() => void handleAddToCompare()}
+                      >
+                        + 加入当前配置
+                      </button>
+                      {pkRuns.length > 0 && (
+                        <button
+                          type="button"
+                          className="bt-link-btn"
+                          disabled={comparing}
+                          onClick={handleClearPk}
+                        >
+                          清空队列
+                        </button>
+                      )}
+                    </div>
                   </div>
                   {!compareResult?.available || !compareResult.series ? (
                     <div className="bt-pk-empty">
@@ -2830,6 +3010,137 @@ export function StrategyLab({
                     </div>
                   ) : (
                     <>
+                      {/* 方案配方对比卡（与折线颜色 1:1 对应，支持展开明细与一键载入深挖） */}
+                      <div className="bt-pk-cards" aria-label="参与对比的方案配方卡">
+                        {compareResult.series.map((row, idx) => {
+                          const runIdx = row.orig_index ?? idx;
+                          const matchedRun = pkRuns[runIdx];
+                          const pl = matchedRun?.payload;
+                          const color = COMPARE_PALETTE[idx % COMPARE_PALETTE.length];
+                          const plItems = pl?.items ?? [];
+                          const hasMixed = plItems.some((it) => Boolean(it.strategy_id));
+                          const ovMap = new Map((catalog?.overlays ?? []).map((o) => [o.key, o.label]));
+                          const enabledOvs = pl?.overlays
+                            ? (Object.entries(pl.overlays) as [keyof BacktestOverlayOptions, boolean][])
+                                .filter(([, on]) => Boolean(on))
+                                .map(([k]) => ovMap.get(k) ?? String(k))
+                            : [];
+                          const weightSum = plItems.reduce(
+                            (acc, it) => acc + (Number.isFinite(it.weight) && it.weight > 0 ? it.weight : 0),
+                            0,
+                          );
+                          return (
+                            <article
+                              className="bt-pk-card"
+                              key={`${row.label}-${idx}`}
+                              style={{ borderTopColor: color }}
+                            >
+                              <div className="bt-pk-card-head">
+                                <div className="bt-pk-card-name">
+                                  <i className="bt-pk-swatch" style={{ background: color }} aria-hidden="true" />
+                                  <strong title={row.label}>{row.label}</strong>
+                                </div>
+                                <div className="bt-pk-card-btns">
+                                  {matchedRun && (
+                                    <button
+                                      type="button"
+                                      className="bt-link-btn"
+                                      onClick={() => handleLoadPkRun(matchedRun)}
+                                      title="将这套方案载入左侧配置并打开单次详情与 K 线复盘"
+                                    >
+                                      载入深挖
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="bt-icon-del"
+                                    aria-label={`从 PK 移除 ${row.label}`}
+                                    onClick={() => void handleRemovePk(runIdx)}
+                                  >
+                                    <X size={13} aria-hidden="true" />
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="bt-pk-card-kpis tabular">
+                                <span>
+                                  累计{" "}
+                                  <b className={toneClass(row.total_return_pct)}>
+                                    {fmtPct(row.total_return_pct, 1)}
+                                  </b>
+                                </span>
+                                <span>
+                                  年化 <b>{fmtPct(row.cagr_pct, 1)}</b>
+                                </span>
+                                <span>
+                                  回撤 <b className="tone-text-danger">{fmtPct(row.max_drawdown_pct, 1, false)}</b>
+                                </span>
+                                <span>
+                                  夏普 <b>{fmtNum(row.sharpe, 2)}</b>
+                                </span>
+                              </div>
+
+                              {pl && (
+                                <div className="bt-pk-card-meta">
+                                  <span>
+                                    {plItems.length} 只 · {WEIGHT_MODE_LABELS[pl.weight_mode] ?? pl.weight_mode} ·{" "}
+                                    {REBALANCE_LABELS[pl.rebalance] ?? pl.rebalance}
+                                  </span>
+                                  {enabledOvs.length > 0 && (
+                                    <span className="bt-pk-ov-tag">+{enabledOvs.join(" / ")}</span>
+                                  )}
+                                </div>
+                              )}
+
+                              {pl && plItems.length > 0 && (
+                                <details className="bt-pk-recipe-details">
+                                  <summary>
+                                    查看成分配方（
+                                    {plItems
+                                      .slice(0, 3)
+                                      .map((it) => shortTicker(it.symbol))
+                                      .join("、")}
+                                    {plItems.length > 3 ? ` 等 ${plItems.length} 只` : ""}）
+                                  </summary>
+                                  <div className="bt-pk-recipe-body">
+                                    <ul className="bt-pk-item-list">
+                                      {plItems.map((it) => {
+                                        const pct =
+                                          pl.weight_mode === "equal"
+                                            ? Math.round(100 / plItems.length)
+                                            : pl.weight_mode === "custom"
+                                              ? Math.round(
+                                                  (weightSum > 1.005 ? it.weight / weightSum : it.weight) * 100,
+                                                )
+                                              : null;
+                                        const strat = shortStrategyIdName(
+                                          hasMixed && it.strategy_id ? it.strategy_id : pl.strategy_id,
+                                          row.strategy_name,
+                                        );
+                                        return (
+                                          <li key={it.symbol} className="tabular">
+                                            <strong translate="no">{shortTicker(it.symbol)}</strong>
+                                            <span>{pct != null ? `${pct}%` : "按波动倒数"}</span>
+                                            <em>{strat}</em>
+                                          </li>
+                                        );
+                                      })}
+                                    </ul>
+                                    {pl.strategy_id === "custom_script" && pl.custom_script && (
+                                      <div className="bt-pk-script-preview">
+                                        <div>买：{pl.custom_script.buy_expr}</div>
+                                        <div>卖：{pl.custom_script.sell_expr}</div>
+                                        {pl.custom_script.stop_expr && <div>止损：{pl.custom_script.stop_expr}</div>}
+                                      </div>
+                                    )}
+                                  </div>
+                                </details>
+                              )}
+                            </article>
+                          );
+                        })}
+                      </div>
+
                       <BacktestChart
                         result={result}
                         compareResult={compareResult}
@@ -2837,55 +3148,85 @@ export function StrategyLab({
                         theme={theme}
                         isMobile={isMobile}
                       />
+
                       <div className="bt-table-wrap">
                         <table className="bt-table">
                           <thead>
                             <tr>
-                              <th>方案</th>
+                              <th>方案与配方</th>
                               <th>累计收益</th>
-                              <th>年化 CAGR</th>
+                              <th>年化</th>
                               <th>最大回撤</th>
-                              <th>Sharpe</th>
-                              <th>交易/胜率</th>
-                              <th>样本外</th>
+                              <th>夏普</th>
+                              <th>交易 / 胜率</th>
+                              <th>近期表现</th>
                               <th>操作</th>
                             </tr>
                           </thead>
                           <tbody>
-                            {compareResult.series.map((row, idx) => (
-                              <tr key={`${row.label}-${idx}`}>
-                                <td>
-                                  <strong>{row.label}</strong>
-                                </td>
-                                <td className={`tabular ${toneClass(row.total_return_pct)}`}>
-                                  {fmtPct(row.total_return_pct, 1)}
-                                </td>
-                                <td className={`tabular ${toneClass(row.cagr_pct)}`}>
-                                  {fmtPct(row.cagr_pct, 1)}
-                                </td>
-                                <td className="tabular tone-text-danger">
-                                  {fmtPct(row.max_drawdown_pct, 1, false)}
-                                </td>
-                                <td className="tabular">{fmtNum(row.sharpe, 2)}</td>
-                                <td className="tabular">
-                                  {row.trade_count} 笔 / {fmtPct(row.win_rate_pct, 0, false)}
-                                </td>
-                                <td>
-                                  <span className={`bt-split-badge tone-${row.split_tone}`}>
-                                    {row.split_label}
-                                  </span>
-                                </td>
-                                <td>
-                                  <button
-                                    type="button"
-                                    className="bt-link-btn"
-                                    onClick={() => void handleRemovePk(row.orig_index ?? idx)}
-                                  >
-                                    移除
-                                  </button>
-                                </td>
-                              </tr>
-                            ))}
+                            {compareResult.series.map((row, idx) => {
+                              const runIdx = row.orig_index ?? idx;
+                              const matchedRun = pkRuns[runIdx];
+                              const pl = matchedRun?.payload;
+                              const color = COMPARE_PALETTE[idx % COMPARE_PALETTE.length];
+                              const recipeLine = pl
+                                ? `${pl.items.length}只（${pl.items
+                                    .slice(0, 4)
+                                    .map((it) => shortTicker(it.symbol))
+                                    .join("/")}）· ${REBALANCE_LABELS[pl.rebalance] ?? pl.rebalance}`
+                                : row.strategy_name;
+                              return (
+                                <tr key={`${row.label}-${idx}`}>
+                                  <td>
+                                    <div className="bt-pk-tbl-name">
+                                      <i className="bt-pk-swatch" style={{ background: color }} aria-hidden="true" />
+                                      <div>
+                                        <strong>{row.label}</strong>
+                                        <div className="bt-pk-tbl-sub">{recipeLine}</div>
+                                      </div>
+                                    </div>
+                                  </td>
+                                  <td className={`tabular ${toneClass(row.total_return_pct)}`}>
+                                    {fmtPct(row.total_return_pct, 1)}
+                                  </td>
+                                  <td className={`tabular ${toneClass(row.cagr_pct)}`}>
+                                    {fmtPct(row.cagr_pct, 1)}
+                                  </td>
+                                  <td className="tabular tone-text-danger">
+                                    {fmtPct(row.max_drawdown_pct, 1, false)}
+                                  </td>
+                                  <td className="tabular">{fmtNum(row.sharpe, 2)}</td>
+                                  <td className="tabular">
+                                    {row.trade_count} 笔 / {fmtPct(row.win_rate_pct, 0, false)}
+                                  </td>
+                                  <td>
+                                    <span className={`bt-split-badge tone-${row.split_tone}`}>
+                                      {row.split_label.replace("样本外", "近期")}
+                                    </span>
+                                  </td>
+                                  <td>
+                                    <div className="bt-pk-row-actions">
+                                      {matchedRun && (
+                                        <button
+                                          type="button"
+                                          className="bt-link-btn"
+                                          onClick={() => handleLoadPkRun(matchedRun)}
+                                        >
+                                          载入
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        className="bt-link-btn"
+                                        onClick={() => void handleRemovePk(runIdx)}
+                                      >
+                                        移除
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
                       </div>
