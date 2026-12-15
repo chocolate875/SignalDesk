@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -227,6 +227,19 @@ class StrategyPortfolioItem(StrictModel):
     strategy_id: StrategyId | None = None
 
 
+def _normalize_iso_date(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = date.fromisoformat(text[:10])
+    except ValueError as err:
+        raise ValueError("日期格式需为 YYYY-MM-DD") from err
+    return parsed.isoformat()
+
+
 class StrategyPortfolio(StrictModel):
     id: str = Field(default="", max_length=64)
     name: str = Field(min_length=1, max_length=60)
@@ -234,9 +247,19 @@ class StrategyPortfolio(StrictModel):
     default_strategy_id: StrategyId = "wave_pullback"
     weight_mode: WeightMode = "equal"
     rebalance: RebalanceFreq = "none"
+    start_date: str | None = None
+    end_date: str | None = None
     items: list[StrategyPortfolioItem] = Field(min_length=1, max_length=20)
     created_at: float = 0.0
     updated_at: float = 0.0
+
+    @model_validator(mode="after")
+    def _validate_date_range(self):
+        self.start_date = _normalize_iso_date(self.start_date)
+        self.end_date = _normalize_iso_date(self.end_date)
+        if self.start_date and self.end_date and self.start_date >= self.end_date:
+            raise ValueError("回测开始日期必须早于结束日期")
+        return self
 
 
 class BacktestOverlayOptions(StrictModel):
@@ -278,6 +301,14 @@ class BacktestRequest(StrictModel):
     include_replay_symbol: str | None = None
     compute_marginal_overlays: bool = True
     compute_robustness: bool = False
+
+    @model_validator(mode="after")
+    def _validate_date_range(self):
+        self.start_date = _normalize_iso_date(self.start_date)
+        self.end_date = _normalize_iso_date(self.end_date)
+        if self.start_date and self.end_date and self.start_date >= self.end_date:
+            raise ValueError("回测开始日期必须早于结束日期")
+        return self
 
 
 class BacktestCompareRequest(StrictModel):

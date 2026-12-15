@@ -1060,6 +1060,8 @@ export type StrategyPortfolio = {
   default_strategy_id: StrategyId;
   weight_mode: WeightMode;
   rebalance: RebalanceFreq;
+  start_date?: string | null;
+  end_date?: string | null;
   items: StrategyPortfolioItem[];
   created_at: number;
   updated_at: number;
@@ -1176,6 +1178,11 @@ export type BacktestResult = {
   cost_bps: number;
   start_date: string;
   end_date: string;
+  available_start_date?: string | null;
+  available_end_date?: string | null;
+  requested_start_date?: string | null;
+  requested_end_date?: string | null;
+  date_adjusted_note?: string | null;
   trading_days: number;
   missing_symbols: string[];
   missing_reasons?: Record<string, string>;

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 import numpy as np
@@ -1603,6 +1604,9 @@ def run_backtest(
             for _, row in m_df.iterrows()
         }
 
+    available_start_date = min(p.dates[0] for p in prepared_map.values() if p.dates)
+    available_end_date = max(p.dates[-1] for p in prepared_map.values() if p.dates)
+
     # 1. 主策略组合回测
     port, replay = _run_portfolio_pass(
         norm_items,
@@ -1813,6 +1817,25 @@ def run_backtest(
         for it in norm_items
     ]
 
+    date_notes: list[str] = []
+    if request.start_date:
+        try:
+            d_req = date.fromisoformat(request.start_date)
+            d_act = date.fromisoformat(dates[0])
+            if (d_act - d_req).days > 5:
+                date_notes.append(f"标的最早可用日线始于 {dates[0]}，已自动对齐起点")
+        except ValueError:
+            pass
+    if request.end_date:
+        try:
+            d_req_e = date.fromisoformat(request.end_date)
+            d_act_e = date.fromisoformat(dates[-1])
+            if (d_req_e - d_act_e).days > 5:
+                date_notes.append(f"标的最新已确认日线截至 {dates[-1]}，已自动对齐终点")
+        except ValueError:
+            pass
+    date_adjusted_note = "；".join(date_notes) if date_notes else None
+
     return {
         "available": True,
         "version": BACKTEST_VERSION,
@@ -1826,6 +1849,11 @@ def run_backtest(
         "cost_bps": request.cost_bps,
         "start_date": dates[0],
         "end_date": dates[-1],
+        "available_start_date": available_start_date,
+        "available_end_date": available_end_date,
+        "requested_start_date": request.start_date,
+        "requested_end_date": request.end_date,
+        "date_adjusted_note": date_adjusted_note,
         "trading_days": len(dates),
         "missing_symbols": missing_symbols,
         "items": items_summary,

@@ -574,3 +574,70 @@ def test_audit_regressions_spy_gap_cross_market_rebal_cost_scale_and_sortino():
     if ann_v is not None and dn_v is not None:
         assert dn_v <= ann_v + 0.5
 
+
+def test_custom_date_range_slicing_prewarm_causality_and_validation():
+    """验证自定义回测时间区间：前置指标预热不中断、available 起止边界透传、零未来泄露与非法日期拦截。"""
+    from pydantic import ValidationError
+
+    rules = RuleSettings()
+    bars = make_bars("NVDA.US", "day", NOW)
+    spy_bars = make_benchmark_bars("SPY.US", NOW)
+    frame = enrich(bars, "day", NOW, rules, US)
+    spy_frame = enrich(spy_bars, "day", NOW, rules, US)
+
+    # 1) 非法日期与起止倒置必须被 Pydantic 拦截
+    with pytest.raises(ValidationError):
+        BacktestRequest(
+            strategy_id="ma200_trend",
+            items=[StrategyPortfolioItem(symbol="NVDA.US", weight=1.0)],
+            start_date="2026-06-01",
+            end_date="2026-01-01",
+        )
+    with pytest.raises(ValidationError):
+        BacktestRequest(
+            strategy_id="ma200_trend",
+            items=[StrategyPortfolioItem(symbol="NVDA.US", weight=1.0)],
+            start_date="not-a-date",
+        )
+
+    # 2) 截取 1 年窗口（2025-11-01 ~ 2026-10-30）：MA200 保持预热且返回完整 available 边界
+    req_sub = BacktestRequest(
+        strategy_id="ma200_trend",
+        items=[StrategyPortfolioItem(symbol="NVDA.US", weight=1.0)],
+        start_date="2025-11-01",
+        end_date="2026-10-30",
+        cost_bps=10.0,
+    )
+    res_sub = run_backtest(req_sub, {"NVDA.US": frame}, benchmark_frames={"SPY.US": spy_frame})
+    assert res_sub["available"] is True
+    assert res_sub["start_date"] >= "2025-11-01"
+    assert res_sub["end_date"] <= "2026-10-30"
+    assert res_sub["available_start_date"] < res_sub["start_date"]
+    assert res_sub["available_end_date"] > res_sub["end_date"]
+    assert res_sub["date_adjusted_note"] is None
+    assert 200 <= res_sub["trading_days"] <= 265
+
+    # 3) 破坏性零未来函数校验：篡改 end_date 之后的未来 K 线，区间内曲线与收益 100% 比特一致
+    cut_idx = next(
+        i for i, b in enumerate(bars) if str(b["timestamp"])[:10] > "2026-10-30"
+    )
+    mut_frame = enrich(_perturb_bars(bars, cut_idx, "crash_90pct"), "day", NOW, rules, US)
+    res_mut = run_backtest(req_sub, {"NVDA.US": mut_frame}, benchmark_frames={"SPY.US": spy_frame})
+    assert res_mut["available"] is True
+    assert res_mut["equity_curve"] == res_sub["equity_curve"]
+    assert res_mut["headline"] == res_sub["headline"]
+
+    # 4) 请求起点远早于标的最早可用日线时，自动对齐并给出清晰可读提示
+    req_early = BacktestRequest(
+        strategy_id="buy_and_hold",
+        items=[StrategyPortfolioItem(symbol="NVDA.US", weight=1.0)],
+        start_date="2015-01-01",
+        end_date="2026-10-30",
+    )
+    res_early = run_backtest(req_early, {"NVDA.US": frame}, benchmark_frames={"SPY.US": spy_frame})
+    assert res_early["available"] is True
+    assert res_early["start_date"] == res_early["available_start_date"]
+    assert res_early["date_adjusted_note"] is not None
+    assert "自动对齐起点" in res_early["date_adjusted_note"]
+
+

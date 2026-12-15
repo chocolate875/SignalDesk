@@ -223,7 +223,7 @@ export function BacktestChart({
       grid: {
         left: isMobile ? 48 : 58,
         right: 16,
-        top: 36,
+        top: isMobile ? 54 : 36,
         bottom: 42,
       },
       legend: {

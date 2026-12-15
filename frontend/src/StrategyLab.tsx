@@ -2,16 +2,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   BookmarkPlus,
+  Calendar,
   CandlestickChart as CandleIcon,
   Check,
   ChevronDown,
   GitCompareArrows,
   Layers,
+  ListFilter,
   Loader2,
   Play,
   Plus,
+  Search,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   TrendingUp,
   X,
@@ -51,6 +55,21 @@ type Props = {
   onJumpMonitor?: (symbol: string) => void;
 };
 
+type DatePresetId = "6m" | "1y" | "2y" | "3y" | "ytd" | "all" | "custom";
+type StrategyFilterId = "all" | "trend" | "levels" | "classic";
+type StageTabId = "curve" | "replay" | "compare" | "report";
+
+type UniverseCandidate = {
+  symbol: string;
+  name: string;
+  marketLabel: string;
+  tag: string;
+  isHeld: boolean;
+  isFav: boolean;
+  isEtf: boolean;
+  groups: string[];
+};
+
 const DEFAULT_OVERLAYS: BacktestOverlayOptions = {
   residual_mom_positive: false,
   avoid_fip_jump: false,
@@ -78,7 +97,86 @@ const PARAM_LABELS: Record<
   exit_window: { label: "离场回看窗口", min: 5, max: 30, step: 5, suffix: "日" },
 };
 
-const QUICK_ETFS = ["SPY.US", "QQQ.US", "SOXX.US", "GLD.US"];
+const POPULAR_ETFS: { symbol: string; name: string; tag: string }[] = [
+  { symbol: "SPY.US", name: "标普500 ETF", tag: "宽基ETF" },
+  { symbol: "QQQ.US", name: "纳指100 ETF", tag: "宽基ETF" },
+  { symbol: "IWM.US", name: "罗素2000 ETF", tag: "宽基ETF" },
+  { symbol: "RSP.US", name: "标普等权 ETF", tag: "宽基ETF" },
+  { symbol: "SOXX.US", name: "半导体行业 ETF", tag: "行业ETF" },
+  { symbol: "XLK.US", name: "科技板块 ETF", tag: "行业ETF" },
+  { symbol: "XLF.US", name: "金融板块 ETF", tag: "行业ETF" },
+  { symbol: "XLV.US", name: "医疗板块 ETF", tag: "行业ETF" },
+  { symbol: "XLE.US", name: "能源板块 ETF", tag: "行业ETF" },
+  { symbol: "XLY.US", name: "可选消费 ETF", tag: "行业ETF" },
+  { symbol: "XLU.US", name: "公用事业 ETF", tag: "行业ETF" },
+  { symbol: "GLD.US", name: "黄金 ETF", tag: "商品ETF" },
+  { symbol: "TLT.US", name: "20年+美债 ETF", tag: "债券ETF" },
+  { symbol: "IEF.US", name: "7-10年美债 ETF", tag: "债券ETF" },
+  { symbol: "HYG.US", name: "高收益债 ETF", tag: "债券ETF" },
+  { symbol: "IBIT.US", name: "比特币现货 ETF", tag: "加密ETF" },
+];
+
+const PORTFOLIO_TEMPLATES: {
+  id: string;
+  label: string;
+  items: { symbol: string; weight: number }[];
+  weightMode: WeightMode;
+  rebalance: RebalanceFreq;
+}[] = [
+  {
+    id: "60_40",
+    label: "经典 60/40",
+    items: [
+      { symbol: "SPY.US", weight: 0.6 },
+      { symbol: "IEF.US", weight: 0.4 },
+    ],
+    weightMode: "custom",
+    rebalance: "quarterly",
+  },
+  {
+    id: "tech_core",
+    label: "美股科技核心",
+    items: [
+      { symbol: "NVDA.US", weight: 0.34 },
+      { symbol: "MSFT.US", weight: 0.33 },
+      { symbol: "QQQ.US", weight: 0.33 },
+    ],
+    weightMode: "equal",
+    rebalance: "quarterly",
+  },
+  {
+    id: "all_weather",
+    label: "跨资产全天候",
+    items: [
+      { symbol: "SPY.US", weight: 0.35 },
+      { symbol: "TLT.US", weight: 0.3 },
+      { symbol: "GLD.US", weight: 0.2 },
+      { symbol: "IEF.US", weight: 0.15 },
+    ],
+    weightMode: "custom",
+    rebalance: "quarterly",
+  },
+];
+
+const DATE_PRESETS: { id: Exclude<DatePresetId, "custom">; label: string }[] = [
+  { id: "6m", label: "近6月" },
+  { id: "1y", label: "近1年" },
+  { id: "2y", label: "近2年" },
+  { id: "3y", label: "近3年" },
+  { id: "ytd", label: "今年" },
+  { id: "all", label: "全部" },
+];
+
+const TREND_STRATEGY_IDS = new Set<StrategyId>([
+  "wave_pullback",
+  "wave_breakout",
+  "ma200_trend",
+]);
+const LEVEL_STRATEGY_IDS = new Set<StrategyId>([
+  "level_band",
+  "fusion_score",
+  "rsi_bb_pullback",
+]);
 
 function fmtPct(v: number | null | undefined, digits = 1, signed = true): string {
   if (v == null || !Number.isFinite(v)) return "—";
@@ -96,6 +194,12 @@ function toneClass(v: number | null | undefined): string {
   return v > 0 ? "quote-up" : "quote-down";
 }
 
+function marketLabelFor(sym: string): string {
+  if (sym.endsWith(".HK")) return "港股";
+  if (sym.endsWith(".SH") || sym.endsWith(".SZ")) return "A股";
+  return "美股";
+}
+
 function normalizeTickerInput(raw: string): string {
   const s = raw.trim().toUpperCase();
   if (!s) return "";
@@ -107,6 +211,53 @@ function normalizeTickerInput(raw: string): string {
     return s.startsWith("6") || s.startsWith("9") ? `${s}.SH` : `${s}.SZ`;
   }
   return `${s}.US`;
+}
+
+function parseIsoDate(iso: string): Date | null {
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function formatUtcIso(d: Date): string {
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function computePresetDates(
+  preset: Exclude<DatePresetId, "custom">,
+  anchorEndIso: string,
+  minAvailIso?: string | null,
+): { start: string; end: string } {
+  if (preset === "all") return { start: "", end: "" };
+  const anchor = parseIsoDate(anchorEndIso) ?? new Date();
+  const end = formatUtcIso(anchor);
+  const startDt = new Date(anchor.getTime());
+  if (preset === "6m") {
+    startDt.setUTCMonth(startDt.getUTCMonth() - 6);
+  } else if (preset === "1y") {
+    startDt.setUTCFullYear(startDt.getUTCFullYear() - 1);
+  } else if (preset === "2y") {
+    startDt.setUTCFullYear(startDt.getUTCFullYear() - 2);
+  } else if (preset === "3y") {
+    startDt.setUTCFullYear(startDt.getUTCFullYear() - 3);
+  } else if (preset === "ytd") {
+    startDt.setUTCMonth(0, 1);
+  }
+  let start = formatUtcIso(startDt);
+  if (minAvailIso && start < minAvailIso) {
+    start = minAvailIso;
+  }
+  return { start, end };
+}
+
+function shortStrategyTitle(meta: StrategyMeta): string {
+  return meta.name
+    .replace("经典对照 · ", "")
+    .replace("一直拿着不动 · ", "买入持有 · ");
 }
 
 export function StrategyLab({
@@ -124,6 +275,7 @@ export function StrategyLab({
   const [activePortfolioId, setActivePortfolioId] = useState<string | null>(null);
 
   const [strategyId, setStrategyId] = useState<StrategyId>("wave_pullback");
+  const [strategyFilter, setStrategyFilter] = useState<StrategyFilterId>("all");
   const [strategyParams, setStrategyParams] = useState<Record<string, number | boolean>>({});
   const [items, setItems] = useState<StrategyPortfolioItem[]>(() => {
     const initialSym = selectedSymbol || stocks[0]?.symbol || "NVDA.US";
@@ -135,8 +287,21 @@ export function StrategyLab({
   const [costBps, setCostBps] = useState<number>(10);
   const [overlays, setOverlays] = useState<BacktestOverlayOptions>(DEFAULT_OVERLAYS);
   const [computeRobustness, setComputeRobustness] = useState<boolean>(false);
+  const [perStockStrategy, setPerStockStrategy] = useState<boolean>(false);
 
-  const [symbolInput, setSymbolInput] = useState("");
+  // 时间区间选择（快速档位 + 自定义起止日期）
+  const [datePreset, setDatePreset] = useState<DatePresetId>("all");
+  const [startDate, setStartDate] = useState<string>("");
+  const [endDate, setEndDate] = useState<string>("");
+
+  // 标的智能搜索与自选浏览器
+  const [symbolQuery, setSymbolQuery] = useState("");
+  const [searchFocused, setSearchFocused] = useState(false);
+  const [activeSuggestIdx, setActiveSuggestIdx] = useState(0);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerFilter, setPickerFilter] = useState<string>("all");
+
+  // 已保存组合抽屉/弹层
   const [saveModalOpen, setSaveModalOpen] = useState(false);
   const [saveName, setSaveName] = useState("");
   const [saveDesc, setSaveDesc] = useState("");
@@ -148,7 +313,9 @@ export function StrategyLab({
   const [result, setResult] = useState<BacktestResult | null>(null);
   const [replaySymbol, setReplaySymbol] = useState<string>("");
 
-  const [chartMode, setChartMode] = useState<"equity" | "drawdown" | "compare">("equity");
+  // 右侧分析主视图分页（TradingView Strategy Tester 风格）
+  const [stageTab, setStageTab] = useState<StageTabId>("curve");
+  const [curveSubMode, setCurveSubMode] = useState<"equity" | "drawdown">("equity");
   const [showMa, setShowMa] = useState(true);
   const [showChannel, setShowChannel] = useState(true);
   const [showLevels, setShowLevels] = useState(false);
@@ -161,27 +328,103 @@ export function StrategyLab({
 
   const initialAutoRan = useRef(false);
   const reqIdRef = useRef(0);
+  const searchBoxRef = useRef<HTMLDivElement | null>(null);
+
+  // 点击外部关闭搜索联想下拉
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (searchBoxRef.current && !searchBoxRef.current.contains(e.target as Node)) {
+        setSearchFocused(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, []);
+
+  // 合并用户持仓/自选与热门大类/行业 ETF 为统一可检索标的库
+  const universe = useMemo<UniverseCandidate[]>(() => {
+    const map = new Map<string, UniverseCandidate>();
+    for (const s of stocks) {
+      const isHeld = !s.watch_only;
+      const isFav = Boolean(s.favorite);
+      const isEtf = Boolean(s.instrument?.is_fund);
+      map.set(s.symbol, {
+        symbol: s.symbol,
+        name: s.name || s.symbol,
+        marketLabel: marketLabelFor(s.symbol),
+        tag: isHeld ? "持仓" : isFav ? "★收藏" : isEtf ? "ETF" : "自选",
+        isHeld,
+        isFav,
+        isEtf,
+        groups: s.watchlist_groups ?? [],
+      });
+    }
+    for (const etf of POPULAR_ETFS) {
+      if (!map.has(etf.symbol)) {
+        map.set(etf.symbol, {
+          symbol: etf.symbol,
+          name: etf.name,
+          marketLabel: "美股",
+          tag: etf.tag,
+          isHeld: false,
+          isFav: false,
+          isEtf: true,
+          groups: [],
+        });
+      }
+    }
+    return Array.from(map.values());
+  }, [stocks]);
 
   const stockNameMap = useMemo(() => {
     const m = new Map<string, string>();
-    for (const s of stocks) {
-      if (s.name) m.set(s.symbol, s.name);
+    for (const c of universe) {
+      m.set(c.symbol, c.name);
     }
-    m.set("SPY.US", "标普500 ETF");
-    m.set("QQQ.US", "纳指100 ETF");
-    m.set("SOXX.US", "半导体 ETF");
-    m.set("GLD.US", "黄金 ETF");
     return m;
-  }, [stocks]);
+  }, [universe]);
 
-  const featuredStrategies = useMemo(
-    () => (catalog?.strategies ?? []).filter((s) => s.category === "featured"),
-    [catalog],
-  );
-  const classicStrategies = useMemo(
-    () => (catalog?.strategies ?? []).filter((s) => s.category !== "featured"),
-    [catalog],
-  );
+  const selectedSet = useMemo(() => new Set(items.map((it) => it.symbol)), [items]);
+
+  const filteredSuggestions = useMemo(() => {
+    const q = symbolQuery.trim().toLowerCase();
+    const list = q
+      ? universe.filter((c) => {
+          const bare = c.symbol.replace(/\.(US|HK|SH|SZ)$/i, "").toLowerCase();
+          return (
+            c.symbol.toLowerCase().includes(q) ||
+            bare.includes(q) ||
+            c.name.toLowerCase().includes(q) ||
+            c.tag.toLowerCase().includes(q)
+          );
+        })
+      : universe;
+    return list.slice(0, 10);
+  }, [symbolQuery, universe]);
+
+  const pickerCandidates = useMemo(() => {
+    if (pickerFilter === "all") return universe;
+    if (pickerFilter === "held") return universe.filter((c) => c.isHeld);
+    if (pickerFilter === "fav") return universe.filter((c) => c.isFav);
+    if (pickerFilter === "etf") return universe.filter((c) => c.isEtf);
+    const groupObj = watchlistGroups.find(
+      (g) => String(g.id) === pickerFilter || g.name === pickerFilter,
+    );
+    if (groupObj) {
+      const gSet = new Set(groupObj.symbols);
+      return universe.filter((c) => gSet.has(c.symbol) || c.groups.includes(groupObj.name));
+    }
+    return universe;
+  }, [pickerFilter, universe, watchlistGroups]);
+
+  const visibleStrategies = useMemo(() => {
+    const all = catalog?.strategies ?? [];
+    if (strategyFilter === "all") return all;
+    if (strategyFilter === "trend") return all.filter((s) => TREND_STRATEGY_IDS.has(s.id));
+    if (strategyFilter === "levels") return all.filter((s) => LEVEL_STRATEGY_IDS.has(s.id));
+    return all.filter((s) => s.category !== "featured");
+  }, [catalog, strategyFilter]);
+
   const activeStrategy: StrategyMeta | undefined = useMemo(
     () => (catalog?.strategies ?? []).find((s) => s.id === strategyId),
     [catalog, strategyId],
@@ -211,9 +454,18 @@ export function StrategyLab({
     };
   }, [api]);
 
+  const dateInvalid = Boolean(startDate && endDate && startDate >= endDate);
+
   const buildPayload = useCallback(
-    (overrideReplay?: string): BacktestRequestPayload => {
-      const targetReplay = overrideReplay || replaySymbol || items[0]?.symbol || null;
+    (overrides?: {
+      replay?: string;
+      start_date?: string | null;
+      end_date?: string | null;
+    }): BacktestRequestPayload => {
+      const targetReplay = overrides?.replay || replaySymbol || items[0]?.symbol || null;
+      const effStart =
+        overrides && "start_date" in overrides ? overrides.start_date : startDate || null;
+      const effEnd = overrides && "end_date" in overrides ? overrides.end_date : endDate || null;
       return {
         name:
           activeStrategy?.name ??
@@ -222,12 +474,14 @@ export function StrategyLab({
         items: items.map((it) => ({
           symbol: it.symbol,
           weight: it.weight,
-          strategy_id: it.strategy_id,
+          strategy_id: perStockStrategy ? it.strategy_id : null,
         })),
         weight_mode: weightMode,
         rebalance,
         cost_bps: costBps,
         benchmark,
+        start_date: effStart || null,
+        end_date: effEnd || null,
         strategy_params: strategyParams,
         overlays,
         include_replay_symbol: targetReplay,
@@ -240,25 +494,34 @@ export function StrategyLab({
       benchmark,
       computeRobustness,
       costBps,
+      endDate,
       items,
       overlays,
+      perStockStrategy,
       rebalance,
       replaySymbol,
+      startDate,
       strategyId,
       strategyParams,
       weightMode,
     ],
   );
 
-  const currentConfigSig = useMemo(
-    () =>
+  const serializeConfigSig = useCallback(
+    (overrideDates?: { start: string; end: string }) =>
       JSON.stringify({
         strategyId,
-        items,
+        items: items.map((it) => ({
+          symbol: it.symbol,
+          weight: it.weight,
+          strategy_id: perStockStrategy ? it.strategy_id : null,
+        })),
         weightMode,
         rebalance,
         benchmark,
         costBps,
+        startDate: overrideDates ? overrideDates.start : startDate,
+        endDate: overrideDates ? overrideDates.end : endDate,
         strategyParams,
         overlays,
         computeRobustness,
@@ -267,25 +530,34 @@ export function StrategyLab({
       benchmark,
       computeRobustness,
       costBps,
+      endDate,
       items,
       overlays,
+      perStockStrategy,
       rebalance,
+      startDate,
       strategyId,
       strategyParams,
       weightMode,
     ],
   );
+
+  const currentConfigSig = useMemo(() => serializeConfigSig(), [serializeConfigSig]);
   const configDirty = Boolean(result && lastRunSig && lastRunSig !== currentConfigSig);
 
   const executeBacktest = useCallback(
-    async (customPayload?: BacktestRequestPayload) => {
+    async (customPayload?: BacktestRequestPayload, sigOverride?: string) => {
       const payload = customPayload ?? buildPayload();
       if (!payload.items.length) {
         setError("请至少选择 1 只标的后再运行回测");
         return;
       }
+      if (payload.start_date && payload.end_date && payload.start_date >= payload.end_date) {
+        setError("回测开始日期必须早于结束日期");
+        return;
+      }
       const myReqId = ++reqIdRef.current;
-      const runSig = currentConfigSig;
+      const runSig = sigOverride ?? currentConfigSig;
       setRunning(true);
       setError("");
       setNotice("");
@@ -305,8 +577,8 @@ export function StrategyLab({
         if (res.replay?.symbol) {
           setReplaySymbol(res.replay.symbol);
         }
-        if (chartMode === "compare") {
-          setChartMode("equity");
+        if (stageTab === "compare") {
+          setStageTab("curve");
         }
       } catch (err) {
         if (myReqId !== reqIdRef.current) return;
@@ -317,7 +589,7 @@ export function StrategyLab({
         }
       }
     },
-    [api, buildPayload, chartMode, currentConfigSig],
+    [api, buildPayload, currentConfigSig, stageTab],
   );
 
   // 首次进入策略页自动以默认策略 + 当前标的跑一次，避免空白屏
@@ -327,49 +599,152 @@ export function StrategyLab({
     void executeBacktest();
   }, [catalog, executeBacktest, items.length]);
 
+  // Ctrl+Enter / Cmd+Enter 快捷运行回测
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !running && !dateInvalid && items.length) {
+        e.preventDefault();
+        void executeBacktest();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [dateInvalid, executeBacktest, items.length, running]);
+
   const handleSelectStrategy = (meta: StrategyMeta) => {
     setStrategyId(meta.id);
     setStrategyParams({ ...meta.default_params });
   };
 
-  const addSymbol = (raw: string) => {
-    const sym = normalizeTickerInput(raw);
-    if (!sym) return;
+  const handleApplyDatePreset = (preset: Exclude<DatePresetId, "custom">) => {
+    const anchor = result?.available_end_date || result?.end_date || formatUtcIso(new Date());
+    const { start, end } = computePresetDates(preset, anchor, result?.available_start_date);
+    setDatePreset(preset);
+    setStartDate(start);
+    setEndDate(end);
+    // 已有结果时，点击快捷时间档位即刻平滑重算（TradingView / Portfolio Visualizer 同款体验）
+    if (result && items.length && !running) {
+      const payload = buildPayload({ start_date: start || null, end_date: end || null });
+      const sig = serializeConfigSig({ start, end });
+      void executeBacktest(payload, sig);
+    }
+  };
+
+  const addSymbolsBulk = (raw: string) => {
+    const tokens = raw
+      .split(/[\s,，;；]+/)
+      .map(normalizeTickerInput)
+      .filter(Boolean);
+    if (!tokens.length) return;
     setItems((prev) => {
-      if (prev.some((x) => x.symbol === sym)) return prev;
+      let next = [...prev];
+      let addedCount = 0;
+      for (const sym of tokens) {
+        if (next.some((x) => x.symbol === sym)) continue;
+        if (next.length >= 20) {
+          setNotice("单次组合最多支持 20 只标的");
+          break;
+        }
+        next.push({ symbol: sym, weight: 0.1, strategy_id: null });
+        addedCount += 1;
+      }
+      if (!addedCount) return prev;
+      if (weightMode === "equal") {
+        const eqW = Number((1 / next.length).toFixed(4));
+        next = next.map((x) => ({ ...x, weight: eqW }));
+      } else {
+        const prevSum = prev.reduce((s, r) => s + r.weight, 0);
+        const rem = Math.max(0.05, Number(((1 - prevSum) / addedCount).toFixed(2)));
+        next = next.map((x, i) => (i >= prev.length ? { ...x, weight: rem } : x));
+      }
+      return next;
+    });
+    setSymbolQuery("");
+    setActiveSuggestIdx(0);
+    setSearchFocused(false);
+  };
+
+  const toggleSymbolInBasket = (sym: string) => {
+    setItems((prev) => {
+      const exists = prev.some((x) => x.symbol === sym);
+      if (exists) {
+        if (prev.length <= 1) {
+          setNotice("至少需保留 1 只标的，可直接点击其他标的的「单测」一键替换");
+          return prev;
+        }
+        const next = prev.filter((x) => x.symbol !== sym);
+        if (next.length <= 1 && weightMode !== "equal") {
+          setWeightMode("equal");
+        }
+        if (weightMode === "equal") {
+          const eqW = Number((1 / next.length).toFixed(4));
+          return next.map((x) => ({ ...x, weight: eqW }));
+        }
+        return next;
+      }
       if (prev.length >= 20) {
         setNotice("单次组合最多支持 20 只标的");
         return prev;
       }
-      const nextCount = prev.length + 1;
-      const eqW = Number((1 / nextCount).toFixed(2));
-      const updated = prev.map((x) => (weightMode === "equal" ? { ...x, weight: eqW } : x));
-      const remaining = Math.max(0.05, Number((1 - updated.reduce((s, r) => s + r.weight, 0)).toFixed(2)));
-      return [...updated, { symbol: sym, weight: weightMode === "custom" ? remaining : eqW, strategy_id: null }];
-    });
-    setSymbolInput("");
-  };
-
-  const removeSymbol = (sym: string) => {
-    setItems((prev) => {
-      const next = prev.filter((x) => x.symbol !== sym);
-      if (next.length <= 1 && weightMode !== "equal") {
-        setWeightMode("equal");
+      const next = [...prev, { symbol: sym, weight: 0.1, strategy_id: null }];
+      if (weightMode === "equal") {
+        const eqW = Number((1 / next.length).toFixed(4));
+        return next.map((x) => ({ ...x, weight: eqW }));
       }
+      const prevSum = prev.reduce((s, r) => s + r.weight, 0);
+      const rem = Math.max(0.05, Number((1 - prevSum).toFixed(2)));
+      next[next.length - 1] = { ...next[next.length - 1], weight: rem };
       return next;
     });
   };
 
-  const applySymbolPreset = (syms: string[], label: string) => {
+  const focusSingleSymbol = (sym: string) => {
+    setItems([{ symbol: sym, weight: 1.0, strategy_id: null }]);
+    setWeightMode("equal");
+    setActivePortfolioId(null);
+    setSymbolQuery("");
+    setSearchFocused(false);
+    setNotice(`已切换为单股回测：${sym}`);
+  };
+
+  const applySymbolPreset = (
+    syms: string[],
+    label: string,
+    opts?: {
+      weights?: number[];
+      weightMode?: WeightMode;
+      rebalance?: RebalanceFreq;
+    },
+  ) => {
     const unique = Array.from(new Set(syms)).slice(0, 12);
     if (!unique.length) {
       setNotice(`「${label}」中暂无可用标的`);
       return;
     }
-    const w = Number((1 / unique.length).toFixed(2));
-    setItems(unique.map((s) => ({ symbol: s, weight: w, strategy_id: null })));
+    const eqW = Number((1 / unique.length).toFixed(4));
+    setItems(
+      unique.map((s, idx) => ({
+        symbol: s,
+        weight: opts?.weights?.[idx] ?? eqW,
+        strategy_id: null,
+      })),
+    );
+    if (opts?.weightMode) setWeightMode(opts.weightMode);
+    else setWeightMode("equal");
+    if (opts?.rebalance) setRebalance(opts.rebalance);
     setActivePortfolioId(null);
     setNotice(`已载入「${label}」（${unique.length} 只标的）`);
+  };
+
+  const normalizeWeightsTo100 = () => {
+    setItems((prev) => {
+      const sum = prev.reduce((s, r) => s + (Number.isFinite(r.weight) && r.weight > 0 ? r.weight : 0), 0);
+      if (sum <= 0) {
+        const eq = Number((1 / Math.max(1, prev.length)).toFixed(4));
+        return prev.map((r) => ({ ...r, weight: eq }));
+      }
+      return prev.map((r) => ({ ...r, weight: Number((r.weight / sum).toFixed(4)) }));
+    });
   };
 
   const handleSavePortfolio = async () => {
@@ -384,7 +759,13 @@ export function StrategyLab({
         default_strategy_id: strategyId,
         weight_mode: weightMode,
         rebalance,
-        items,
+        start_date: startDate || null,
+        end_date: endDate || null,
+        items: items.map((it) => ({
+          symbol: it.symbol,
+          weight: it.weight,
+          strategy_id: perStockStrategy ? it.strategy_id : null,
+        })),
       };
       const res = await api<{ portfolio: StrategyPortfolio; portfolios: StrategyPortfolio[] }>(
         activePortfolioId
@@ -412,6 +793,12 @@ export function StrategyLab({
     setWeightMode(pf.weight_mode);
     setRebalance(pf.rebalance);
     setItems(pf.items.map((it) => ({ ...it })));
+    setPerStockStrategy(pf.items.some((it) => Boolean(it.strategy_id)));
+    if (pf.start_date || pf.end_date) {
+      setStartDate(pf.start_date ?? "");
+      setEndDate(pf.end_date ?? "");
+      setDatePreset("custom");
+    }
     const meta = catalog?.strategies.find((s) => s.id === pf.default_strategy_id);
     if (meta) setStrategyParams({ ...meta.default_params });
     setSaveName(pf.name);
@@ -454,7 +841,7 @@ export function StrategyLab({
           timeoutMs: 45000,
         });
         setCompareResult(cmp);
-        if (cmp.available) setChartMode("compare");
+        if (cmp.available) setStageTab("compare");
       } catch (err) {
         setError(err instanceof Error ? err.message : "多方案对比失败");
       } finally {
@@ -468,7 +855,7 @@ export function StrategyLab({
     setPkRuns(nextList);
     if (nextList.length < 2) {
       setCompareResult(null);
-      if (chartMode === "compare") setChartMode("equity");
+      if (stageTab === "compare") setStageTab("curve");
       return;
     }
     setComparing(true);
@@ -488,7 +875,7 @@ export function StrategyLab({
 
   const handleSwitchReplaySymbol = (sym: string) => {
     setReplaySymbol(sym);
-    void executeBacktest(buildPayload(sym));
+    void executeBacktest(buildPayload({ replay: sym }));
   };
 
   const totalCustomWeight = useMemo(
@@ -499,7 +886,6 @@ export function StrategyLab({
     () => Object.values(overlays).filter(Boolean).length,
     [overlays],
   );
-
   const heldSymbols = useMemo(
     () => stocks.filter((s) => !s.watch_only).map((s) => s.symbol),
     [stocks],
@@ -509,147 +895,151 @@ export function StrategyLab({
     [stocks],
   );
 
+  const availMin = result?.available_start_date ?? undefined;
+  const availMax = result?.available_end_date ?? undefined;
+
   return (
-    <div className="bt-workbench" data-mobile={isMobile ? "true" : "false"}>
-      {/* 左侧 3 步配置轨道 */}
-      <aside className="bt-config-rail" aria-label="策略与组合配置">
-        <div className="bt-rail-header">
-          <div>
+    <div className="bt-shell" data-mobile={isMobile ? "true" : "false"}>
+      {/* 顶部全局回测控制条（TradingView / Portfolio Visualizer 风格：时间区间 + 组合切换 + 常驻运行按钮） */}
+      <header className="bt-command-bar" aria-label="回测区间与操作控制栏">
+        <div className="bt-cmd-left">
+          <div className="bt-cmd-brand">
             <h1>策略与回测</h1>
-            <p>T 日收盘确认 → T+1 开盘成交（零未来函数）</p>
+            <span className="bt-version-pill">{catalog?.version ?? "bt-1.1.0"}</span>
           </div>
-          <span className="bt-version-pill">{catalog?.version ?? "bt-1.1.0"}</span>
-        </div>
-
-        {/* 第 1 步 · 选策略 */}
-        <section className="bt-step-card">
-          <div className="bt-step-head">
-            <span className="bt-step-num">1</span>
-            <h2>选择实战策略</h2>
-          </div>
-
-          <div className="bt-strategy-grid" role="radiogroup" aria-label="精选实战策略">
-            {featuredStrategies.map((s) => {
-              const active = s.id === strategyId;
-              return (
-                <button
-                  key={s.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  className={`bt-strategy-card ${active ? "active" : ""}`}
-                  onClick={() => handleSelectStrategy(s)}
-                >
-                  <div className="bt-strategy-top">
-                    <strong>{s.name}</strong>
-                    <span className="bt-style-tag">{s.style}</span>
-                  </div>
-                  <div className="bt-badge-row">
-                    {s.badges.map((b) => (
-                      <span className="bt-mini-badge" key={b}>
-                        {b}
-                      </span>
-                    ))}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-
-          {classicStrategies.length > 0 && (
-            <details className="bt-classic-details">
-              <summary>
-                <span>经典对照（持有 / MACD / 唐奇安）</span>
-                <ChevronDown size={14} aria-hidden="true" />
-              </summary>
-              <div className="bt-classic-row">
-                {classicStrategies.map((s) => (
-                  <button
-                    key={s.id}
-                    type="button"
-                    className={`bt-chip-btn ${s.id === strategyId ? "active" : ""}`}
-                    onClick={() => handleSelectStrategy(s)}
-                  >
-                    {s.name.replace("经典对照 · ", "").replace("一直拿着不动 · ", "")}
-                  </button>
-                ))}
-              </div>
-            </details>
-          )}
-
-          {activeStrategy && (
-            <div className="bt-rule-brief">
-              <div>
-                <span>何时买</span>
-                <p>{activeStrategy.buy_rule}</p>
-              </div>
-              <div>
-                <span>何时卖</span>
-                <p>{activeStrategy.sell_rule}</p>
-              </div>
-              <div>
-                <span>怎么防</span>
-                <p>{activeStrategy.stop_rule}</p>
-              </div>
-              <div className="bt-best-for">适用场景：{activeStrategy.best_for}</div>
-            </div>
-          )}
-        </section>
-
-        {/* 第 2 步 · 自由选标的与组合 */}
-        <section className="bt-step-card">
-          <div className="bt-step-head">
-            <span className="bt-step-num">2</span>
-            <h2>选择标的或模拟组合</h2>
-            <button
-              type="button"
-              className="bt-link-btn"
-              onClick={() => {
-                setSaveName(
-                  activePortfolioId
-                    ? portfolios.find((p) => p.id === activePortfolioId)?.name ?? ""
-                    : `${activeStrategy?.style ?? "自建"}组合`,
-                );
-                setSaveModalOpen((v) => !v);
+          {portfolios.length > 0 && (
+            <select
+              className="bt-cmd-portfolio-select"
+              aria-label="加载已保存模拟组合"
+              value={activePortfolioId ?? ""}
+              onChange={(e) => {
+                const id = e.target.value;
+                if (!id) {
+                  setActivePortfolioId(null);
+                  return;
+                }
+                const pf = portfolios.find((p) => p.id === id);
+                if (pf) handleLoadPortfolio(pf);
               }}
             >
-              <BookmarkPlus size={14} aria-hidden="true" />
-              <span>保存组合</span>
-            </button>
-          </div>
-
-          {portfolios.length > 0 && (
-            <div className="bt-saved-list" aria-label="已保存模拟组合">
+              <option value="">当前临时配置</option>
               {portfolios.map((pf) => (
-                <div
-                  key={pf.id}
-                  className={`bt-saved-chip ${activePortfolioId === pf.id ? "active" : ""}`}
-                >
-                  <button
-                    type="button"
-                    className="bt-saved-load"
-                    onClick={() => handleLoadPortfolio(pf)}
-                  >
-                    <span>{pf.name}</span>
-                    <small>{pf.items.length}只</small>
-                  </button>
-                  <button
-                    type="button"
-                    className="bt-saved-del"
-                    aria-label={`删除组合 ${pf.name}`}
-                    onClick={() => void handleDeletePortfolio(pf.id, pf.name)}
-                  >
-                    <Trash2 size={13} aria-hidden="true" />
-                  </button>
-                </div>
+                <option key={pf.id} value={pf.id}>
+                  组合：{pf.name}（{pf.items.length}只）
+                </option>
               ))}
-            </div>
+            </select>
           )}
+          <button
+            type="button"
+            className="bt-link-btn"
+            onClick={() => {
+              setSaveName(
+                activePortfolioId
+                  ? portfolios.find((p) => p.id === activePortfolioId)?.name ?? ""
+                  : `${activeStrategy?.style ?? "自建"}组合`,
+              );
+              setSaveModalOpen((v) => !v);
+            }}
+          >
+            <BookmarkPlus size={14} aria-hidden="true" />
+            <span>保存组合</span>
+          </button>
+        </div>
 
+        {/* 回测时间区间选择（快捷档位 + 自定义起止日期） */}
+        <div className="bt-cmd-dates" aria-label="回测时间区间">
+          <div className="bt-date-presets" role="group" aria-label="快捷时间区间">
+            {DATE_PRESETS.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                className={`bt-date-pill ${datePreset === p.id ? "active" : ""}`}
+                disabled={running}
+                onClick={() => handleApplyDatePreset(p.id)}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+          <div className="bt-date-inputs">
+            <Calendar size={14} aria-hidden="true" className="bt-date-icon" />
+            <input
+              type="date"
+              aria-label="回测开始日期"
+              value={startDate}
+              min={availMin}
+              max={endDate || availMax}
+              onChange={(e) => {
+                setStartDate(e.target.value);
+                setDatePreset(e.target.value || endDate ? "custom" : "all");
+              }}
+            />
+            <span className="bt-date-sep">至</span>
+            <input
+              type="date"
+              aria-label="回测结束日期"
+              value={endDate}
+              min={startDate || availMin}
+              max={availMax}
+              onChange={(e) => {
+                setEndDate(e.target.value);
+                setDatePreset(startDate || e.target.value ? "custom" : "all");
+              }}
+            />
+          </div>
+        </div>
+
+        {/* 常驻运行与 PK 操作区 */}
+        <div className="bt-cmd-actions">
+          <button
+            type="button"
+            className={`button primary bt-cmd-run ${configDirty ? "is-dirty" : ""}`}
+            disabled={running || !items.length || dateInvalid}
+            title="运行回测（快捷键 Ctrl+Enter）"
+            onClick={() => void executeBacktest()}
+          >
+            {running ? (
+              <Loader2 size={15} className="spin" aria-hidden="true" />
+            ) : (
+              <Play size={15} aria-hidden="true" />
+            )}
+            <span>
+              {running ? "计算中…" : configDirty ? "更新回测" : "运行回测"}
+            </span>
+          </button>
+          <button
+            type="button"
+            className="button secondary bt-cmd-pk"
+            disabled={running || comparing || !items.length || dateInvalid}
+            title="将当前配置加入多方案同屏 PK"
+            onClick={() => void handleAddToCompare()}
+          >
+            <GitCompareArrows size={15} aria-hidden="true" />
+            <span>PK{pkRuns.length > 0 ? ` (${pkRuns.length})` : ""}</span>
+          </button>
+        </div>
+      </header>
+
+      {/* 双栏主体：左侧紧凑配置轨道 + 右侧分析画布 */}
+      <div className="bt-workbench">
+        <aside className="bt-config-rail" aria-label="标的与策略配置">
+          {/* 保存/管理组合内联面板 */}
           {saveModalOpen && (
-            <div className="bt-save-box">
+            <section className="bt-save-box" aria-label="保存模拟组合">
+              <div className="bt-save-head">
+                <strong>保存当前配置为本地模拟组合</strong>
+                <button
+                  type="button"
+                  className="bt-icon-del"
+                  aria-label="关闭保存面板"
+                  onClick={() => setSaveModalOpen(false)}
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
               <label className="bt-field">
-                <span>组合名称（仅本地模拟，不改动实盘）</span>
+                <span>组合名称（绝不改动实盘持仓与自选）</span>
                 <input
                   type="text"
                   name="portfolio_name"
@@ -667,7 +1057,7 @@ export function StrategyLab({
                   autoComplete="off"
                   value={saveDesc}
                   onChange={(e) => setSaveDesc(e.target.value)}
-                  placeholder="记录配权与验证思路…"
+                  placeholder="记录回测区间与配权思路…"
                 />
               </label>
               <div className="bt-save-actions">
@@ -687,221 +1077,522 @@ export function StrategyLab({
                   取消
                 </button>
               </div>
-            </div>
+              {portfolios.length > 0 && (
+                <div className="bt-saved-list" aria-label="已保存模拟组合管理">
+                  {portfolios.map((pf) => (
+                    <div
+                      key={pf.id}
+                      className={`bt-saved-chip ${activePortfolioId === pf.id ? "active" : ""}`}
+                    >
+                      <button
+                        type="button"
+                        className="bt-saved-load"
+                        onClick={() => handleLoadPortfolio(pf)}
+                      >
+                        <span>{pf.name}</span>
+                        <small>{pf.items.length}只</small>
+                      </button>
+                      <button
+                        type="button"
+                        className="bt-saved-del"
+                        aria-label={`删除组合 ${pf.name}`}
+                        onClick={() => void handleDeletePortfolio(pf.id, pf.name)}
+                      >
+                        <Trash2 size={13} aria-hidden="true" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
           )}
 
-          {/* 快捷导入自选/持仓/宽基 */}
-          <div className="bt-preset-strip">
-            {heldSymbols.length > 0 && (
+          {/* 模块 1：标的与组合（智能搜索联想 + 自选勾选器 + 组合模板） */}
+          <section className="bt-step-card">
+            <div className="bt-step-head">
+              <span className="bt-step-num">1</span>
+              <h2>标的与组合（{items.length}）</h2>
               <button
                 type="button"
-                className="bt-chip-btn"
-                onClick={() => applySymbolPreset(heldSymbols, "当前持仓")}
+                className={`bt-link-btn ${pickerOpen ? "active" : ""}`}
+                onClick={() => setPickerOpen((v) => !v)}
               >
-                当前持仓 ({heldSymbols.length})
+                <ListFilter size={13} aria-hidden="true" />
+                <span>{pickerOpen ? "收起清单" : "从自选勾选"}</span>
               </button>
-            )}
-            {favSymbols.length > 0 && (
-              <button
-                type="button"
-                className="bt-chip-btn"
-                onClick={() => applySymbolPreset(favSymbols, "收藏标的")}
-              >
-                ★ 收藏 ({favSymbols.length})
-              </button>
-            )}
-            <button
-              type="button"
-              className="bt-chip-btn"
-              onClick={() => applySymbolPreset(QUICK_ETFS, "大类 ETF 参照")}
-            >
-              大类 ETF
-            </button>
-            {watchlistGroups.slice(0, 3).map((g) => (
-              <button
-                key={g.id}
-                type="button"
-                className="bt-chip-btn"
-                onClick={() => applySymbolPreset(g.symbols, g.name)}
-              >
-                {g.name}
-              </button>
-            ))}
-          </div>
+            </div>
 
-          {/* 自由输入任意代码 */}
-          <form
-            className="bt-add-symbol-form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              addSymbol(symbolInput);
-            }}
-          >
-            <input
-              type="text"
-              name="add_symbol"
-              autoComplete="off"
-              spellCheck={false}
-              aria-label="添加回测证券代码"
-              value={symbolInput}
-              onChange={(e) => setSymbolInput(e.target.value)}
-              placeholder="输入任意代码如 NVDA / QQQ / AVGO…"
-            />
-            <button type="submit" className="button secondary" aria-label="添加标的">
-              <Plus size={15} aria-hidden="true" />
-              <span>添加</span>
-            </button>
-          </form>
-
-          {/* 已选标的列表 */}
-          <div className="bt-items-list">
-            {items.map((it, idx) => (
-              <div className="bt-item-row" key={it.symbol}>
-                <div className="bt-item-id">
-                  <strong translate="no">{it.symbol}</strong>
-                  <span>{stockNameMap.get(it.symbol) ?? "自定义代码"}</span>
-                </div>
-                <div className="bt-item-controls">
-                  {weightMode === "custom" && (
-                    <label className="bt-weight-input" aria-label={`${it.symbol} 权重百分比`}>
-                      <input
-                        type="number"
-                        min={5}
-                        max={100}
-                        step={5}
-                        value={Math.round(it.weight * 100)}
-                        onChange={(e) => {
-                          const v = Math.max(0.01, Math.min(1, Number(e.target.value) / 100));
-                          setItems((prev) =>
-                            prev.map((row, i) => (i === idx ? { ...row, weight: v } : row)),
-                          );
-                        }}
-                      />
-                      <span>%</span>
-                    </label>
-                  )}
-                  <select
-                    aria-label={`${it.symbol} 独立策略`}
-                    value={it.strategy_id ?? ""}
-                    onChange={(e) => {
-                      const v = (e.target.value || null) as StrategyId | null;
-                      setItems((prev) =>
-                        prev.map((row, i) => (i === idx ? { ...row, strategy_id: v } : row)),
+            {/* Koyfin 风格智能搜索联想框（支持搜中文名、代码与逗号批量粘贴） */}
+            <div className="bt-search-wrap" ref={searchBoxRef}>
+              <div className="bt-search-box">
+                <Search size={14} aria-hidden="true" className="bt-search-icon" />
+                <input
+                  type="text"
+                  name="bt_symbol_search"
+                  autoComplete="off"
+                  spellCheck={false}
+                  aria-label="搜索或添加回测标的"
+                  value={symbolQuery}
+                  onFocus={() => {
+                    setSearchFocused(true);
+                    setActiveSuggestIdx(0);
+                  }}
+                  onChange={(e) => {
+                    setSymbolQuery(e.target.value);
+                    setSearchFocused(true);
+                    setActiveSuggestIdx(0);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      setActiveSuggestIdx((i) =>
+                        Math.min(Math.max(0, filteredSuggestions.length - 1), i + 1),
                       );
-                    }}
-                  >
-                    <option value="">跟随主策略</option>
-                    {(catalog?.strategies ?? []).map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name.split(" · ")[0]}
-                      </option>
-                    ))}
-                  </select>
+                    } else if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      setActiveSuggestIdx((i) => Math.max(0, i - 1));
+                    } else if (e.key === "Escape") {
+                      setSearchFocused(false);
+                    } else if (e.key === "Enter") {
+                      e.preventDefault();
+                      const raw = symbolQuery.trim();
+                      if (!raw) return;
+                      if (/[\s,，;；]/.test(raw)) {
+                        addSymbolsBulk(raw);
+                      } else if (filteredSuggestions[activeSuggestIdx]) {
+                        toggleSymbolInBasket(filteredSuggestions[activeSuggestIdx].symbol);
+                        setSymbolQuery("");
+                        setSearchFocused(false);
+                      } else {
+                        addSymbolsBulk(raw);
+                      }
+                    }
+                  }}
+                  placeholder="搜代码/中文名，或粘贴多个代码回车…"
+                />
+                {symbolQuery.trim() && (
                   <button
                     type="button"
-                    className="bt-icon-del"
-                    aria-label={`移除 ${it.symbol}`}
-                    disabled={items.length <= 1}
-                    onClick={() => removeSymbol(it.symbol)}
+                    className="bt-search-add-btn"
+                    onClick={() => addSymbolsBulk(symbolQuery)}
                   >
-                    <X size={14} aria-hidden="true" />
+                    <Plus size={13} aria-hidden="true" />
+                    <span>添加</span>
                   </button>
+                )}
+              </div>
+
+              {searchFocused && (
+                <div className="bt-suggest-dropdown" role="listbox" aria-label="标的搜索建议">
+                  {filteredSuggestions.length === 0 ? (
+                    <button
+                      type="button"
+                      className="bt-suggest-row"
+                      onClick={() => addSymbolsBulk(symbolQuery)}
+                    >
+                      <div className="bt-suggest-main">
+                        <strong translate="no">{normalizeTickerInput(symbolQuery)}</strong>
+                        <span>按任意自定义代码加入回测（自动拉取历史日线）</span>
+                      </div>
+                      <span className="bt-suggest-action">+ 添加</span>
+                    </button>
+                  ) : (
+                    filteredSuggestions.map((c, idx) => {
+                      const picked = selectedSet.has(c.symbol);
+                      return (
+                        <div
+                          key={c.symbol}
+                          role="option"
+                          aria-selected={picked}
+                          className={`bt-suggest-row ${idx === activeSuggestIdx ? "highlighted" : ""} ${picked ? "picked" : ""}`}
+                        >
+                          <button
+                            type="button"
+                            className="bt-suggest-pick"
+                            onClick={() => {
+                              toggleSymbolInBasket(c.symbol);
+                              setSymbolQuery("");
+                              setSearchFocused(false);
+                            }}
+                          >
+                            <div className="bt-suggest-main">
+                              <strong translate="no">{c.symbol}</strong>
+                              <span>{c.name}</span>
+                            </div>
+                            <div className="bt-suggest-tags">
+                              <span className="bt-mini-badge">{c.marketLabel}</span>
+                              <span className="bt-mini-badge">{c.tag}</span>
+                              {picked && <Check size={14} className="bt-check-icon" aria-hidden="true" />}
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            className="bt-suggest-solo"
+                            title={`仅回测 ${c.symbol}`}
+                            onClick={() => focusSingleSymbol(c.symbol)}
+                          >
+                            单测
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* 内联可视化自选勾选器（零输入，点选即加入/单测） */}
+            {pickerOpen && (
+              <div className="bt-picker-drawer" aria-label="自选与热门标的勾选器">
+                <div className="bt-picker-tabs">
+                  <button
+                    type="button"
+                    className={`bt-chip-btn ${pickerFilter === "all" ? "active" : ""}`}
+                    onClick={() => setPickerFilter("all")}
+                  >
+                    全部 ({universe.length})
+                  </button>
+                  {heldSymbols.length > 0 && (
+                    <button
+                      type="button"
+                      className={`bt-chip-btn ${pickerFilter === "held" ? "active" : ""}`}
+                      onClick={() => setPickerFilter("held")}
+                    >
+                      持仓 ({heldSymbols.length})
+                    </button>
+                  )}
+                  {favSymbols.length > 0 && (
+                    <button
+                      type="button"
+                      className={`bt-chip-btn ${pickerFilter === "fav" ? "active" : ""}`}
+                      onClick={() => setPickerFilter("fav")}
+                    >
+                      ★收藏 ({favSymbols.length})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={`bt-chip-btn ${pickerFilter === "etf" ? "active" : ""}`}
+                    onClick={() => setPickerFilter("etf")}
+                  >
+                    热门ETF
+                  </button>
+                  {watchlistGroups.slice(0, 4).map((g) => (
+                    <button
+                      key={g.id}
+                      type="button"
+                      className={`bt-chip-btn ${pickerFilter === String(g.id) ? "active" : ""}`}
+                      onClick={() => setPickerFilter(String(g.id))}
+                    >
+                      {g.name}
+                    </button>
+                  ))}
+                </div>
+                <div className="bt-picker-list">
+                  {pickerCandidates.map((c) => {
+                    const checked = selectedSet.has(c.symbol);
+                    return (
+                      <div className={`bt-picker-row ${checked ? "checked" : ""}`} key={c.symbol}>
+                        <label className="bt-picker-check">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleSymbolInBasket(c.symbol)}
+                          />
+                          <strong translate="no">{c.symbol}</strong>
+                          <span>{c.name}</span>
+                        </label>
+                        <button
+                          type="button"
+                          className="bt-picker-solo"
+                          onClick={() => focusSingleSymbol(c.symbol)}
+                        >
+                          单测
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
-            ))}
-          </div>
+            )}
 
-          {items.length > 1 && (
-            <div className="bt-port-controls">
-              <label className="bt-inline-select">
-                <span>配权</span>
-                <select
-                  value={weightMode}
-                  onChange={(e) => setWeightMode(e.target.value as WeightMode)}
+            {/* 一键快捷组合模板 */}
+            <div className="bt-preset-strip" aria-label="一键快捷组合模板">
+              {heldSymbols.length > 0 && (
+                <button
+                  type="button"
+                  className="bt-chip-btn"
+                  onClick={() => applySymbolPreset(heldSymbols, "当前持仓")}
                 >
-                  <option value="equal">等权分配</option>
-                  <option value="custom">自定义权重</option>
-                  <option value="inv_vol">波动率倒数</option>
-                </select>
-              </label>
-              <label className="bt-inline-select">
-                <span>再平衡</span>
-                <select
-                  value={rebalance}
-                  onChange={(e) => setRebalance(e.target.value as RebalanceFreq)}
+                  当前持仓 ({heldSymbols.length})
+                </button>
+              )}
+              {favSymbols.length > 0 && (
+                <button
+                  type="button"
+                  className="bt-chip-btn"
+                  onClick={() => applySymbolPreset(favSymbols, "★ 收藏")}
                 >
-                  <option value="none">不主动再平衡</option>
-                  <option value="monthly">月末再平衡</option>
-                  <option value="quarterly">季末再平衡</option>
-                </select>
-              </label>
-            </div>
-          )}
-
-          {weightMode === "custom" && (
-            <div className="bt-weight-summary">
-              <span>合计配权 {(totalCustomWeight * 100).toFixed(0)}%</span>
-              {totalCustomWeight < 0.999 ? (
-                <span>留存现金 {((1 - totalCustomWeight) * 100).toFixed(0)}%</span>
-              ) : totalCustomWeight > 1.001 ? (
-                <span className="tone-text-danger">超出 100%</span>
-              ) : (
-                <span>满仓配置</span>
+                  ★ 收藏 ({favSymbols.length})
+                </button>
               )}
-              <button
-                type="button"
-                className="bt-link-btn"
-                onClick={() => {
-                  const eqW = Number((1 / Math.max(1, items.length)).toFixed(2));
-                  setItems((prev) => prev.map((r) => ({ ...r, weight: eqW })));
-                }}
-              >
-                一键均分
-              </button>
+              {PORTFOLIO_TEMPLATES.map((tpl) => (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  className="bt-chip-btn"
+                  onClick={() =>
+                    applySymbolPreset(
+                      tpl.items.map((x) => x.symbol),
+                      tpl.label,
+                      {
+                        weights: tpl.items.map((x) => x.weight),
+                        weightMode: tpl.weightMode,
+                        rebalance: tpl.rebalance,
+                      },
+                    )
+                  }
+                >
+                  <Sparkles size={12} aria-hidden="true" />
+                  <span>{tpl.label}</span>
+                </button>
+              ))}
             </div>
-          )}
-        </section>
 
-        {/* 第 3 步 · 运行与高级开关 */}
-        <section className="bt-step-card">
-          <div className="bt-run-actions">
-            <button
-              type="button"
-              className="button primary bt-run-btn"
-              disabled={running || !items.length}
-              onClick={() => void executeBacktest()}
-            >
-              {running ? (
-                <Loader2 size={16} className="spin" aria-hidden="true" />
-              ) : (
-                <Play size={16} aria-hidden="true" />
-              )}
-              <span>
-                {running
-                  ? "因果回测计算中…"
-                  : configDirty
-                    ? "重新运行更新结果"
-                    : "一键运行回测"}
-              </span>
-            </button>
-            <button
-              type="button"
-              className="button secondary bt-pk-btn"
-              disabled={running || comparing || !items.length}
-              onClick={() => void handleAddToCompare()}
-              title="将当前方案加入多方案同屏曲线 PK"
-            >
-              <GitCompareArrows size={15} aria-hidden="true" />
-              <span>加入 PK{pkRuns.length > 0 ? ` (${pkRuns.length})` : ""}</span>
-            </button>
-          </div>
+            {/* 已选标的清单 */}
+            <div className="bt-items-list">
+              {items.map((it, idx) => (
+                <div className="bt-item-row" key={it.symbol}>
+                  <div className="bt-item-id">
+                    <strong translate="no">{it.symbol}</strong>
+                    <span>{stockNameMap.get(it.symbol) ?? "自定义代码"}</span>
+                  </div>
+                  <div className="bt-item-controls">
+                    {weightMode === "custom" && items.length > 1 && (
+                      <label className="bt-weight-input" aria-label={`${it.symbol} 权重百分比`}>
+                        <input
+                          type="number"
+                          min={5}
+                          max={100}
+                          step={5}
+                          value={Math.round(it.weight * 100)}
+                          onChange={(e) => {
+                            const v = Math.max(0.01, Math.min(1, Number(e.target.value) / 100));
+                            setItems((prev) =>
+                              prev.map((row, i) => (i === idx ? { ...row, weight: v } : row)),
+                            );
+                          }}
+                        />
+                        <span>%</span>
+                      </label>
+                    )}
+                    {perStockStrategy && (
+                      <select
+                        aria-label={`${it.symbol} 独立策略`}
+                        value={it.strategy_id ?? ""}
+                        onChange={(e) => {
+                          const v = (e.target.value || null) as StrategyId | null;
+                          setItems((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, strategy_id: v } : row)),
+                          );
+                        }}
+                      >
+                        <option value="">跟随主策略</option>
+                        {(catalog?.strategies ?? []).map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {shortStrategyTitle(s).split(" · ")[0]}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    {items.length > 1 && (
+                      <button
+                        type="button"
+                        className="bt-icon-del"
+                        aria-label={`移除 ${it.symbol}`}
+                        onClick={() => toggleSymbolInBasket(it.symbol)}
+                      >
+                        <X size={14} aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
 
+            {/* 多股配权 / 再平衡 / 分股策略精简行 */}
+            {items.length > 1 && (
+              <>
+                <div className="bt-port-controls">
+                  <label className="bt-inline-select">
+                    <span>配权</span>
+                    <select
+                      value={weightMode}
+                      onChange={(e) => setWeightMode(e.target.value as WeightMode)}
+                    >
+                      <option value="equal">等权</option>
+                      <option value="custom">自定义</option>
+                      <option value="inv_vol">波动倒数</option>
+                    </select>
+                  </label>
+                  <label className="bt-inline-select">
+                    <span>再平衡</span>
+                    <select
+                      value={rebalance}
+                      onChange={(e) => setRebalance(e.target.value as RebalanceFreq)}
+                    >
+                      <option value="none">不主动</option>
+                      <option value="monthly">月末</option>
+                      <option value="quarterly">季末</option>
+                    </select>
+                  </label>
+                </div>
+                <div className="bt-basket-foot">
+                  <label className="bt-inline-check">
+                    <input
+                      type="checkbox"
+                      checked={perStockStrategy}
+                      onChange={(e) => setPerStockStrategy(e.target.checked)}
+                    />
+                    <span>分股独立策略</span>
+                  </label>
+                  <button
+                    type="button"
+                    className="bt-link-btn"
+                    onClick={() => focusSingleSymbol(items[0].symbol)}
+                  >
+                    只留首只
+                  </button>
+                </div>
+              </>
+            )}
+
+            {weightMode === "custom" && items.length > 1 && (
+              <div className="bt-weight-summary">
+                <span>合计 {(totalCustomWeight * 100).toFixed(0)}%</span>
+                {totalCustomWeight < 0.999 ? (
+                  <span>现金 {((1 - totalCustomWeight) * 100).toFixed(0)}%</span>
+                ) : totalCustomWeight > 1.001 ? (
+                  <span className="tone-text-danger">超出 100%</span>
+                ) : (
+                  <span>满仓</span>
+                )}
+                <div className="bt-weight-btns">
+                  <button
+                    type="button"
+                    className="bt-link-btn"
+                    onClick={() => {
+                      const eqW = Number((1 / Math.max(1, items.length)).toFixed(4));
+                      setItems((prev) => prev.map((r) => ({ ...r, weight: eqW })));
+                    }}
+                  >
+                    均分
+                  </button>
+                  {Math.abs(totalCustomWeight - 1) > 0.005 && (
+                    <button
+                      type="button"
+                      className="bt-link-btn"
+                      onClick={normalizeWeightsTo100}
+                    >
+                      归一 100%
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* 模块 2：策略选择（分类过滤 + 紧凑单列清单 + 精简规则速览，告别卡片墙挤压） */}
+          <section className="bt-step-card">
+            <div className="bt-step-head">
+              <span className="bt-step-num">2</span>
+              <h2>选择策略</h2>
+              <span className="bt-step-hint">共 {catalog?.strategies.length ?? 9} 套</span>
+            </div>
+
+            <div className="bt-strat-filters" role="tablist" aria-label="策略分类筛选">
+              {[
+                { id: "all", label: "全部" },
+                { id: "trend", label: "趋势波浪" },
+                { id: "levels", label: "点位/评分" },
+                { id: "classic", label: "经典对照" },
+              ].map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={strategyFilter === f.id}
+                  className={`bt-chip-btn ${strategyFilter === f.id ? "active" : ""}`}
+                  onClick={() => setStrategyFilter(f.id as StrategyFilterId)}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="bt-strategy-list" role="radiogroup" aria-label="可选实战与对照策略">
+              {visibleStrategies.map((s) => {
+                const active = s.id === strategyId;
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    className={`bt-strategy-row ${active ? "active" : ""}`}
+                    onClick={() => handleSelectStrategy(s)}
+                  >
+                    <div className="bt-strategy-row-main">
+                      <strong>{shortStrategyTitle(s)}</strong>
+                      <div className="bt-badge-row">
+                        {s.badges.slice(0, 3).map((b) => (
+                          <span className="bt-mini-badge" key={b}>
+                            {b}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="bt-strategy-row-right">
+                      <span className="bt-style-tag">{s.style}</span>
+                      {active && <Check size={14} className="bt-check-icon" aria-hidden="true" />}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {activeStrategy && (
+              <details className="bt-rule-details" open>
+                <summary>
+                  <span>当前规则速览：{activeStrategy.style}</span>
+                  <ChevronDown size={14} aria-hidden="true" />
+                </summary>
+                <div className="bt-rule-brief">
+                  <div>
+                    <span>何时买</span>
+                    <p>{activeStrategy.buy_rule}</p>
+                  </div>
+                  <div>
+                    <span>何时卖</span>
+                    <p>{activeStrategy.sell_rule}</p>
+                  </div>
+                  <div>
+                    <span>怎么防</span>
+                    <p>{activeStrategy.stop_rule}</p>
+                  </div>
+                  <div className="bt-best-for">适用场景：{activeStrategy.best_for}</div>
+                </div>
+              </details>
+            )}
+          </section>
+
+          {/* 模块 3：高级参数、基准与 7 项学术/宏观增强 */}
           <details className="bt-advanced-details">
             <summary>
               <span className="bt-adv-title">
                 <SlidersHorizontal size={14} aria-hidden="true" />
                 <span>
-                  高级参数、成本与增强开关
+                  参数、基准与增强开关
                   {activeOverlayCount > 0 ? `（已开 ${activeOverlayCount} 项）` : ""}
                 </span>
               </span>
@@ -934,7 +1625,6 @@ export function StrategyLab({
                 </label>
               </div>
 
-              {/* 策略参数微调 */}
               {activeStrategy && Object.keys(activeStrategy.default_params).length > 0 && (
                 <div className="bt-param-block">
                   <h4>当前策略参数</h4>
@@ -984,7 +1674,6 @@ export function StrategyLab({
                 </div>
               )}
 
-              {/* 7 项学术 + 宏观增强层 */}
               <div className="bt-overlay-block">
                 <h4>
                   <ShieldCheck size={14} aria-hidden="true" />
@@ -1019,686 +1708,758 @@ export function StrategyLab({
               </label>
             </div>
           </details>
-        </section>
 
-        {(error || notice) && (
-          <div
-            className={`bt-feedback ${error ? "error" : "info"}`}
-            role="status"
-            aria-live="polite"
-          >
-            {error || notice}
-          </div>
-        )}
-      </aside>
-
-      {/* 右侧主成绩单与图表分析区 */}
-      <section className="bt-main-stage" aria-label="回测成绩单与复盘图表">
-        {!result ? (
-          <div className="bt-empty-stage">
-            <TrendingUp size={32} aria-hidden="true" />
-            <h2>{running ? "正在按 T+1 开盘价执行零未来函数回测…" : "选择策略与标的，一键检验历史收益"}</h2>
-            <p>所有指标、波浪拐点与点位锚点均严格单向滚动计算，绝不篡改实盘自选。</p>
-          </div>
-        ) : (
-          <>
-            {/* 顶部元信息条 */}
-            <header className="bt-result-header">
-              <div className="bt-result-title">
-                <h2>{result.name}</h2>
-                <span className="bt-meta-pill">
-                  {result.start_date} 至 {result.end_date}（{result.trading_days} 个交易日）
-                </span>
-                <span className="bt-meta-pill">单边费率 {result.cost_bps} bps</span>
-                {result.cash_reserve_pct > 0 && (
-                  <span className="bt-meta-pill">现金留存 {result.cash_reserve_pct}%</span>
-                )}
-                {result.overlays_enabled.map((ovName) => (
-                  <span className="bt-meta-pill accent" key={ovName}>
-                    <Check size={12} aria-hidden="true" />
-                    {ovName}
-                  </span>
-                ))}
-              </div>
-              {configDirty && (
-                <div className="bt-dirty-banner" role="status">
-                  <span>左侧策略或参数已调整，当前仍显示上次结果。</span>
-                  <button
-                    type="button"
-                    className="bt-link-btn"
-                    disabled={running}
-                    onClick={() => void executeBacktest()}
-                  >
-                    立即运行更新
-                  </button>
-                </div>
-              )}
-              {result.missing_symbols.length > 0 && (
-                <div className="bt-warn-inline">
-                  {result.missing_reasons && Object.keys(result.missing_reasons).length > 0
-                    ? result.missing_symbols
-                        .map((sym) =>
-                          result.missing_reasons?.[sym]
-                            ? `${sym}（${result.missing_reasons[sym]}）`
-                            : sym,
-                        )
-                        .join("；")
-                    : `以下标的暂无足够历史日线已跳过：${result.missing_symbols.join("、")}`}
-                </div>
-              )}
-            </header>
-
-            {/* 首屏 4 张大白话成绩单卡 */}
-            <div className="bt-kpi-grid">
-              <article className="bt-kpi-card">
-                <div className="bt-kpi-label">赚了多少</div>
-                <div className={`bt-kpi-value tabular ${toneClass(result.headline.total_return_pct)}`}>
-                  {fmtPct(result.headline.total_return_pct, 1)}
-                </div>
-                <div className="bt-kpi-sub tabular">
-                  <span>年化 {fmtPct(result.headline.cagr_pct, 1)}</span>
-                  <span>·</span>
-                  <span>
-                    较一直持有 {fmtPct(result.headline.excess_vs_buy_hold_pct, 1)}
-                  </span>
-                </div>
-                <div className="bt-kpi-foot tabular">
-                  较 {result.benchmark_label} {fmtPct(result.headline.excess_vs_benchmark_pct, 1)}
-                </div>
-              </article>
-
-              <article className="bt-kpi-card">
-                <div className="bt-kpi-label">过程稳不稳</div>
-                <div className="bt-kpi-value tabular tone-text-danger">
-                  {fmtPct(result.headline.max_drawdown_pct, 1, false)}
-                </div>
-                <div className="bt-kpi-sub tabular">
-                  <span>最长水下 {result.headline.max_underwater_days} 个交易日</span>
-                </div>
-                <div className="bt-kpi-foot tabular">
-                  平均仓位 {result.trade_stats.avg_exposure_pct.toFixed(0)}% · Sharpe{" "}
-                  {fmtNum(result.metrics.sharpe, 2)}
-                </div>
-              </article>
-
-              <article className="bt-kpi-card">
-                <div className="bt-kpi-label">买卖准不准</div>
-                <div className="bt-kpi-value tabular">
-                  {result.headline.trade_count}
-                  <small> 笔</small>
-                </div>
-                <div className="bt-kpi-sub tabular">
-                  <span>胜率 {fmtPct(result.headline.win_rate_pct, 1, false)}</span>
-                  <span>·</span>
-                  <span>盈亏比 {fmtNum(result.headline.payoff_ratio, 2)}</span>
-                </div>
-                <div className="bt-kpi-foot tabular">
-                  平均持有{" "}
-                  {result.headline.avg_hold_days != null
-                    ? `${result.headline.avg_hold_days.toFixed(0)} 天`
-                    : "—"}{" "}
-                  · 成本损耗 {result.trade_stats.cost_drag_pct.toFixed(2)}%
-                </div>
-              </article>
-
-              <article className="bt-kpi-card">
-                <div className="bt-kpi-label">近一年灵不灵</div>
-                <div className="bt-kpi-badge-wrap">
-                  <span className={`bt-split-badge tone-${result.headline.split_tone}`}>
-                    {result.headline.split_label}
-                  </span>
-                </div>
-                <div className="bt-kpi-sub">
-                  {result.split_diagnosis.out_sample ? (
-                    <span className="tabular">
-                      样本外年化 {fmtPct(result.split_diagnosis.out_sample.cagr_pct, 1)} · Sharpe{" "}
-                      {fmtNum(result.split_diagnosis.out_sample.sharpe, 2)}
-                    </span>
-                  ) : (
-                    <span>样本偏短，暂不切分</span>
-                  )}
-                </div>
-                <div className="bt-kpi-foot" title={result.split_diagnosis.summary}>
-                  {result.split_diagnosis.split_date
-                    ? `切分日 ${result.split_diagnosis.split_date}`
-                    : "需 ≥ 90 个交易日"}
-                </div>
-              </article>
+          {(error || notice || dateInvalid) && (
+            <div
+              className={`bt-feedback ${error || dateInvalid ? "error" : "info"}`}
+              role="status"
+              aria-live="polite"
+            >
+              {dateInvalid ? "回测开始日期必须早于结束日期，请重新选择。" : error || notice}
             </div>
+          )}
+        </aside>
 
-            {/* 核心图表 1：净值曲线 / 回撤水下 / 多方案同屏 PK */}
-            <section className="bt-chart-card">
-              <div className="bt-card-bar">
-                <div className="bt-card-title">
-                  <Activity size={16} aria-hidden="true" />
-                  <h3>
-                    {chartMode === "equity"
-                      ? "累计收益对比曲线"
-                      : chartMode === "drawdown"
-                        ? "历史回撤水下图"
-                        : "多方案同屏收益 PK"}
-                  </h3>
+        {/* 右侧主成绩单与多页签分析画布（TradingView Strategy Tester 风格） */}
+        <section className="bt-main-stage" aria-label="回测成绩单与复盘图表">
+          {!result ? (
+            <div className="bt-empty-stage">
+              <TrendingUp size={32} aria-hidden="true" />
+              <h2>{running ? "正在按 T+1 开盘价执行零未来函数回测…" : "选择标的、策略与时间区间，一键检验历史收益"}</h2>
+              <p>所有指标、波浪拐点与点位锚点均严格单向滚动计算，绝不篡改实盘自选。</p>
+            </div>
+          ) : (
+            <>
+              {/* 顶部元信息与告警条 */}
+              <header className="bt-result-header">
+                <div className="bt-result-title">
+                  <h2>{result.name}</h2>
+                  <span className="bt-meta-pill tabular">
+                    {result.start_date} ~ {result.end_date}（{result.trading_days} 个交易日）
+                  </span>
+                  <span className="bt-meta-pill">单边费率 {result.cost_bps} bps</span>
+                  {result.cash_reserve_pct > 0 && (
+                    <span className="bt-meta-pill">现金留存 {result.cash_reserve_pct}%</span>
+                  )}
+                  {result.overlays_enabled.map((ovName) => (
+                    <span className="bt-meta-pill accent" key={ovName}>
+                      <Check size={12} aria-hidden="true" />
+                      {ovName}
+                    </span>
+                  ))}
                 </div>
-                <div className="bt-seg-tabs" role="tablist" aria-label="收益图表视图">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={chartMode === "equity"}
-                    className={chartMode === "equity" ? "active" : ""}
-                    onClick={() => setChartMode("equity")}
-                  >
-                    收益对比
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={chartMode === "drawdown"}
-                    className={chartMode === "drawdown" ? "active" : ""}
-                    onClick={() => setChartMode("drawdown")}
-                  >
-                    回撤水下
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={chartMode === "compare"}
-                    className={chartMode === "compare" ? "active" : ""}
-                    disabled={!compareResult?.available}
-                    onClick={() => setChartMode("compare")}
-                  >
-                    多方案 PK ({pkRuns.length})
-                  </button>
-                </div>
+                {result.date_adjusted_note && (
+                  <div className="bt-warn-inline" role="status">
+                    {result.date_adjusted_note}
+                  </div>
+                )}
+                {configDirty && (
+                  <div className="bt-dirty-banner" role="status">
+                    <span>策略、标的或时间区间已调整，当前仍显示上次结果。</span>
+                    <button
+                      type="button"
+                      className="bt-link-btn"
+                      disabled={running || dateInvalid}
+                      onClick={() => void executeBacktest()}
+                    >
+                      立即运行更新
+                    </button>
+                  </div>
+                )}
+                {result.missing_symbols.length > 0 && (
+                  <div className="bt-warn-inline">
+                    {result.missing_reasons && Object.keys(result.missing_reasons).length > 0
+                      ? result.missing_symbols
+                          .map((sym) =>
+                            result.missing_reasons?.[sym]
+                              ? `${sym}（${result.missing_reasons[sym]}）`
+                              : sym,
+                          )
+                          .join("；")
+                      : `以下标的暂无足够历史日线已跳过：${result.missing_symbols.join("、")}`}
+                  </div>
+                )}
+              </header>
+
+              {/* 首屏 4 张大白话成绩单卡 */}
+              <div className="bt-kpi-grid">
+                <article className="bt-kpi-card">
+                  <div className="bt-kpi-label">赚了多少</div>
+                  <div className={`bt-kpi-value tabular ${toneClass(result.headline.total_return_pct)}`}>
+                    {fmtPct(result.headline.total_return_pct, 1)}
+                  </div>
+                  <div className="bt-kpi-sub tabular">
+                    <span>年化 {fmtPct(result.headline.cagr_pct, 1)}</span>
+                    <span>·</span>
+                    <span>较一直持有 {fmtPct(result.headline.excess_vs_buy_hold_pct, 1)}</span>
+                  </div>
+                  <div className="bt-kpi-foot tabular">
+                    较 {result.benchmark_label} {fmtPct(result.headline.excess_vs_benchmark_pct, 1)}
+                  </div>
+                </article>
+
+                <article className="bt-kpi-card">
+                  <div className="bt-kpi-label">过程稳不稳</div>
+                  <div className="bt-kpi-value tabular tone-text-danger">
+                    {fmtPct(result.headline.max_drawdown_pct, 1, false)}
+                  </div>
+                  <div className="bt-kpi-sub tabular">
+                    <span>最长水下 {result.headline.max_underwater_days} 个交易日</span>
+                  </div>
+                  <div className="bt-kpi-foot tabular">
+                    平均仓位 {result.trade_stats.avg_exposure_pct.toFixed(0)}% · Sharpe{" "}
+                    {fmtNum(result.metrics.sharpe, 2)}
+                  </div>
+                </article>
+
+                <article className="bt-kpi-card">
+                  <div className="bt-kpi-label">买卖准不准</div>
+                  <div className="bt-kpi-value tabular">
+                    {result.headline.trade_count}
+                    <small> 笔</small>
+                  </div>
+                  <div className="bt-kpi-sub tabular">
+                    <span>胜率 {fmtPct(result.headline.win_rate_pct, 1, false)}</span>
+                    <span>·</span>
+                    <span>盈亏比 {fmtNum(result.headline.payoff_ratio, 2)}</span>
+                  </div>
+                  <div className="bt-kpi-foot tabular">
+                    平均持有{" "}
+                    {result.headline.avg_hold_days != null
+                      ? `${result.headline.avg_hold_days.toFixed(0)} 天`
+                      : "—"}{" "}
+                    · 成本损耗 {result.trade_stats.cost_drag_pct.toFixed(2)}%
+                  </div>
+                </article>
+
+                <article className="bt-kpi-card">
+                  <div className="bt-kpi-label">样本外灵不灵</div>
+                  <div className="bt-kpi-badge-wrap">
+                    <span className={`bt-split-badge tone-${result.headline.split_tone}`}>
+                      {result.headline.split_label}
+                    </span>
+                  </div>
+                  <div className="bt-kpi-sub">
+                    {result.split_diagnosis.out_sample ? (
+                      <span className="tabular">
+                        样本外年化 {fmtPct(result.split_diagnosis.out_sample.cagr_pct, 1)} · Sharpe{" "}
+                        {fmtNum(result.split_diagnosis.out_sample.sharpe, 2)}
+                      </span>
+                    ) : (
+                      <span>样本偏短，暂不切分</span>
+                    )}
+                  </div>
+                  <div className="bt-kpi-foot" title={result.split_diagnosis.summary}>
+                    {result.split_diagnosis.split_date
+                      ? `切分日 ${result.split_diagnosis.split_date}`
+                      : "需 ≥ 90 个交易日"}
+                  </div>
+                </article>
               </div>
 
-              <BacktestChart
-                result={result}
-                compareResult={compareResult}
-                mode={chartMode}
-                theme={theme}
-                isMobile={isMobile}
-              />
+              {/* 右侧主分析分页（零冗长堆叠，一键切曲线 / K线复盘 / 多方案PK / 专业报告） */}
+              <div className="bt-stage-tabs" role="tablist" aria-label="回测结果分析分页">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={stageTab === "curve"}
+                  className={stageTab === "curve" ? "active" : ""}
+                  onClick={() => setStageTab("curve")}
+                >
+                  <Activity size={14} aria-hidden="true" />
+                  <span>收益与回撤曲线</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={stageTab === "replay"}
+                  className={stageTab === "replay" ? "active" : ""}
+                  disabled={!result.replay}
+                  onClick={() => setStageTab("replay")}
+                >
+                  <CandleIcon size={14} aria-hidden="true" />
+                  <span>K 线买卖复盘</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={stageTab === "compare"}
+                  className={stageTab === "compare" ? "active" : ""}
+                  onClick={() => setStageTab("compare")}
+                >
+                  <GitCompareArrows size={14} aria-hidden="true" />
+                  <span>多方案 PK ({pkRuns.length})</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={stageTab === "report"}
+                  className={stageTab === "report" ? "active" : ""}
+                  onClick={() => setStageTab("report")}
+                >
+                  <Layers size={14} aria-hidden="true" />
+                  <span>专业量化报告</span>
+                </button>
+              </div>
 
-              {chartMode === "compare" && compareResult?.series && (
-                <div className="bt-table-wrap">
-                  <table className="bt-table">
-                    <thead>
-                      <tr>
-                        <th>方案</th>
-                        <th>累计收益</th>
-                        <th>年化 CAGR</th>
-                        <th>最大回撤</th>
-                        <th>Sharpe</th>
-                        <th>交易/胜率</th>
-                        <th>样本外</th>
-                        <th>操作</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {compareResult.series.map((row, idx) => (
-                        <tr key={`${row.label}-${idx}`}>
-                          <td>
-                            <strong>{row.label}</strong>
-                          </td>
-                          <td className={`tabular ${toneClass(row.total_return_pct)}`}>
-                            {fmtPct(row.total_return_pct, 1)}
-                          </td>
-                          <td className={`tabular ${toneClass(row.cagr_pct)}`}>
-                            {fmtPct(row.cagr_pct, 1)}
-                          </td>
-                          <td className="tabular tone-text-danger">
-                            {fmtPct(row.max_drawdown_pct, 1, false)}
-                          </td>
-                          <td className="tabular">{fmtNum(row.sharpe, 2)}</td>
-                          <td className="tabular">
-                            {row.trade_count} 笔 / {fmtPct(row.win_rate_pct, 0, false)}
-                          </td>
-                          <td>
-                            <span className={`bt-split-badge tone-${row.split_tone}`}>
-                              {row.split_label}
-                            </span>
-                          </td>
-                          <td>
-                            <button
-                              type="button"
-                              className="bt-link-btn"
-                              onClick={() => void handleRemovePk(row.orig_index ?? idx)}
-                            >
-                              移除
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </section>
-
-            {/* 核心图表 2：单股 K 线买卖点复盘 */}
-            {result.replay && (
-              <section className="bt-chart-card">
-                <div className="bt-card-bar">
-                  <div className="bt-card-title">
-                    <CandleIcon size={16} aria-hidden="true" />
-                    <h3>单股 K 线买卖复盘</h3>
-                    <div className="bt-replay-symbols">
-                      {result.items
-                        .filter((it) => it.available)
-                        .map((it) => (
-                          <button
-                            key={it.symbol}
-                            type="button"
-                            disabled={running}
-                            className={`bt-chip-btn ${result.replay?.symbol === it.symbol ? "active" : ""}`}
-                            onClick={() => handleSwitchReplaySymbol(it.symbol)}
-                          >
-                            <span translate="no">{it.symbol}</span>
-                          </button>
-                        ))}
+              {/* 分页 1：收益与回撤曲线 */}
+              {stageTab === "curve" && (
+                <section className="bt-chart-card">
+                  <div className="bt-card-bar">
+                    <div className="bt-card-title">
+                      <Activity size={16} aria-hidden="true" />
+                      <h3>
+                        {curveSubMode === "equity" ? "累计收益对比曲线" : "历史回撤水下图"}
+                      </h3>
                     </div>
-                  </div>
-                  <div className="bt-layer-toggles">
-                    <button
-                      type="button"
-                      className={`bt-chip-btn ${showMa ? "active" : ""}`}
-                      onClick={() => setShowMa((v) => !v)}
-                    >
-                      均线
-                    </button>
-                    <button
-                      type="button"
-                      className={`bt-chip-btn ${showChannel ? "active" : ""}`}
-                      onClick={() => setShowChannel((v) => !v)}
-                    >
-                      波浪通道
-                    </button>
-                    <button
-                      type="button"
-                      className={`bt-chip-btn ${showLevels ? "active" : ""}`}
-                      onClick={() => setShowLevels((v) => !v)}
-                    >
-                      参考点位
-                    </button>
-                    {onJumpMonitor && (
+                    <div className="bt-seg-tabs" role="tablist" aria-label="收益图表子视图">
                       <button
                         type="button"
-                        className="bt-link-btn"
-                        onClick={() => onJumpMonitor(result.replay!.symbol)}
+                        role="tab"
+                        aria-selected={curveSubMode === "equity"}
+                        className={curveSubMode === "equity" ? "active" : ""}
+                        onClick={() => setCurveSubMode("equity")}
                       >
-                        去看板详查
+                        收益对比
                       </button>
-                    )}
-                  </div>
-                </div>
-
-                <SignalReplayChart
-                  symbol={result.replay.symbol}
-                  bars={result.replay.bars}
-                  events={result.replay.events}
-                  showChannel={showChannel}
-                  showLevels={showLevels}
-                  showMa={showMa}
-                  theme={theme}
-                  reverse={reverse}
-                  isMobile={isMobile}
-                />
-
-                <div className="bt-replay-legend">
-                  <span>
-                    <i className="bt-dot b" /> B = 次日开盘买入
-                  </span>
-                  <span>
-                    <i className="bt-dot s" /> S = 次日开盘卖出/止盈
-                  </span>
-                  <span>
-                    <i className="bt-dot x" /> X = 触发止损退出（悬浮 K 线查看每笔白话依据）
-                  </span>
-                  {result.replay.open_position && (
-                    <span className="bt-open-pos-tag tabular">
-                      期末仍在仓：自 {result.replay.open_position.entry_date} @{" "}
-                      {result.replay.open_position.entry_price.toFixed(2)}（浮盈{" "}
-                      {fmtPct(result.replay.open_position.unrealized_pnl_pct, 1)}）
-                    </span>
-                  )}
-                </div>
-              </section>
-            )}
-
-            {/* 二级折叠区：专业量化体检报告 */}
-            <details className="bt-pro-details">
-              <summary>
-                <span className="bt-pro-title">
-                  <Layers size={15} aria-hidden="true" />
-                  <span>专业量化体检报告（月度热力 / CAPM / PSR / 边际贡献 / 成交明细）</span>
-                </span>
-                <ChevronDown size={15} aria-hidden="true" />
-              </summary>
-
-              <div className="bt-pro-body">
-                <div className="bt-seg-tabs" role="tablist" aria-label="专业体检子标签">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={proTab === "metrics"}
-                    className={proTab === "metrics" ? "active" : ""}
-                    onClick={() => setProTab("metrics")}
-                  >
-                    风险与统计体检
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={proTab === "monthly"}
-                    className={proTab === "monthly" ? "active" : ""}
-                    onClick={() => setProTab("monthly")}
-                  >
-                    月度收益热力
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={proTab === "overlays"}
-                    className={proTab === "overlays" ? "active" : ""}
-                    onClick={() => setProTab("overlays")}
-                  >
-                    增强边际贡献 ({result.marginal_overlays.length})
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={proTab === "trades"}
-                    className={proTab === "trades" ? "active" : ""}
-                    onClick={() => setProTab("trades")}
-                  >
-                    成交明细 ({result.trades.length})
-                  </button>
-                </div>
-
-                {proTab === "metrics" && (
-                  <div className="bt-pro-grid">
-                    <div className="bt-stat-group">
-                      <h4>风险与收益效率</h4>
-                      <dl className="bt-dl tabular">
-                        <div>
-                          <dt>年化波动 / 下行波动</dt>
-                          <dd>
-                            {fmtPct(result.metrics.ann_vol_pct, 1, false)} /{" "}
-                            {fmtPct(result.metrics.downside_vol_pct, 1, false)}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt>Sharpe / Sortino / Calmar</dt>
-                          <dd>
-                            {fmtNum(result.metrics.sharpe)} / {fmtNum(result.metrics.sortino)} /{" "}
-                            {fmtNum(result.metrics.calmar)}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt>日度 95% VaR / CVaR</dt>
-                          <dd>
-                            {fmtPct(result.metrics.var95_pct, 2, false)} /{" "}
-                            {fmtPct(result.metrics.cvar95_pct, 2, false)}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt>Sharpe t 统计量 / PSR 置信度</dt>
-                          <dd>
-                            {fmtNum(result.metrics.sharpe_t_stat)} /{" "}
-                            {fmtPct(result.metrics.psr_pct, 1, false)}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt>收益偏度 / Profit Factor</dt>
-                          <dd>
-                            {fmtNum(result.metrics.skew)} /{" "}
-                            {fmtNum(result.trade_stats.profit_factor)}
-                          </dd>
-                        </div>
-                      </dl>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={curveSubMode === "drawdown"}
+                        className={curveSubMode === "drawdown" ? "active" : ""}
+                        onClick={() => setCurveSubMode("drawdown")}
+                      >
+                        回撤水下
+                      </button>
                     </div>
-
-                    <div className="bt-stat-group">
-                      <h4>相对基准 CAPM 与换手</h4>
-                      <dl className="bt-dl tabular">
-                        <div>
-                          <dt>年化 Alpha / Beta / R²</dt>
-                          <dd>
-                            {fmtPct(result.metrics.alpha_pct, 2)} / {fmtNum(result.metrics.beta)} /{" "}
-                            {fmtNum(result.metrics.r_squared, 3)}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt>下行 Beta / 跟踪误差 / IR</dt>
-                          <dd>
-                            {fmtNum(result.metrics.downside_beta)} /{" "}
-                            {fmtPct(result.metrics.tracking_error_pct, 1, false)} /{" "}
-                            {fmtNum(result.metrics.info_ratio)}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt>上行捕获 / 下行捕获</dt>
-                          <dd>
-                            {fmtPct(result.metrics.up_capture_pct, 1, false)} /{" "}
-                            {fmtPct(result.metrics.down_capture_pct, 1, false)}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt>年化换手率 / 单笔期望</dt>
-                          <dd>
-                            {result.trade_stats.ann_turnover_pct.toFixed(1)}% /{" "}
-                            {fmtPct(result.trade_stats.expectancy_pct, 2)}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt>样本内 vs 样本外 Sharpe</dt>
-                          <dd>
-                            {fmtNum(result.split_diagnosis.in_sample?.sharpe)} vs{" "}
-                            {fmtNum(result.split_diagnosis.out_sample?.sharpe)}
-                          </dd>
-                        </div>
-                      </dl>
-                    </div>
-
-                    {result.robustness.length > 0 && (
-                      <div className="bt-stat-group bt-stat-span">
-                        <h4>关键参数 ±20% 稳健性体检（检验是否对参数过度敏感）</h4>
-                        <div className="bt-table-wrap">
-                          <table className="bt-table">
-                            <thead>
-                              <tr>
-                                <th>偏移</th>
-                                <th>参数值</th>
-                                <th>年化 CAGR</th>
-                                <th>最大回撤</th>
-                                <th>Sharpe</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {result.robustness.map((r) => (
-                                <tr key={r.shift}>
-                                  <td>
-                                    <strong>{r.shift}</strong>
-                                  </td>
-                                  <td className="tabular">{r.value}</td>
-                                  <td className={`tabular ${toneClass(r.cagr_pct)}`}>
-                                    {fmtPct(r.cagr_pct, 1)}
-                                  </td>
-                                  <td className="tabular tone-text-danger">
-                                    {fmtPct(r.max_drawdown_pct, 1, false)}
-                                  </td>
-                                  <td className="tabular">{fmtNum(r.sharpe)}</td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      </div>
-                    )}
                   </div>
-                )}
+                  <BacktestChart
+                    result={result}
+                    compareResult={compareResult}
+                    mode={curveSubMode}
+                    theme={theme}
+                    isMobile={isMobile}
+                  />
+                </section>
+              )}
 
-                {proTab === "monthly" && (
-                  <div className="bt-table-wrap">
-                    <table className="bt-table bt-monthly-table">
-                      <thead>
-                        <tr>
-                          <th>年份</th>
-                          {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map((m) => (
-                            <th key={m}>{m}月</th>
+              {/* 分页 2：单股 K 线买卖复盘 */}
+              {stageTab === "replay" && result.replay && (
+                <section className="bt-chart-card">
+                  <div className="bt-card-bar">
+                    <div className="bt-card-title">
+                      <CandleIcon size={16} aria-hidden="true" />
+                      <h3>单股 K 线买卖复盘</h3>
+                      <div className="bt-replay-symbols">
+                        {result.items
+                          .filter((it) => it.available)
+                          .map((it) => (
+                            <button
+                              key={it.symbol}
+                              type="button"
+                              disabled={running}
+                              className={`bt-chip-btn ${result.replay?.symbol === it.symbol ? "active" : ""}`}
+                              onClick={() => handleSwitchReplaySymbol(it.symbol)}
+                            >
+                              <span translate="no">{it.symbol}</span>
+                            </button>
                           ))}
-                          <th>全年</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {result.monthly_matrix.map((row) => (
-                          <tr key={row.year}>
-                            <td>
-                              <strong>{row.year}</strong>
-                            </td>
-                            {row.months.map((val, idx) => (
-                              <td
-                                key={idx}
-                                className={`tabular bt-heat-cell ${val == null ? "" : val > 0 ? "pos" : val < 0 ? "neg" : ""}`}
-                              >
-                                {val == null ? "—" : `${val > 0 ? "+" : ""}${val.toFixed(1)}%`}
-                              </td>
-                            ))}
-                            <td className={`tabular ${toneClass(row.ytd_pct)}`}>
-                              <strong>{fmtPct(row.ytd_pct, 1)}</strong>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                      </div>
+                    </div>
+                    <div className="bt-layer-toggles">
+                      <button
+                        type="button"
+                        className={`bt-chip-btn ${showMa ? "active" : ""}`}
+                        onClick={() => setShowMa((v) => !v)}
+                      >
+                        均线
+                      </button>
+                      <button
+                        type="button"
+                        className={`bt-chip-btn ${showChannel ? "active" : ""}`}
+                        onClick={() => setShowChannel((v) => !v)}
+                      >
+                        波浪通道
+                      </button>
+                      <button
+                        type="button"
+                        className={`bt-chip-btn ${showLevels ? "active" : ""}`}
+                        onClick={() => setShowLevels((v) => !v)}
+                      >
+                        参考点位
+                      </button>
+                      {onJumpMonitor && (
+                        <button
+                          type="button"
+                          className="bt-link-btn"
+                          onClick={() => onJumpMonitor(result.replay!.symbol)}
+                        >
+                          去看板详查
+                        </button>
+                      )}
+                    </div>
                   </div>
-                )}
 
-                {proTab === "overlays" && (
-                  <div>
-                    {result.marginal_overlays.length === 0 ? (
-                      <p className="bt-muted-note">
-                        当前未开启任何学术或宏观增强开关。在左侧「高级参数、成本与增强开关」中勾选任意项并重新运行，即可对照查看每项增强在样本内外的真实边际贡献。
+                  <SignalReplayChart
+                    symbol={result.replay.symbol}
+                    bars={result.replay.bars}
+                    events={result.replay.events}
+                    showChannel={showChannel}
+                    showLevels={showLevels}
+                    showMa={showMa}
+                    theme={theme}
+                    reverse={reverse}
+                    isMobile={isMobile}
+                  />
+
+                  <div className="bt-replay-legend">
+                    <span>
+                      <i className="bt-dot b" /> B = 次日开盘买入
+                    </span>
+                    <span>
+                      <i className="bt-dot s" /> S = 次日开盘卖出/止盈
+                    </span>
+                    <span>
+                      <i className="bt-dot x" /> X = 触发止损退出（悬浮 K 线查看每笔依据）
+                    </span>
+                    {result.replay.open_position && (
+                      <span className="bt-open-pos-tag tabular">
+                        期末仍在仓：自 {result.replay.open_position.entry_date} @{" "}
+                        {result.replay.open_position.entry_price.toFixed(2)}（浮盈{" "}
+                        {fmtPct(result.replay.open_position.unrealized_pnl_pct, 1)}）
+                      </span>
+                    )}
+                  </div>
+                </section>
+              )}
+
+              {/* 分页 3：多方案同屏 PK */}
+              {stageTab === "compare" && (
+                <section className="bt-chart-card">
+                  <div className="bt-card-bar">
+                    <div className="bt-card-title">
+                      <GitCompareArrows size={16} aria-hidden="true" />
+                      <h3>多方案同屏收益 PK（最多 4 套）</h3>
+                    </div>
+                    <button
+                      type="button"
+                      className="bt-link-btn"
+                      disabled={running || comparing || !items.length}
+                      onClick={() => void handleAddToCompare()}
+                    >
+                      + 把当前配置加入 PK
+                    </button>
+                  </div>
+                  {!compareResult?.available || !compareResult.series ? (
+                    <div className="bt-pk-empty">
+                      <p>
+                        点击顶栏「PK」按钮，将至少 <strong>2 套</strong>不同策略、标的或增强开关组合加入队列，即可在同一起止区间下对比净值曲线与核心指标。
                       </p>
-                    ) : (
+                      {pkRuns.length === 1 && (
+                        <p className="bt-muted-note">
+                          当前队列已有 1 套方案（{pkRuns[0].label}），切换一个策略或标的后再点一次「PK」即可生成对照图。
+                        </p>
+                      )}
+                    </div>
+                  ) : (
+                    <>
+                      <BacktestChart
+                        result={result}
+                        compareResult={compareResult}
+                        mode="compare"
+                        theme={theme}
+                        isMobile={isMobile}
+                      />
                       <div className="bt-table-wrap">
                         <table className="bt-table">
                           <thead>
                             <tr>
-                              <th>增强项</th>
-                              <th>分类</th>
-                              <th>Δ年化 CAGR</th>
-                              <th>Δ最大回撤</th>
-                              <th>ΔSharpe</th>
-                              <th>样本内 ΔSR</th>
-                              <th>样本外 ΔSR</th>
-                              <th>Δ年化换手</th>
+                              <th>方案</th>
+                              <th>累计收益</th>
+                              <th>年化 CAGR</th>
+                              <th>最大回撤</th>
+                              <th>Sharpe</th>
+                              <th>交易/胜率</th>
+                              <th>样本外</th>
+                              <th>操作</th>
                             </tr>
                           </thead>
                           <tbody>
-                            {result.marginal_overlays.map((row) => (
-                              <tr key={row.key}>
+                            {compareResult.series.map((row, idx) => (
+                              <tr key={`${row.label}-${idx}`}>
                                 <td>
                                   <strong>{row.label}</strong>
                                 </td>
-                                <td>{row.group}</td>
-                                <td className={`tabular ${toneClass(row.delta_cagr_pct)}`}>
-                                  {fmtPct(row.delta_cagr_pct, 2)}
+                                <td className={`tabular ${toneClass(row.total_return_pct)}`}>
+                                  {fmtPct(row.total_return_pct, 1)}
                                 </td>
-                                <td className={`tabular ${toneClass(row.delta_max_dd_pct)}`}>
-                                  {fmtPct(row.delta_max_dd_pct, 2)}
+                                <td className={`tabular ${toneClass(row.cagr_pct)}`}>
+                                  {fmtPct(row.cagr_pct, 1)}
                                 </td>
-                                <td className={`tabular ${toneClass(row.delta_sharpe)}`}>
-                                  {row.delta_sharpe != null
-                                    ? `${row.delta_sharpe > 0 ? "+" : ""}${row.delta_sharpe.toFixed(2)}`
-                                    : "—"}
+                                <td className="tabular tone-text-danger">
+                                  {fmtPct(row.max_drawdown_pct, 1, false)}
                                 </td>
-                                <td className={`tabular ${toneClass(row.in_sample_delta_sharpe)}`}>
-                                  {row.in_sample_delta_sharpe != null
-                                    ? `${row.in_sample_delta_sharpe > 0 ? "+" : ""}${row.in_sample_delta_sharpe.toFixed(2)}`
-                                    : "—"}
-                                </td>
-                                <td className={`tabular ${toneClass(row.out_sample_delta_sharpe)}`}>
-                                  {row.out_sample_delta_sharpe != null
-                                    ? `${row.out_sample_delta_sharpe > 0 ? "+" : ""}${row.out_sample_delta_sharpe.toFixed(2)}`
-                                    : "—"}
-                                </td>
+                                <td className="tabular">{fmtNum(row.sharpe, 2)}</td>
                                 <td className="tabular">
-                                  {row.delta_turnover_pct != null
-                                    ? `${row.delta_turnover_pct > 0 ? "+" : ""}${row.delta_turnover_pct.toFixed(1)}%`
-                                    : "—"}
+                                  {row.trade_count} 笔 / {fmtPct(row.win_rate_pct, 0, false)}
+                                </td>
+                                <td>
+                                  <span className={`bt-split-badge tone-${row.split_tone}`}>
+                                    {row.split_label}
+                                  </span>
+                                </td>
+                                <td>
+                                  <button
+                                    type="button"
+                                    className="bt-link-btn"
+                                    onClick={() => void handleRemovePk(row.orig_index ?? idx)}
+                                  >
+                                    移除
+                                  </button>
                                 </td>
                               </tr>
                             ))}
                           </tbody>
                         </table>
                       </div>
-                    )}
-                    {result.macro_vintage_note && (
-                      <p className="bt-muted-note">{result.macro_vintage_note}</p>
-                    )}
-                  </div>
-                )}
+                    </>
+                  )}
+                </section>
+              )}
 
-                {proTab === "trades" && (
-                  <div className="bt-table-wrap">
-                    {result.trades.length === 0 ? (
-                      <p className="bt-muted-note">
-                        当前区间内暂无已平仓交易记录（可能全程持仓未触发退出，或策略未触发入场条件）。
-                      </p>
-                    ) : (
-                      <table className="bt-table">
+              {/* 分页 4：专业量化体检报告 */}
+              {stageTab === "report" && (
+                <section className="bt-chart-card">
+                  <div className="bt-card-bar">
+                    <div className="bt-card-title">
+                      <Layers size={16} aria-hidden="true" />
+                      <h3>专业量化体检报告</h3>
+                    </div>
+                    <div className="bt-seg-tabs" role="tablist" aria-label="专业体检子标签">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={proTab === "metrics"}
+                        className={proTab === "metrics" ? "active" : ""}
+                        onClick={() => setProTab("metrics")}
+                      >
+                        风险与 CAPM
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={proTab === "monthly"}
+                        className={proTab === "monthly" ? "active" : ""}
+                        onClick={() => setProTab("monthly")}
+                      >
+                        月度热力
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={proTab === "overlays"}
+                        className={proTab === "overlays" ? "active" : ""}
+                        onClick={() => setProTab("overlays")}
+                      >
+                        增强归因 ({result.marginal_overlays.length})
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={proTab === "trades"}
+                        className={proTab === "trades" ? "active" : ""}
+                        onClick={() => setProTab("trades")}
+                      >
+                        成交明细 ({result.trades.length})
+                      </button>
+                    </div>
+                  </div>
+
+                  {proTab === "metrics" && (
+                    <div className="bt-pro-grid">
+                      <div className="bt-stat-group">
+                        <h4>风险与收益效率</h4>
+                        <dl className="bt-dl tabular">
+                          <div>
+                            <dt>年化波动 / 下行波动</dt>
+                            <dd>
+                              {fmtPct(result.metrics.ann_vol_pct, 1, false)} /{" "}
+                              {fmtPct(result.metrics.downside_vol_pct, 1, false)}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Sharpe / Sortino / Calmar</dt>
+                            <dd>
+                              {fmtNum(result.metrics.sharpe)} / {fmtNum(result.metrics.sortino)} /{" "}
+                              {fmtNum(result.metrics.calmar)}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>日度 95% VaR / CVaR</dt>
+                            <dd>
+                              {fmtPct(result.metrics.var95_pct, 2, false)} /{" "}
+                              {fmtPct(result.metrics.cvar95_pct, 2, false)}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Sharpe t 统计量 / PSR 置信度</dt>
+                            <dd>
+                              {fmtNum(result.metrics.sharpe_t_stat)} /{" "}
+                              {fmtPct(result.metrics.psr_pct, 1, false)}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>收益偏度 / Profit Factor</dt>
+                            <dd>
+                              {fmtNum(result.metrics.skew)} /{" "}
+                              {fmtNum(result.trade_stats.profit_factor)}
+                            </dd>
+                          </div>
+                        </dl>
+                      </div>
+
+                      <div className="bt-stat-group">
+                        <h4>相对基准 CAPM 与换手</h4>
+                        <dl className="bt-dl tabular">
+                          <div>
+                            <dt>年化 Alpha / Beta / R²</dt>
+                            <dd>
+                              {fmtPct(result.metrics.alpha_pct, 2)} / {fmtNum(result.metrics.beta)} /{" "}
+                              {fmtNum(result.metrics.r_squared, 3)}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>下行 Beta / 跟踪误差 / IR</dt>
+                            <dd>
+                              {fmtNum(result.metrics.downside_beta)} /{" "}
+                              {fmtPct(result.metrics.tracking_error_pct, 1, false)} /{" "}
+                              {fmtNum(result.metrics.info_ratio)}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>上行捕获 / 下行捕获</dt>
+                            <dd>
+                              {fmtPct(result.metrics.up_capture_pct, 1, false)} /{" "}
+                              {fmtPct(result.metrics.down_capture_pct, 1, false)}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>年化换手率 / 单笔期望</dt>
+                            <dd>
+                              {result.trade_stats.ann_turnover_pct.toFixed(1)}% /{" "}
+                              {fmtPct(result.trade_stats.expectancy_pct, 2)}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>样本内 vs 样本外 Sharpe</dt>
+                            <dd>
+                              {fmtNum(result.split_diagnosis.in_sample?.sharpe)} vs{" "}
+                              {fmtNum(result.split_diagnosis.out_sample?.sharpe)}
+                            </dd>
+                          </div>
+                        </dl>
+                      </div>
+
+                      {result.robustness.length > 0 && (
+                        <div className="bt-stat-group bt-stat-span">
+                          <h4>关键参数 ±20% 稳健性体检（检验是否对参数过度敏感）</h4>
+                          <div className="bt-table-wrap">
+                            <table className="bt-table">
+                              <thead>
+                                <tr>
+                                  <th>偏移</th>
+                                  <th>参数值</th>
+                                  <th>年化 CAGR</th>
+                                  <th>最大回撤</th>
+                                  <th>Sharpe</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {result.robustness.map((r) => (
+                                  <tr key={r.shift}>
+                                    <td>
+                                      <strong>{r.shift}</strong>
+                                    </td>
+                                    <td className="tabular">{r.value}</td>
+                                    <td className={`tabular ${toneClass(r.cagr_pct)}`}>
+                                      {fmtPct(r.cagr_pct, 1)}
+                                    </td>
+                                    <td className="tabular tone-text-danger">
+                                      {fmtPct(r.max_drawdown_pct, 1, false)}
+                                    </td>
+                                    <td className="tabular">{fmtNum(r.sharpe)}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {proTab === "monthly" && (
+                    <div className="bt-table-wrap">
+                      <table className="bt-table bt-monthly-table">
                         <thead>
                           <tr>
-                            <th>标的</th>
-                            <th>买入日 / 开盘价</th>
-                            <th>退出日 / 开盘价</th>
-                            <th>持有</th>
-                            <th>净盈亏</th>
-                            <th>触发原因</th>
+                            <th>年份</th>
+                            {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map((m) => (
+                              <th key={m}>{m}月</th>
+                            ))}
+                            <th>全年</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {result.trades
-                            .slice()
-                            .reverse()
-                            .map((tr, idx) => (
-                              <tr key={`${tr.symbol}-${tr.entry_date}-${idx}`}>
-                                <td translate="no">
-                                  <strong>{tr.symbol}</strong>
+                          {result.monthly_matrix.map((row) => (
+                            <tr key={row.year}>
+                              <td>
+                                <strong>{row.year}</strong>
+                              </td>
+                              {row.months.map((val, idx) => (
+                                <td
+                                  key={idx}
+                                  className={`tabular bt-heat-cell ${val == null ? "" : val > 0 ? "pos" : val < 0 ? "neg" : ""}`}
+                                >
+                                  {val == null ? "—" : `${val > 0 ? "+" : ""}${val.toFixed(1)}%`}
                                 </td>
-                                <td className="tabular">
-                                  {tr.entry_date} · {tr.entry_price.toFixed(2)}
-                                </td>
-                                <td className="tabular">
-                                  {tr.exit_date} · {tr.exit_price.toFixed(2)}{" "}
-                                  <span className={`bt-kind-tag ${tr.exit_kind === "X" ? "x" : "s"}`}>
-                                    {tr.exit_kind === "X" ? "止损" : "卖出"}
-                                  </span>
-                                </td>
-                                <td className="tabular">{tr.hold_days} 天</td>
-                                <td className={`tabular ${toneClass(tr.pnl_pct)}`}>
-                                  <strong>{fmtPct(tr.pnl_pct, 2)}</strong>
-                                </td>
-                                <td className="bt-reason-cell">
-                                  <div>买：{tr.entry_reason}</div>
-                                  <div>出：{tr.exit_reason}</div>
-                                </td>
-                              </tr>
-                            ))}
+                              ))}
+                              <td className={`tabular ${toneClass(row.ytd_pct)}`}>
+                                <strong>{fmtPct(row.ytd_pct, 1)}</strong>
+                              </td>
+                            </tr>
+                          ))}
                         </tbody>
                       </table>
-                    )}
-                  </div>
-                )}
-              </div>
-            </details>
+                    </div>
+                  )}
 
-            {/* 底部常驻透明边界声明 */}
-            <footer className="bt-disclaimer">{result.disclaimer}</footer>
-          </>
-        )}
-      </section>
+                  {proTab === "overlays" && (
+                    <div>
+                      {result.marginal_overlays.length === 0 ? (
+                        <p className="bt-muted-note">
+                          当前未开启任何学术或宏观增强开关。在左侧「参数、基准与增强开关」中勾选任意项并重新运行，即可对照查看每项增强在样本内外的真实边际贡献。
+                        </p>
+                      ) : (
+                        <div className="bt-table-wrap">
+                          <table className="bt-table">
+                            <thead>
+                              <tr>
+                                <th>增强项</th>
+                                <th>分类</th>
+                                <th>Δ年化 CAGR</th>
+                                <th>Δ最大回撤</th>
+                                <th>ΔSharpe</th>
+                                <th>样本内 ΔSR</th>
+                                <th>样本外 ΔSR</th>
+                                <th>Δ年化换手</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {result.marginal_overlays.map((row) => (
+                                <tr key={row.key}>
+                                  <td>
+                                    <strong>{row.label}</strong>
+                                  </td>
+                                  <td>{row.group}</td>
+                                  <td className={`tabular ${toneClass(row.delta_cagr_pct)}`}>
+                                    {fmtPct(row.delta_cagr_pct, 2)}
+                                  </td>
+                                  <td className={`tabular ${toneClass(row.delta_max_dd_pct)}`}>
+                                    {fmtPct(row.delta_max_dd_pct, 2)}
+                                  </td>
+                                  <td className={`tabular ${toneClass(row.delta_sharpe)}`}>
+                                    {row.delta_sharpe != null
+                                      ? `${row.delta_sharpe > 0 ? "+" : ""}${row.delta_sharpe.toFixed(2)}`
+                                      : "—"}
+                                  </td>
+                                  <td className={`tabular ${toneClass(row.in_sample_delta_sharpe)}`}>
+                                    {row.in_sample_delta_sharpe != null
+                                      ? `${row.in_sample_delta_sharpe > 0 ? "+" : ""}${row.in_sample_delta_sharpe.toFixed(2)}`
+                                      : "—"}
+                                  </td>
+                                  <td className={`tabular ${toneClass(row.out_sample_delta_sharpe)}`}>
+                                    {row.out_sample_delta_sharpe != null
+                                      ? `${row.out_sample_delta_sharpe > 0 ? "+" : ""}${row.out_sample_delta_sharpe.toFixed(2)}`
+                                      : "—"}
+                                  </td>
+                                  <td className="tabular">
+                                    {row.delta_turnover_pct != null
+                                      ? `${row.delta_turnover_pct > 0 ? "+" : ""}${row.delta_turnover_pct.toFixed(1)}%`
+                                      : "—"}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                      {result.macro_vintage_note && (
+                        <p className="bt-muted-note">{result.macro_vintage_note}</p>
+                      )}
+                    </div>
+                  )}
+
+                  {proTab === "trades" && (
+                    <div className="bt-table-wrap">
+                      {result.trades.length === 0 ? (
+                        <p className="bt-muted-note">
+                          当前区间内暂无已平仓交易记录（可能全程持仓未触发退出，或策略未触发入场条件）。
+                        </p>
+                      ) : (
+                        <table className="bt-table">
+                          <thead>
+                            <tr>
+                              <th>标的</th>
+                              <th>买入日 / 开盘价</th>
+                              <th>退出日 / 开盘价</th>
+                              <th>持有</th>
+                              <th>净盈亏</th>
+                              <th>触发原因</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {result.trades
+                              .slice()
+                              .reverse()
+                              .map((tr, idx) => (
+                                <tr key={`${tr.symbol}-${tr.entry_date}-${idx}`}>
+                                  <td translate="no">
+                                    <strong>{tr.symbol}</strong>
+                                  </td>
+                                  <td className="tabular">
+                                    {tr.entry_date} · {tr.entry_price.toFixed(2)}
+                                  </td>
+                                  <td className="tabular">
+                                    {tr.exit_date} · {tr.exit_price.toFixed(2)}{" "}
+                                    <span className={`bt-kind-tag ${tr.exit_kind === "X" ? "x" : "s"}`}>
+                                      {tr.exit_kind === "X" ? "止损" : "卖出"}
+                                    </span>
+                                  </td>
+                                  <td className="tabular">{tr.hold_days} 天</td>
+                                  <td className={`tabular ${toneClass(tr.pnl_pct)}`}>
+                                    <strong>{fmtPct(tr.pnl_pct, 2)}</strong>
+                                  </td>
+                                  <td className="bt-reason-cell">
+                                    <div>买：{tr.entry_reason}</div>
+                                    <div>出：{tr.exit_reason}</div>
+                                  </td>
+                                </tr>
+                              ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {/* 底部常驻透明边界声明 */}
+              <footer className="bt-disclaimer">{result.disclaimer}</footer>
+            </>
+          )}
+        </section>
+      </div>
     </div>
   );
 }

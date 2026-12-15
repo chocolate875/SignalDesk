@@ -1894,7 +1894,7 @@ export default function App() {
         </ErrorBoundary>
       </main>
 
-      {!lanView && backtestMounted && (
+      {!lanView && backtestMounted && Boolean(data) && (
         <main
           className={`bt-page-host ${workspaceView === "backtest" ? "" : "workspace-hidden"}`}
           aria-label="策略与回测独立工作台"

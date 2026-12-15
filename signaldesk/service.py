@@ -3037,6 +3037,10 @@ class Monitor:
                 updates["weight_mode"] = found["weight_mode"]
             if "rebalance" not in fields_set:
                 updates["rebalance"] = found["rebalance"]
+            if "start_date" not in fields_set and found.get("start_date"):
+                updates["start_date"] = found["start_date"]
+            if "end_date" not in fields_set and found.get("end_date"):
+                updates["end_date"] = found["end_date"]
             return req.model_copy(update=updates)
         raise ValueError("请至少选择 1 只标的或指定一个已保存组合")
 
