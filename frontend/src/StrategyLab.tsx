@@ -270,9 +270,20 @@ function computePresetDates(
 }
 
 function shortStrategyTitle(meta: StrategyMeta): string {
+  if (meta.id === "custom_script") return "自定义脚本";
   return meta.name
     .replace("经典对照 · ", "")
     .replace("一直拿着不动 · ", "买入持有 · ");
+}
+
+function strategyCardBadges(meta: StrategyMeta): string[] {
+  if (meta.id === "custom_script") return ["开放因子", "表达式"];
+  return meta.badges.slice(0, 3);
+}
+
+function strategyCardStyle(meta: StrategyMeta): string {
+  if (meta.id === "custom_script") return "自写规则";
+  return meta.style;
 }
 
 export function StrategyLab({
@@ -1945,7 +1956,7 @@ export function StrategyLab({
                     <div className="bt-strategy-row-main">
                       <strong>{shortStrategyTitle(s)}</strong>
                       <div className="bt-badge-row">
-                        {s.badges.slice(0, 3).map((b) => (
+                        {strategyCardBadges(s).map((b) => (
                           <span className="bt-mini-badge" key={b}>
                             {b}
                           </span>
@@ -1953,7 +1964,7 @@ export function StrategyLab({
                       </div>
                     </div>
                     <div className="bt-strategy-row-right">
-                      <span className="bt-style-tag">{s.style}</span>
+                      <span className="bt-style-tag">{strategyCardStyle(s)}</span>
                       {active && <Check size={14} className="bt-check-icon" aria-hidden="true" />}
                     </div>
                   </button>

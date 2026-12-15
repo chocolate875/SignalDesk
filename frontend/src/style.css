@@ -9055,6 +9055,8 @@ html.theme-switching *::after {
   font-weight: 500;
   background: var(--panel-alt);
   color: var(--sub);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .bt-badge-row {
@@ -9069,6 +9071,8 @@ html.theme-switching *::after {
   font-size: 12px;
   background: var(--panel-alt);
   color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .bt-classic-details,
