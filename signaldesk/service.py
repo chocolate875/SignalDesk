@@ -49,7 +49,6 @@ from .models import (
     BacktestOverlayOptions,
     BacktestRequest,
     BacktestWorkbenchActionRequest,
-    CustomScriptConfig,
     HorizonMatrixRequest,
     RuleSettings,
     Settings,
@@ -62,13 +61,6 @@ from .providers import LongPortFeed, probe_fastest_broker_domain
 from .research import fetch_comex_gold, fetch_curve, gold_context, research_context
 from .security import Vault
 from .storage import Store
-from .strategy_dsl import (
-    FACTOR_CATALOG,
-    FUNCTION_CATALOG,
-    SCRIPT_STARTER_EXAMPLES,
-    ScriptValidationError,
-    validate_script_bundle,
-)
 from .wave_trend import compute_wave_trend
 
 # History is limited independently of the SDK's general QuoteContext rate limiter.
@@ -2805,8 +2797,24 @@ class Monitor:
         raw = self.store.get(self._strategy_portfolios_key(mode), []) or []
         out: list[dict] = []
         for item in raw:
+            if not isinstance(item, dict):
+                continue
+            cleaned = {k: v for k, v in item.items() if k != "custom_script"}
+            if cleaned.get("default_strategy_id") == "custom_script":
+                cleaned["default_strategy_id"] = "wave_pullback"
+            raw_items = cleaned.get("items")
+            if isinstance(raw_items, list):
+                norm_raw = []
+                for it in raw_items:
+                    if not isinstance(it, dict):
+                        continue
+                    c_it = {k: v for k, v in it.items() if k != "custom_script"}
+                    if c_it.get("strategy_id") == "custom_script":
+                        c_it["strategy_id"] = None
+                    norm_raw.append(c_it)
+                cleaned["items"] = norm_raw
             try:
-                out.append(StrategyPortfolio.model_validate(item).model_dump())
+                out.append(StrategyPortfolio.model_validate(cleaned).model_dump())
             except ValueError:
                 continue
         out.sort(key=lambda p: p.get("updated_at", 0.0), reverse=True)
@@ -2841,7 +2849,6 @@ class Monitor:
                     strategy_version=it.strategy_version,
                     effective_start_date=it.effective_start_date,
                     effective_end_date=it.effective_end_date,
-                    custom_script=it.custom_script,
                 )
             )
         if not norm_items:
@@ -2859,7 +2866,6 @@ class Monitor:
             rebalance=portfolio.rebalance,
             start_date=portfolio.start_date,
             end_date=portfolio.end_date,
-            custom_script=portfolio.custom_script,
             items=norm_items,
             created_at=float(prev["created_at"]) if prev else now_ts,
             updated_at=now_ts,
@@ -2883,9 +2889,6 @@ class Monitor:
             "version": BACKTEST_VERSION,
             "strategies": STRATEGY_CATALOG,
             "overlays": OVERLAY_SPECS,
-            "factors": FACTOR_CATALOG,
-            "functions": FUNCTION_CATALOG,
-            "script_examples": SCRIPT_STARTER_EXAMPLES,
             "disclaimer": BACKTEST_DISCLAIMER,
         }
 
@@ -3093,8 +3096,6 @@ class Monitor:
                 updates["start_date"] = found["start_date"]
             if "end_date" not in fields_set and found.get("end_date"):
                 updates["end_date"] = found["end_date"]
-            if "custom_script" not in fields_set and found.get("custom_script"):
-                updates["custom_script"] = found["custom_script"]
             return req.model_copy(update=updates)
         raise ValueError("请至少选择 1 只标的或指定一个已保存组合")
 
@@ -3113,20 +3114,6 @@ class Monitor:
                 benchmarks.add("IEF.US")
             if r.overlays.macro_headwind_defense:
                 need_macro = True
-            if r.custom_script and (
-                r.strategy_id == "custom_script"
-                or any(it.strategy_id == "custom_script" for it in r.items)
-            ):
-                try:
-                    info = validate_script_bundle(
-                        r.custom_script.buy_expr,
-                        r.custom_script.sell_expr,
-                        r.custom_script.stop_expr,
-                    )
-                    if info.get("needs_macro"):
-                        need_macro = True
-                except ScriptValidationError:
-                    pass
 
         frames_by_symbol: dict[str, object] = {}
         missing_reasons: dict[str, str] = {}
@@ -3221,8 +3208,6 @@ class Monitor:
             updates: dict[str, object] = {"symbols": [it["symbol"] for it in found["items"]]}
             if "strategy_id" not in fields_set:
                 updates["strategy_id"] = found["default_strategy_id"]
-            if "custom_script" not in fields_set and found.get("custom_script"):
-                updates["custom_script"] = found["custom_script"]
             resolved = req.model_copy(update=updates)
 
         symbols = list(dict.fromkeys(normalize_symbol(s) for s in resolved.symbols if normalize_symbol(s)))
@@ -3242,19 +3227,6 @@ class Monitor:
                 resolved.overlays.vol_target_sizing,
             )
         )
-        if resolved.strategy_id == "custom_script" and resolved.custom_script is not None:
-            try:
-                info = validate_script_bundle(
-                    resolved.custom_script.buy_expr,
-                    resolved.custom_script.sell_expr,
-                    resolved.custom_script.stop_expr,
-                )
-                need_wave = need_wave or bool(info.get("needs_wave"))
-                need_levels = need_levels or bool(info.get("needs_levels"))
-                need_academic = need_academic or bool(info.get("needs_academic"))
-                need_macro = need_macro or bool(info.get("needs_macro"))
-            except ScriptValidationError as err:
-                return {"available": False, "reason": f"自定义脚本校验未通过：{err}"}
 
         frames_by_symbol: dict[str, object] = {}
         missing_reasons: dict[str, str] = {}
@@ -3292,7 +3264,6 @@ class Monitor:
                 "fred_sig": fred_sig,
                 "strategy_id": resolved.strategy_id,
                 "strategy_params": resolved.strategy_params,
-                "custom_script": resolved.custom_script.model_dump() if resolved.custom_script else None,
                 "overlays": resolved.overlays.model_dump(),
                 "horizon_months": resolved.horizon_months,
                 "window_mode": resolved.window_mode,
@@ -3389,11 +3360,6 @@ class Monitor:
                 "start_date": None,
                 "end_date": None,
                 "strategy_params": {},
-                "custom_script": {
-                    "buy_expr": SCRIPT_STARTER_EXAMPLES[0]["buy_expr"],
-                    "sell_expr": SCRIPT_STARTER_EXAMPLES[0]["sell_expr"],
-                    "stop_expr": SCRIPT_STARTER_EXAMPLES[0]["stop_expr"],
-                },
                 "overlays": BacktestOverlayOptions().model_dump(),
                 "include_replay_symbol": "NVDA.US",
                 "compute_robustness": False,
@@ -3404,7 +3370,6 @@ class Monitor:
             },
             "last_backtest": None,
             "last_horizons": None,
-            "last_script_validation": None,
             "compare_runs": [],
             "last_compare": None,
             "actions": [],
@@ -3442,7 +3407,6 @@ class Monitor:
                 "config": dict(st["config"]),
                 "last_backtest": st["last_backtest"],
                 "last_horizons": st["last_horizons"],
-                "last_script_validation": st["last_script_validation"],
                 "compare_runs": list(st["compare_runs"]),
                 "last_compare": st["last_compare"],
                 "actions": list(st["actions"]),
@@ -3470,10 +3434,9 @@ class Monitor:
             "auth": "仅限 127.0.0.1 本机访问；先 GET /api/bootstrap 获取 signaldesk_session Cookie（局域网一律 403）。",
             "safety": "严格模拟回测与本机可视化同步，绝不触碰实盘持仓/自选或任何券商写操作。",
             "actions": [
-                {"action": "configure", "desc": "更新标的、策略、脚本、区间、成本或增强开关，并实时回显到前端界面"},
+                {"action": "configure", "desc": "更新标的、策略、参数、区间、成本或增强开关，并实时回显到前端界面"},
                 {"action": "run_backtest", "desc": "应用配置并执行单次回测，实时更新前端收益曲线、成绩单与 K 线买卖复盘"},
                 {"action": "run_horizons", "desc": "应用配置并执行多起点多周期回测矩阵，自动切换至「多起点回测」并展示结果"},
-                {"action": "validate_script", "desc": "校验自定义脚本 AST 安全性与因子引用，并将脚本与校验结果回显到脚本工作室"},
                 {"action": "add_to_compare", "desc": "将当前配置加入多方案同屏 PK 队列（满 2 套自动对比并切至多方案 PK）"},
                 {"action": "clear_compare", "desc": "清空当前多方案 PK 队列"},
                 {"action": "switch_tab", "desc": "切换右侧分析页签（curve / replay / horizons / compare / report）或切换复盘标的"},
@@ -3485,20 +3448,13 @@ class Monitor:
             "horizons": [0, 3, 6, 12, 24, 36, 60, 120],
             "window_modes": ["rolling", "disjoint"],
             "overlays": [o["key"] for o in OVERLAY_SPECS],
-            "factor_count": len(FACTOR_CATALOG),
-            "function_count": len(FUNCTION_CATALOG),
             "examples": {
-                "run_channel_horizons": {
+                "run_horizons_wave": {
                     "action": "run_horizons",
                     "actor": "Agent",
-                    "note": "检验通道回归 30/70 在核心科技股上的 12 个月多起点稳健性",
+                    "note": "检验波浪回踩在核心科技股上的 12 个月多起点稳健性",
                     "symbols": ["NVDA.US", "AAPL.US", "MSFT.US"],
-                    "strategy_id": "custom_script",
-                    "custom_script": {
-                        "buy_expr": "channel_pos_pct <= 30",
-                        "sell_expr": "channel_pos_pct >= 70",
-                        "stop_expr": "",
-                    },
+                    "strategy_id": "wave_pullback",
                     "horizon_months": 12,
                     "horizon_window_mode": "rolling",
                     "cost_bps": 10,
@@ -3540,8 +3496,6 @@ class Monitor:
             cfg["items"] = [dict(it) for it in found["items"]]
             cfg["start_date"] = found.get("start_date")
             cfg["end_date"] = found.get("end_date")
-            if found.get("custom_script"):
-                cfg["custom_script"] = dict(found["custom_script"])
             if cfg["items"]:
                 cfg["include_replay_symbol"] = cfg["items"][0]["symbol"]
 
@@ -3580,10 +3534,6 @@ class Monitor:
                 cfg["strategy_params"] = dict(strat_meta.get("default_params") or {})
         if "strategy_params" in fields_set and req.strategy_params is not None:
             cfg["strategy_params"] = dict(req.strategy_params)
-        if "custom_script" in fields_set and req.custom_script is not None:
-            cfg["custom_script"] = req.custom_script.model_dump()
-            if "strategy_id" not in fields_set and req.action in {"validate_script", "configure", "run_backtest", "run_horizons"}:
-                cfg["strategy_id"] = "custom_script"
         if "overlays" in fields_set and req.overlays is not None:
             cfg["overlays"] = req.overlays.model_dump()
         if "weight_mode" in fields_set and req.weight_mode is not None:
@@ -3622,9 +3572,17 @@ class Monitor:
             f" 等 {len(sym_list)} 只" if len(sym_list) > 4 else ""
         )
 
+        eff_sids = {it.get("strategy_id") or cfg["strategy_id"] for it in cfg["items"]}
+        is_mixed_strat = len(eff_sids) > 1
+        default_run_name = (
+            f"分股策略组合（{len(cfg['items'])}只）"
+            if is_mixed_strat
+            else f"{strat_name} · {sym_preview}"
+        )
+
         def _build_bt_request() -> BacktestRequest:
             return BacktestRequest(
-                name=str(cfg.get("name") or "") or f"{strat_name} · {sym_preview}",
+                name=str(cfg.get("name") or "") or default_run_name,
                 strategy_id=cfg["strategy_id"],
                 items=[StrategyPortfolioItem.model_validate(it) for it in cfg["items"]],
                 weight_mode=cfg["weight_mode"],
@@ -3634,11 +3592,6 @@ class Monitor:
                 start_date=cfg.get("start_date"),
                 end_date=cfg.get("end_date"),
                 strategy_params=dict(cfg.get("strategy_params") or {}),
-                custom_script=(
-                    CustomScriptConfig.model_validate(cfg["custom_script"])
-                    if cfg["strategy_id"] == "custom_script" and cfg.get("custom_script")
-                    else None
-                ),
                 overlays=BacktestOverlayOptions.model_validate(cfg.get("overlays") or {}),
                 include_replay_symbol=cfg.get("include_replay_symbol") or (sym_list[0] if sym_list else None),
                 compute_marginal_overlays=True,
@@ -3650,38 +3603,15 @@ class Monitor:
         summary = ""
         new_backtest: dict | None = None
         new_horizons: dict | None = None
-        new_script_val: dict | None = None
         new_compare_runs = prev_compare
         new_compare_res: dict | None = None
         update_bt = False
         update_hm = False
-        update_sv = False
         update_cmp = False
 
         if req.action == "configure":
-            summary = f"已配置「{strat_name}」· {sym_preview}"
+            summary = f"已配置「{str(cfg.get('name') or '') or (default_run_name if is_mixed_strat else strat_name)}」· {sym_preview}"
             action_result = {"config": cfg}
-
-        elif req.action == "validate_script":
-            sc = cfg.get("custom_script") or {}
-            try:
-                info = validate_script_bundle(
-                    str(sc.get("buy_expr") or ""),
-                    str(sc.get("sell_expr") or ""),
-                    str(sc.get("stop_expr") or ""),
-                )
-                new_script_val = {
-                    "valid": True,
-                    "referenced_factors": info["referenced_factors"],
-                    "engines": info["engines"],
-                }
-                summary = f"脚本校验通过（引用 {len(info['referenced_factors'])} 个因子）"
-            except ScriptValidationError as err:
-                status = "error"
-                new_script_val = {"valid": False, "error": str(err)}
-                summary = f"脚本校验未通过：{err}"
-            update_sv = True
-            action_result = new_script_val
 
         elif req.action == "run_backtest":
             bt_req = _build_bt_request()
@@ -3707,11 +3637,6 @@ class Monitor:
                 symbols=sym_list,
                 strategy_id=cfg["strategy_id"],
                 strategy_params=dict(cfg.get("strategy_params") or {}),
-                custom_script=(
-                    CustomScriptConfig.model_validate(cfg["custom_script"])
-                    if cfg["strategy_id"] == "custom_script" and cfg.get("custom_script")
-                    else None
-                ),
                 overlays=BacktestOverlayOptions.model_validate(cfg.get("overlays") or {}),
                 horizon_months=int(cfg.get("horizon_months", 12)),
                 window_mode=cfg.get("horizon_window_mode", "rolling"),
@@ -3802,11 +3727,6 @@ class Monitor:
                 rebalance=cfg["rebalance"],
                 start_date=cfg.get("start_date"),
                 end_date=cfg.get("end_date"),
-                custom_script=(
-                    CustomScriptConfig.model_validate(cfg["custom_script"])
-                    if cfg["strategy_id"] == "custom_script" and cfg.get("custom_script")
-                    else None
-                ),
                 items=[StrategyPortfolioItem.model_validate(it) for it in cfg["items"]],
             )
             saved = self.save_strategy_portfolio(pf, mode=mode)
@@ -3849,8 +3769,6 @@ class Monitor:
                 st["last_backtest"] = new_backtest
             if update_hm:
                 st["last_horizons"] = new_horizons
-            if update_sv:
-                st["last_script_validation"] = new_script_val
             if update_cmp:
                 st["compare_runs"] = new_compare_runs
                 st["last_compare"] = new_compare_res

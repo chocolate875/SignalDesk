@@ -215,24 +215,21 @@ RVOL日线基准为此前20个已完成交易日的成交量均值；分时基�
    - **严格因果收盘门禁**：所有公开直连源日线均经 `calendar.py` 校验 `ts in cal.sessions` 与 `bar_end(open_utc, "day", market) <= now`，当日盘中未收盘 K 线与日历越界日期绝不落盘；
    - **未复权拆股断点检测（`detect_unadjusted_split_gaps`）**：对已确认常规日线检测贴近常见拆股/合股比例（`1/2, 1/3, ..., 2, 3, ...`）且隔夜跳断平滑、盘中波幅温和（`<= 8%`）、前后 3 日中位数台阶持续的未复权断点（如 2025-12-05 `XLK/XLY/XLU/XLB` 2:1 未复权台阶，绝不误判已连续复权的 `XLE` 或盘中巨震）；拉取阶段自动跳过带断点候选源，回测与多起点矩阵对受影响窗口显式告警/标为数据不足。
 
-## 策略脚本 DSL、口径统一与多起点回测（`bt-1.1.0`）
+## 回测口径统一、多起点矩阵与 Agent 工作台接口（`bt-1.1.0`）
 
-1. **安全 AST 策略表达式引擎（`signaldesk/strategy_dsl.py`）**：
-   - 严禁 `eval`/`exec`/属性访问/下标/导入，仅允许 `ast.parse(..., mode="eval")` 白名单节点（最大长度 600 字符、节点数 <= 160、嵌套深度 <= 20），全部滚动窗口严格限定为正整数 `1..252`（禁止未来偏移）。
-   - 开放 6 组共 **67 个严格因果因子**（价格均线、趋势动量、波浪通道、严格 `shift(1)` 点位筹码、严格因果学术因子、按发布时刻截断宏观与持仓状态）及 **13 个因果函数**（`prev`/`sma`/`std`/`highest`/`lowest`/`cross_above`/`cross_below`/`pct_change`/`delta`/`abs`/`min`/`max`/`clip`）。
-   - 买入条件禁止引用持仓动态变量（`in_position`/`hold_days`/`entry_price`/`unrealized_pnl_pct`/`peak_close_prev`）；对任意缺失浮点值 `NaN`，比较与 `not` 一律返回 `False`，严禁将缺数误判为「风险解除」。
-   - 内置 4 项相互隔离的低参数独立基础规则（每个 `<= 1` 组可调参数）：通道回归（`channel_pos_pct <= 30 / >= 70`）、年度高点（`high_52w_ratio >= 0.80 / < 0.75`）、波浪前高（`close > breakout_level / < last_confirmed_low`）、波动加速（`vol_accel_ratio <= 1 / > 1.6`）；未经跨期限稳健性验收的多因子组合仅标注为可选实验模板。
-2. **看板与回测核心口径统一与边界**：
+> 注：早期受限的 3 行表达式 `custom_script` DSL 已移除（历史 SQLite 中的旧组合在读取时会自动兼容回退至 `wave_pullback`）；面向 Agent 迭代研究的新一代自由本地 Python 策略脚本引擎（含自由选股/调仓/新建指标、真实资金量与美/港/A 股分级费率模型）已规划在 [TODO.md](../TODO.md) 阶段 2.8（`bt-2.0.0`）。
+
+1. **看板与回测核心口径统一与边界**：
    - **波浪趋势投票**：`wave_trend.py` `compute_wave_trend()` 趋势投票仅取最后 4 个已确认拐点（与 `rolling_wave_trend_signals()` 完全一致），同时保留末端未确认拐点用于图表绘制；
    - **宏观看板与滚动回放统一**：`rolling_macro_regime()` 与 `compute_macro_regime()` 共用同一套六分项亮灯规则（含 `WALCL−TGA−RRP` `-1σ` 与 `SOFR−IORB > 0`、`NFCI`、`HY OAS / BAA10Y` 10 年分位与 `<10%` 过热、`DFII10` 与 `T10Y3M` 倒挂、`SPY/QQQ/RSP/IWM/HYG/IEF` + 11 板块广度与进攻防御风格、`VIX/VIX3M` 与 `SPY HV20` VRP）；缺数项显式计入 `unavailable_count` 与 `missing_pillars`，禁止将缺数判为风险解除；
-   - **满 252 日预热与 `SPY` 残差说明**：`high_52w_ratio` 在看板与滚动面板均要求满 252 根连续已确认常规日线（不足诚实返回 `None`/`NaN`，绝不填零）；`SPY.US` 对自身无残差动量（`residual_mom_z` 恒缺失），DSL 直接比较不触发，而「残差动量 > 0」过滤开关在缺值时放行，回测结果 `data_notes` 显式提示；
+   - **满 252 日预热与 `SPY` 残差说明**：`high_52w_ratio` 在看板与滚动面板均要求满 252 根连续已确认常规日线（不足诚实返回 `None`/`NaN`，绝不填零）；`SPY.US` 对自身无残差动量（`residual_mom_z` 恒缺失），开启「残差动量 > 0」过滤开关时在回测结果 `data_notes` 显式提示；
    - **本地与第三方云端绩效隔离**：MACD 等递归 EMA 指标在区间起算预热深度不同（如 2023-01-01 截断后需等待 34 根预热），严禁混用长桥云端与本项目本地回测绩效。
-3. **多起点、多时间尺度回测矩阵（`run_horizon_matrix`）**：
+2. **多起点、多时间尺度回测矩阵（`run_horizon_matrix`）**：
    - 一次固定同一套策略与参数（切换评价期限 `3/6/12/24/36/60/120` 个月或完整样本绝不重选参），支持逐月滚动（`rolling`）与首月锚定不重叠（`disjoint`）；
    - 每格以该月首个交易日收盘为首次决策点、次日开盘执行（同标的基准次日开盘买入），仅使用窗口前历史预热指标，绝不继承前序持仓、成本、峰值或待执行指令，期末按收盘净值结算；
    - 只展示完整窗口，预热不足（默认 `< 252` 根）、未复权拆股断点或超 18 天数据断档标记为 `missing` 排除分母并注明原因；未入场（`no_entry`）计入可比窗口分母且不算双达标；按 7 状态区分 `dual_pass`（跑赢收益且回撤不加深）、`beat_return_only`、`lower_dd_only`、`flat`、`worse`、`no_entry`、`missing`，禁止将各格最优策略拼接成单一收益曲线。
-4. **本机 Agent 策略工作台操控接口（严格本机模拟隔离与页面实时同步）**：
-   - 提供 `GET /api/backtest/workbench/schema`（自描述能力清单与调用示例）、`GET /api/backtest/workbench`（读取当前完整工作台状态与操作日志）、`POST /api/backtest/workbench/action`（执行 9 类动作：`configure` / `validate_script` / `run_backtest` / `run_horizons` / `add_to_compare` / `clear_compare` / `switch_tab` / `save_portfolio` / `load_portfolio`）与 `POST /api/backtest/workbench/clear-log`；
+3. **本机 Agent 策略工作台操控接口（严格本机模拟隔离与页面实时同步）**：
+   - 提供 `GET /api/backtest/workbench/schema`（自描述能力清单与调用示例）、`GET /api/backtest/workbench`（读取当前完整工作台状态与操作日志）、`POST /api/backtest/workbench/action`（执行 8 类动作：`configure` / `run_backtest` / `run_horizons` / `add_to_compare` / `clear_compare` / `switch_tab` / `save_portfolio` / `load_portfolio`）与 `POST /api/backtest/workbench/clear-log`；
    - 安全边界：仅允许 `127.0.0.1` 本机同源携带 `GET /api/bootstrap` 签发的 `signaldesk_session` Cookie 调用；局域网访问全部返回 `403`，且 `_for_lan` 从 `/api/dashboard` 与 `/api/stream` 彻底剥离 `workbench_meta`；所有动作仅作用于模拟策略工作台与 `strategy_portfolios`，绝不读写实盘持仓/自选或任何券商接口；
    - 界面联动：每次动作递增 `workbench_meta.revision` 并即时唤醒 `/api/stream`，浏览器收到递增版本号后自动切至 `#/backtest`（若 `navigate_to_backtest=true`）、拉取完整状态回填全部控件与结果，并在工作台顶部渲染实时状态条与操作时间线。
 

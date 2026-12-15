@@ -1004,47 +1004,7 @@ export type StrategyId =
   | "rsi_bb_pullback"
   | "buy_and_hold"
   | "macd_cross"
-  | "donchian_20_10"
-  | "custom_script";
-
-export type CustomScriptConfig = {
-  buy_expr: string;
-  sell_expr: string;
-  stop_expr: string;
-};
-
-export type FactorSpec = {
-  name: string;
-  group: string;
-  label: string;
-  type: "num" | "bool" | string;
-  engine: string;
-};
-
-export type FunctionSpec = {
-  name: string;
-  syntax: string;
-  desc: string;
-};
-
-export type ScriptStarterExample = {
-  id: string;
-  name: string;
-  tier?: "elementary" | "experimental" | string;
-  primary?: boolean;
-  param_count?: number;
-  desc: string;
-  buy_expr: string;
-  sell_expr: string;
-  stop_expr: string;
-};
-
-export type ScriptValidateResponse = {
-  valid: boolean;
-  error?: string;
-  referenced_factors?: string[];
-  engines?: string[];
-};
+  | "donchian_20_10";
 
 export type HorizonWindowMode = "rolling" | "disjoint";
 export type HorizonCellStatus =
@@ -1109,7 +1069,6 @@ export type HorizonMatrixRequestPayload = {
   symbols: string[];
   strategy_id: StrategyId;
   strategy_params: Record<string, number | boolean>;
-  custom_script?: CustomScriptConfig | null;
   overlays: BacktestOverlayOptions;
   horizon_months: number;
   window_mode: HorizonWindowMode;
@@ -1178,9 +1137,6 @@ export type BacktestCatalog = {
   version: string;
   strategies: StrategyMeta[];
   overlays: OverlaySpec[];
-  factors?: FactorSpec[];
-  functions?: FunctionSpec[];
-  script_examples?: ScriptStarterExample[];
   disclaimer: string;
 };
 
@@ -1191,7 +1147,6 @@ export type StrategyPortfolioItem = {
   strategy_version?: string;
   effective_start_date?: string | null;
   effective_end_date?: string | null;
-  custom_script?: CustomScriptConfig | null;
 };
 
 export type StrategyPortfolio = {
@@ -1203,7 +1158,6 @@ export type StrategyPortfolio = {
   rebalance: RebalanceFreq;
   start_date?: string | null;
   end_date?: string | null;
-  custom_script?: CustomScriptConfig | null;
   items: StrategyPortfolioItem[];
   created_at: number;
   updated_at: number;
@@ -1221,7 +1175,6 @@ export type BacktestRequestPayload = {
   start_date?: string | null;
   end_date?: string | null;
   strategy_params: Record<string, number | boolean>;
-  custom_script?: CustomScriptConfig | null;
   overlays: BacktestOverlayOptions;
   include_replay_symbol?: string | null;
   compute_marginal_overlays?: boolean;
@@ -1501,7 +1454,6 @@ export type WorkbenchActionKind =
   | "configure"
   | "run_backtest"
   | "run_horizons"
-  | "validate_script"
   | "add_to_compare"
   | "clear_compare"
   | "switch_tab"
@@ -1538,7 +1490,6 @@ export type WorkbenchConfig = {
   name: string;
   strategy_id: StrategyId;
   strategy_params: Record<string, number | boolean>;
-  custom_script: CustomScriptConfig;
   overlays: BacktestOverlayOptions;
   items: StrategyPortfolioItem[];
   weight_mode: WeightMode;
@@ -1565,7 +1516,6 @@ export type BacktestWorkbenchState = {
   config: WorkbenchConfig;
   last_backtest: BacktestResult | null;
   last_horizons: HorizonMatrixResult | null;
-  last_script_validation: ScriptValidateResponse | null;
   compare_runs: { label: string; payload: BacktestRequestPayload }[];
   last_compare: BacktestCompareResult | null;
   actions: WorkbenchActionRecord[];

@@ -9,7 +9,6 @@ import {
 } from "lucide-react";
 import type {
   BacktestOverlayOptions,
-  CustomScriptConfig,
   HorizonCell,
   HorizonCellStatus,
   HorizonMatrixRequestPayload,
@@ -29,7 +28,6 @@ type Props = {
   strategyId: StrategyId;
   strategyName: string;
   strategyParams: Record<string, number | boolean>;
-  customScript: CustomScriptConfig | null;
   overlays: BacktestOverlayOptions;
   defaultCostBps: number;
   startDate: string;
@@ -90,7 +88,6 @@ export function HorizonMatrixView({
   strategyId,
   strategyName,
   strategyParams,
-  customScript,
   overlays,
   defaultCostBps,
   startDate,
@@ -131,7 +128,6 @@ export function HorizonMatrixView({
         symbols,
         strategyId,
         strategyParams,
-        customScript: strategyId === "custom_script" ? customScript : null,
         overlays,
         horizonMonths,
         windowMode,
@@ -141,7 +137,6 @@ export function HorizonMatrixView({
       }),
     [
       activeCostBps,
-      customScript,
       endDate,
       horizonMonths,
       overlays,
@@ -165,7 +160,6 @@ export function HorizonMatrixView({
       symbols,
       strategy_id: strategyId,
       strategy_params: strategyParams,
-      custom_script: strategyId === "custom_script" ? customScript : null,
       overlays,
       horizon_months: horizonMonths,
       window_mode: windowMode,
@@ -204,7 +198,6 @@ export function HorizonMatrixView({
   }, [
     activeCostBps,
     api,
-    customScript,
     endDate,
     horizonMonths,
     overlays,
@@ -227,7 +220,6 @@ export function HorizonMatrixView({
       symbols,
       strategyId,
       strategyParams,
-      customScript: strategyId === "custom_script" ? customScript : null,
       overlays,
       horizonMonths: nextMonths,
       windowMode: nextMode,
@@ -244,7 +236,6 @@ export function HorizonMatrixView({
     const allCells = (externalMatrix.rows ?? []).flatMap((r) => r.cells);
     setSelectedCell(allCells.find((c) => c.status !== "missing") ?? allCells[0] ?? null);
   }, [
-    customScript,
     defaultCostBps,
     endDate,
     externalHorizonMonths,

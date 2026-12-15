@@ -1,5 +1,18 @@
 # 版本验收记录
 
+## 2026-12-15 规划 `bt-2.0.0` 自由 Python 策略引擎、移除旧版 3 行表达式脚本与分股组合标题优化
+
+- **路线图升级（[TODO.md](../TODO.md)）**：
+  - 新增 **阶段 2.8（`v1.2.8` / `bt-2.0.0`）**：规划面向 Agent 迭代研究的自由 Python 策略脚本引擎，支持直接编写与运行本地 `.py` 策略文件（`%LOCALAPPDATA%\SignalDesk\strategies\*.py`）及 HTTP 内联代码、自由调用内置或自建因果指标、动态控制标的池与连续仓位权重（默认纯多头零杠杆）、真实资金量（`initial_capital`）与美/港/A 股真实多市场费率/印花税/整手取整/滑点建模、子进程沙箱隔离与自动尾部篡改未来函数自检（`causality_check`）、实验台账与仓位堆叠图。
+- **移除旧版 `custom_script` 3 行表达式 DSL（保持历史 SQLite 100% 兼容）**：
+  - 删除 `signaldesk/strategy_dsl.py`，清理 [models.py](../signaldesk/models.py)、[app.py](../signaldesk/app.py)、[backtest.py](../signaldesk/backtest.py)、[service.py](../signaldesk/service.py)、[types.ts](../frontend/src/types.ts)、[HorizonMatrixView.tsx](../frontend/src/HorizonMatrixView.tsx)、[StrategyLab.tsx](../frontend/src/StrategyLab.tsx) 与 [style.css](../frontend/src/style.css)（同时清理 248 行冗余脚本样式）中的 `custom_script`、`POST /api/backtest/validate-script` 及 `validate_script` 动作，内置策略收敛为 9 套，Agent 工作台动作收敛为 8 类；
+  - 在 `Monitor.strategy_portfolios()` 增加向后兼容清洗逻辑，自动剥离旧 SQLite 中残留的 `custom_script` 字段并将旧 `default_strategy_id: "custom_script"` 平滑回退至 `wave_pullback`，并补充单元测试锁定该兼容性。
+- **分股策略组合抬头标题优化（[backtest.py](../signaldesk/backtest.py)、[service.py](../signaldesk/service.py)、[StrategyLab.tsx](../frontend/src/StrategyLab.tsx)）**：
+  - 当组合中各标的分配了不同策略时，结果顶部抬头不再误显示全局主策略名称：已加载或新保存的组合优先显示**组合名称**（保存组合后抬头即刻刷新），未保存的临时分股组合统一显示 **`分股策略组合（N只）`**，多方案 PK 标签亦同步使用组合名或 `分股组合 · N股组合`。
+- **文档与自动化验证**：
+  - 同步更新 [README.md](../README.md)、[TODO.md](../TODO.md)、[docs/signals.md](../docs/signals.md)、[docs/agent-workbench-api.md](../docs/agent-workbench-api.md) 与 [docs/verification.md](../docs/verification.md)；
+  - 全量门禁通过：`ruff check signaldesk tests` 0 告警、CSS 最小字号审计 **`503` 处全达标（`min=12.0px, bad=0`）**、前端 `tsc -b && vite build` 零错误构建、`test_no_private_runtime_files_tracked` 通过；回归测试 `test_backtest.py`、`test_strategy_dsl_and_horizons.py`（7 passed，含旧版 `custom_script` SQLite 兼容与分股混合策略命名校验）、`test_api.py`、`test_lan.py`、`test_integrations.py` 全部通过（49 passed）。
+
 ## 2026-12-15 策略回测方案配方速览条、主分页归属解耦与多方案 PK 卡片升级
 
 - **前端交互与可读性精修（[StrategyLab.tsx](../frontend/src/StrategyLab.tsx)、[StockInspector.tsx](../frontend/src/StockInspector.tsx)、[GuidePopover.tsx](../frontend/src/GuidePopover.tsx)、[style.css](../frontend/src/style.css)、[backtest.py](../signaldesk/backtest.py)、[forecast.py](../signaldesk/forecast.py)）**

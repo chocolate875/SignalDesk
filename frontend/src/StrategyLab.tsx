@@ -6,7 +6,6 @@ import {
   Calendar,
   CandlestickChart as CandleIcon,
   Check,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Code2,
@@ -37,12 +36,9 @@ import type {
   BacktestResult,
   BacktestWorkbenchState,
   BenchmarkId,
-  CustomScriptConfig,
   HorizonMatrixResult,
   HorizonWindowMode,
   RebalanceFreq,
-  ScriptStarterExample,
-  ScriptValidateResponse,
   Stock,
   StrategyId,
   StrategyMeta,
@@ -75,7 +71,6 @@ const WORKBENCH_ACTION_LABELS: Record<string, string> = {
   configure: "参数配置",
   run_backtest: "单次回测",
   run_horizons: "多起点回测",
-  validate_script: "脚本校验",
   add_to_compare: "多方案 PK",
   clear_compare: "清空 PK",
   switch_tab: "切换视图",
@@ -116,7 +111,6 @@ const STRATEGY_SHORT_NAMES: Record<string, string> = {
   buy_and_hold: "买入持有",
   macd_cross: "MACD交叉",
   donchian_20_10: "唐奇安突破",
-  custom_script: "自定义脚本",
 };
 
 function shortTicker(sym: string): string {
@@ -143,14 +137,8 @@ function fmtClockTime(iso: string): string {
 }
 
 type DatePresetId = "6m" | "1y" | "2y" | "3y" | "ytd" | "all" | "custom";
-type StrategyFilterId = "all" | "trend" | "levels" | "classic" | "script";
+type StrategyFilterId = "all" | "trend" | "levels" | "classic";
 type StageTabId = "curve" | "replay" | "horizons" | "compare" | "report";
-
-const DEFAULT_CUSTOM_SCRIPT: CustomScriptConfig = {
-  buy_expr: "channel_pos_pct <= 30",
-  sell_expr: "channel_pos_pct >= 70",
-  stop_expr: "",
-};
 
 type UniverseCandidate = {
   symbol: string;
@@ -306,19 +294,16 @@ function computePresetDates(
 }
 
 function shortStrategyTitle(meta: StrategyMeta): string {
-  if (meta.id === "custom_script") return "自定义脚本";
   return meta.name
     .replace("经典对照 · ", "")
     .replace("一直拿着不动 · ", "买入持有 · ");
 }
 
 function strategyCardBadges(meta: StrategyMeta): string[] {
-  if (meta.id === "custom_script") return ["开放因子", "表达式"];
   return meta.badges.slice(0, 3);
 }
 
 function strategyCardStyle(meta: StrategyMeta): string {
-  if (meta.id === "custom_script") return "自写规则";
   return meta.style;
 }
 
@@ -340,12 +325,6 @@ export function StrategyLab({
   const [strategyId, setStrategyId] = useState<StrategyId>("wave_pullback");
   const [strategyFilter, setStrategyFilter] = useState<StrategyFilterId>("all");
   const [strategyParams, setStrategyParams] = useState<Record<string, number | boolean>>({});
-  const [customScript, setCustomScript] = useState<CustomScriptConfig>(DEFAULT_CUSTOM_SCRIPT);
-  const [activeScriptField, setActiveScriptField] = useState<"buy_expr" | "sell_expr" | "stop_expr">("buy_expr");
-  const [scriptCheck, setScriptCheck] = useState<ScriptValidateResponse | null>(null);
-  const [checkingScript, setCheckingScript] = useState(false);
-  const [factorGroup, setFactorGroup] = useState<string>("波浪通道");
-  const [factorQuery, setFactorQuery] = useState<string>("");
   const [items, setItems] = useState<StrategyPortfolioItem[]>(() => {
     const initialSym = selectedSymbol || stocks[0]?.symbol || "NVDA.US";
     return [{ symbol: initialSym, weight: 1.0, strategy_id: null }];
@@ -412,9 +391,6 @@ export function StrategyLab({
   const lastAppliedWorkbenchRevRef = useRef(0);
   const reqIdRef = useRef(0);
   const searchBoxRef = useRef<HTMLDivElement | null>(null);
-  const buyExprRef = useRef<HTMLTextAreaElement | null>(null);
-  const sellExprRef = useRef<HTMLTextAreaElement | null>(null);
-  const stopExprRef = useRef<HTMLTextAreaElement | null>(null);
 
   // 点击外部关闭搜索联想下拉
   useEffect(() => {
@@ -508,41 +484,17 @@ export function StrategyLab({
     if (strategyFilter === "all") return all;
     if (strategyFilter === "trend") return all.filter((s) => TREND_STRATEGY_IDS.has(s.id));
     if (strategyFilter === "levels") return all.filter((s) => LEVEL_STRATEGY_IDS.has(s.id));
-    if (strategyFilter === "script") return all.filter((s) => s.id === "custom_script");
-    return all.filter((s) => s.category !== "featured" && s.category !== "custom");
+    return all.filter((s) => s.category !== "featured");
   }, [catalog, strategyFilter]);
-
-  const factorGroups = useMemo(() => {
-    const groups = new Set<string>();
-    for (const f of catalog?.factors ?? []) groups.add(f.group);
-    return [...Array.from(groups), "因果函数"];
-  }, [catalog]);
-
-  const filteredFactors = useMemo(() => {
-    const q = factorQuery.trim().toLowerCase();
-    const list = catalog?.factors ?? [];
-    if (q) {
-      return list.filter(
-        (f) => f.name.toLowerCase().includes(q) || f.label.toLowerCase().includes(q) || f.group.includes(q),
-      );
-    }
-    return list.filter((f) => f.group === factorGroup);
-  }, [catalog, factorGroup, factorQuery]);
-
-  const filteredFunctions = useMemo(() => {
-    const q = factorQuery.trim().toLowerCase();
-    const list = catalog?.functions ?? [];
-    if (q) {
-      return list.filter(
-        (fn) => fn.name.toLowerCase().includes(q) || fn.desc.toLowerCase().includes(q) || fn.syntax.toLowerCase().includes(q),
-      );
-    }
-    return factorGroup === "因果函数" ? list : [];
-  }, [catalog, factorGroup, factorQuery]);
 
   const activeStrategy: StrategyMeta | undefined = useMemo(
     () => (catalog?.strategies ?? []).find((s) => s.id === strategyId),
     [catalog, strategyId],
+  );
+
+  const activePortfolio: StrategyPortfolio | null = useMemo(
+    () => portfolios.find((p) => p.id === activePortfolioId) ?? null,
+    [activePortfolioId, portfolios],
   );
 
   // 加载策略目录与已保存组合
@@ -585,13 +537,21 @@ export function StrategyLab({
       const effStart =
         overrides && "start_date" in overrides ? overrides.start_date : startDate || null;
       const effEnd = overrides && "end_date" in overrides ? overrides.end_date : endDate || null;
-      const needsScript =
-        strategyId === "custom_script" ||
-        (perStockStrategy && targetItems.some((it) => it.strategy_id === "custom_script"));
+      const effSids = new Set(
+        targetItems.map((it) => (perStockStrategy && it.strategy_id ? it.strategy_id : strategyId)),
+      );
+      const isMixed = effSids.size > 1;
+      const singleEffSid = effSids.size === 1 ? Array.from(effSids)[0] : strategyId;
+      const singleEffMeta = (catalog?.strategies ?? []).find((s) => s.id === singleEffSid);
+      const resolvedName =
+        activePortfolio?.name ||
+        (isMixed
+          ? `分股策略组合（${targetItems.length}只）`
+          : singleEffMeta?.name ??
+            activeStrategy?.name ??
+            (targetItems.length === 1 ? `${targetItems[0].symbol} 回测` : `模拟组合（${targetItems.length}只）`));
       return {
-        name:
-          activeStrategy?.name ??
-          (targetItems.length === 1 ? `${targetItems[0].symbol} 回测` : `模拟组合（${targetItems.length}只）`),
+        name: resolvedName,
         strategy_id: strategyId,
         items: targetItems.map((it) => ({
           symbol: it.symbol,
@@ -607,7 +567,6 @@ export function StrategyLab({
         start_date: effStart || null,
         end_date: effEnd || null,
         strategy_params: strategyParams,
-        custom_script: needsScript ? customScript : null,
         overlays,
         include_replay_symbol: targetReplay,
         compute_marginal_overlays: true,
@@ -615,11 +574,12 @@ export function StrategyLab({
       };
     },
     [
+      activePortfolio,
       activeStrategy,
       benchmark,
+      catalog,
       computeRobustness,
       costBps,
-      customScript,
       endDate,
       items,
       overlays,
@@ -649,7 +609,6 @@ export function StrategyLab({
         startDate: overrideDates ? overrideDates.start : startDate,
         endDate: overrideDates ? overrideDates.end : endDate,
         strategyParams,
-        customScript: strategyId === "custom_script" ? customScript : null,
         overlays,
         computeRobustness,
       }),
@@ -657,7 +616,6 @@ export function StrategyLab({
       benchmark,
       computeRobustness,
       costBps,
-      customScript,
       endDate,
       items,
       overlays,
@@ -734,11 +692,6 @@ export function StrategyLab({
       const hasPerStock = hydratedItems.some((it) => Boolean(it.strategy_id));
       const nextStart = cfg.start_date ?? "";
       const nextEnd = cfg.end_date ?? "";
-      const nextScript: CustomScriptConfig = {
-        buy_expr: cfg.custom_script?.buy_expr ?? "",
-        sell_expr: cfg.custom_script?.sell_expr ?? "",
-        stop_expr: cfg.custom_script?.stop_expr ?? "",
-      };
       const nextOverlays: BacktestOverlayOptions = {
         ...DEFAULT_OVERLAYS,
         ...(cfg.overlays ?? {}),
@@ -749,7 +702,6 @@ export function StrategyLab({
       setPerStockStrategy(hasPerStock);
       setStrategyId(cfg.strategy_id);
       setStrategyParams(nextParams);
-      setCustomScript(nextScript);
       setOverlays(nextOverlays);
       setWeightMode(cfg.weight_mode);
       setRebalance(cfg.rebalance);
@@ -767,9 +719,6 @@ export function StrategyLab({
       setAgentActions(Array.isArray(state.actions) ? state.actions : []);
       setPkRuns(Array.isArray(state.compare_runs) ? state.compare_runs : []);
       setCompareResult(state.last_compare ?? null);
-      if (state.last_script_validation) {
-        setScriptCheck(state.last_script_validation);
-      }
       if (state.last_backtest) {
         setResult(state.last_backtest);
         setLastRunSig(
@@ -787,7 +736,6 @@ export function StrategyLab({
             startDate: nextStart,
             endDate: nextEnd,
             strategyParams: nextParams,
-            customScript: cfg.strategy_id === "custom_script" ? nextScript : null,
             overlays: nextOverlays,
             computeRobustness: Boolean(cfg.compute_robustness),
           }),
@@ -848,10 +796,10 @@ export function StrategyLab({
               "print(r.json()['action_record'])",
             ].join("\n")
           : [
-              `curl -s -c sd.cookie "${base}/api/bootstrap" > /dev/null`,
-              `curl -s -b sd.cookie -X POST "${base}/api/backtest/workbench/action" \\`,
+              `curl -s --noproxy 127.0.0.1 -c sd.cookie "${base}/api/bootstrap" > /dev/null`,
+              `curl -s --noproxy 127.0.0.1 -b sd.cookie -X POST "${base}/api/backtest/workbench/action" \\`,
               '  -H "Content-Type: application/json" \\',
-              `  -d '{"action":"run_horizons","actor":"Agent","symbols":["NVDA.US","MSFT.US"],"strategy_id":"custom_script","custom_script":{"buy_expr":"channel_pos_pct <= 30","sell_expr":"channel_pos_pct >= 70","stop_expr":""},"horizon_months":12,"horizon_window_mode":"rolling"}'`,
+              `  -d '{"action":"run_horizons","actor":"Agent","symbols":["NVDA.US","MSFT.US"],"strategy_id":"wave_pullback","horizon_months":12,"horizon_window_mode":"rolling"}'`,
             ].join("\n");
     try {
       await navigator.clipboard.writeText(text);
@@ -888,65 +836,6 @@ export function StrategyLab({
   const handleSelectStrategy = (meta: StrategyMeta) => {
     setStrategyId(meta.id);
     setStrategyParams({ ...meta.default_params });
-  };
-
-  const handleApplyScriptExample = (ex: ScriptStarterExample) => {
-    setCustomScript({
-      buy_expr: ex.buy_expr,
-      sell_expr: ex.sell_expr,
-      stop_expr: ex.stop_expr ?? "",
-    });
-    setScriptCheck(null);
-    setNotice(`已载入脚本模板「${ex.name}」`);
-  };
-
-  const insertTokenIntoScript = (token: string) => {
-    const field = activeScriptField;
-    const refMap = {
-      buy_expr: buyExprRef,
-      sell_expr: sellExprRef,
-      stop_expr: stopExprRef,
-    };
-    const el = refMap[field].current;
-    setCustomScript((prev) => {
-      const cur = prev[field] ?? "";
-      if (!el) {
-        const sep = cur && !cur.endsWith(" ") && !cur.endsWith("(") ? " " : "";
-        return { ...prev, [field]: `${cur}${sep}${token}` };
-      }
-      const start = el.selectionStart ?? cur.length;
-      const end = el.selectionEnd ?? cur.length;
-      const before = cur.slice(0, start);
-      const after = cur.slice(end);
-      const padL = before && !/[\s(]$/.test(before) ? " " : "";
-      const padR = after && !/^[\s),.]/.test(after) ? " " : "";
-      const nextText = `${before}${padL}${token}${padR}${after}`;
-      const caret = before.length + padL.length + token.length;
-      requestAnimationFrame(() => {
-        el.focus();
-        el.setSelectionRange(caret, caret);
-      });
-      return { ...prev, [field]: nextText };
-    });
-    setScriptCheck(null);
-  };
-
-  const handleValidateScript = async () => {
-    setCheckingScript(true);
-    try {
-      const res = await api<ScriptValidateResponse>("/backtest/validate-script", {
-        method: "POST",
-        body: JSON.stringify(customScript),
-      });
-      setScriptCheck(res);
-    } catch (err) {
-      setScriptCheck({
-        valid: false,
-        error: err instanceof Error ? err.message : "校验请求失败",
-      });
-    } finally {
-      setCheckingScript(false);
-    }
   };
 
   const handleJumpFromHorizon = (sym: string, winStart: string, winEnd: string) => {
@@ -1131,7 +1020,6 @@ export function StrategyLab({
         rebalance,
         start_date: startDate || null,
         end_date: endDate || null,
-        custom_script: strategyId === "custom_script" ? customScript : null,
         items: items.map((it) => ({
           symbol: it.symbol,
           weight: it.weight,
@@ -1151,6 +1039,7 @@ export function StrategyLab({
       );
       setPortfolios(res.portfolios ?? []);
       setActivePortfolioId(res.portfolio.id);
+      setResult((prev) => (prev ? { ...prev, name: res.portfolio.name } : prev));
       setSaveModalOpen(false);
       setNotice(`已保存模拟组合「${res.portfolio.name}」（与实盘完全隔离）`);
     } catch (err) {
@@ -1171,14 +1060,6 @@ export function StrategyLab({
       setStartDate(pf.start_date ?? "");
       setEndDate(pf.end_date ?? "");
       setDatePreset("custom");
-    }
-    if (pf.custom_script) {
-      setCustomScript({
-        buy_expr: pf.custom_script.buy_expr ?? "",
-        sell_expr: pf.custom_script.sell_expr ?? "",
-        stop_expr: pf.custom_script.stop_expr ?? "",
-      });
-      setScriptCheck(null);
     }
     const meta = catalog?.strategies.find((s) => s.id === pf.default_strategy_id);
     if (meta) setStrategyParams({ ...meta.default_params });
@@ -1209,7 +1090,13 @@ export function StrategyLab({
         ? payload.items[0].symbol.replace(".US", "")
         : `${payload.items.length}股组合`;
     const ovTag = Object.values(payload.overlays).some(Boolean) ? "+增强" : "";
-    const label = `${activeStrategy?.style ?? payload.strategy_id} · ${symTag}${ovTag}`;
+    const effSids = new Set(payload.items.map((it) => it.strategy_id || payload.strategy_id));
+    const isMixed = effSids.size > 1;
+    const label = activePortfolio?.name
+      ? `${activePortfolio.name}${ovTag}`
+      : isMixed
+        ? `分股组合 · ${symTag}${ovTag}`
+        : `${activeStrategy?.style ?? payload.strategy_id} · ${symTag}${ovTag}`;
     const nextList = [...pkRuns.slice(-3), { label, payload: { ...payload, name: label } }];
     setPkRuns(nextList);
     setNotice(`已加入同屏 PK 队列（共 ${nextList.length} 套方案）`);
@@ -1272,23 +1159,12 @@ export function StrategyLab({
       ...DEFAULT_OVERLAYS,
       ...(pl.overlays ?? {}),
     };
-    const nextScript: CustomScriptConfig = pl.custom_script
-      ? {
-          buy_expr: pl.custom_script.buy_expr ?? "",
-          sell_expr: pl.custom_script.sell_expr ?? "",
-          stop_expr: pl.custom_script.stop_expr ?? "",
-        }
-      : customScript;
     const nextParams = { ...(pl.strategy_params ?? {}) };
 
     setItems(nextItems);
     setPerStockStrategy(hasPerStock);
     setStrategyId(pl.strategy_id);
     setStrategyParams(nextParams);
-    if (pl.custom_script) {
-      setCustomScript(nextScript);
-      setScriptCheck(null);
-    }
     setOverlays(nextOverlays);
     setWeightMode(pl.weight_mode);
     setRebalance(pl.rebalance);
@@ -1318,7 +1194,6 @@ export function StrategyLab({
       startDate: nextStart,
       endDate: nextEnd,
       strategyParams: nextParams,
-      customScript: pl.strategy_id === "custom_script" ? nextScript : null,
       overlays: nextOverlays,
       computeRobustness: Boolean(pl.compute_robustness),
     });
@@ -1386,10 +1261,15 @@ export function StrategyLab({
             type="button"
             className="bt-link-btn"
             onClick={() => {
+              const effSids = new Set(
+                items.map((it) => (perStockStrategy && it.strategy_id ? it.strategy_id : strategyId)),
+              );
               setSaveName(
                 activePortfolioId
                   ? portfolios.find((p) => p.id === activePortfolioId)?.name ?? ""
-                  : `${activeStrategy?.style ?? "自建"}组合`,
+                  : effSids.size > 1
+                    ? `分股策略组合（${items.length}只）`
+                    : `${activeStrategy?.style ?? "自建"}组合`,
               );
               setSaveModalOpen((v) => !v);
             }}
@@ -1515,8 +1395,8 @@ export function StrategyLab({
                 <span className="bt-http-tag post">POST</span>
                 <code>/api/backtest/workbench/action</code>
                 <span>
-                  执行 <code>configure</code> / <code>validate_script</code> / <code>run_backtest</code> /{" "}
-                  <code>run_horizons</code> / <code>add_to_compare</code> / <code>switch_tab</code> 等并即时推送页面
+                  执行 <code>configure</code> / <code>run_backtest</code> / <code>run_horizons</code> /{" "}
+                  <code>add_to_compare</code> / <code>switch_tab</code> 等并即时推送页面
                 </span>
               </div>
             </div>
@@ -2020,7 +1900,7 @@ export function StrategyLab({
             <div className="bt-step-head">
               <span className="bt-step-num">2</span>
               <h2>选择策略</h2>
-              <span className="bt-step-hint">共 {catalog?.strategies.length ?? 10} 套</span>
+              <span className="bt-step-hint">共 {catalog?.strategies.length ?? 9} 套</span>
             </div>
 
             <div className="bt-strat-filters" role="tablist" aria-label="策略分类筛选">
@@ -2029,7 +1909,6 @@ export function StrategyLab({
                 { id: "trend", label: "趋势波浪" },
                 { id: "levels", label: "点位/评分" },
                 { id: "classic", label: "经典对照" },
-                { id: "script", label: "自定义脚本" },
               ].map((f) => (
                 <button
                   key={f.id}
@@ -2037,12 +1916,7 @@ export function StrategyLab({
                   role="tab"
                   aria-selected={strategyFilter === f.id}
                   className={`bt-chip-btn ${strategyFilter === f.id ? "active" : ""}`}
-                  onClick={() => {
-                    setStrategyFilter(f.id as StrategyFilterId);
-                    if (f.id === "script") {
-                      setStrategyId("custom_script");
-                    }
-                  }}
+                  onClick={() => setStrategyFilter(f.id as StrategyFilterId)}
                 >
                   {f.label}
                 </button>
@@ -2080,232 +1954,28 @@ export function StrategyLab({
               })}
             </div>
 
-            {strategyId === "custom_script" ? (
-              <div className="bt-script-studio" aria-label="自定义脚本策略工作室">
-                <div className="bt-script-head">
-                  <div className="bt-script-title">
-                    <Code2 size={15} aria-hidden="true" />
-                    <strong>自定义规则脚本</strong>
+            {activeStrategy && (
+              <details className="bt-rule-details" open>
+                <summary>
+                  <span>当前规则速览：{activeStrategy.style}</span>
+                  <ChevronDown size={14} aria-hidden="true" />
+                </summary>
+                <div className="bt-rule-brief">
+                  <div>
+                    <span>何时买</span>
+                    <p>{activeStrategy.buy_rule}</p>
                   </div>
-                  <button
-                    type="button"
-                    className="bt-link-btn"
-                    disabled={checkingScript}
-                    onClick={() => void handleValidateScript()}
-                  >
-                    <CheckCircle2 size={13} aria-hidden="true" />
-                    <span>{checkingScript ? "校验中…" : "语法校验"}</span>
-                  </button>
+                  <div>
+                    <span>何时卖</span>
+                    <p>{activeStrategy.sell_rule}</p>
+                  </div>
+                  <div>
+                    <span>怎么防</span>
+                    <p>{activeStrategy.stop_rule}</p>
+                  </div>
+                  <div className="bt-best-for">适用场景：{activeStrategy.best_for}</div>
                 </div>
-
-                {/* 独立基础规则与实验模板 */}
-                {(catalog?.script_examples ?? []).length > 0 && (
-                  <div className="bt-script-presets">
-                    <div className="bt-script-preset-group">
-                      <span className="bt-script-group-lbl">独立基础规则（低参数 · 多起点对照）</span>
-                      <div className="bt-script-preset-row">
-                        {(catalog?.script_examples ?? [])
-                          .filter((ex) => ex.tier === "elementary")
-                          .map((ex) => (
-                            <button
-                              key={ex.id}
-                              type="button"
-                              className={`bt-chip-btn ${ex.primary ? "primary-rule" : ""}`}
-                              title={ex.desc}
-                              onClick={() => handleApplyScriptExample(ex)}
-                            >
-                              {ex.name.split(" · ")[0]}
-                              {ex.primary ? "" : " (实验)"}
-                            </button>
-                          ))}
-                      </div>
-                    </div>
-                    <details className="bt-exp-presets">
-                      <summary>
-                        <span>更多可选实验组合模板（未经跨期限验收）</span>
-                        <ChevronDown size={13} aria-hidden="true" />
-                      </summary>
-                      <div className="bt-script-preset-row">
-                        {(catalog?.script_examples ?? [])
-                          .filter((ex) => ex.tier !== "elementary")
-                          .map((ex) => (
-                            <button
-                              key={ex.id}
-                              type="button"
-                              className="bt-chip-btn"
-                              title={ex.desc}
-                              onClick={() => handleApplyScriptExample(ex)}
-                            >
-                              {ex.name.replace("（实验）", "")}
-                            </button>
-                          ))}
-                      </div>
-                    </details>
-                  </div>
-                )}
-
-                <label className="bt-script-field">
-                  <span>
-                    买入条件（开仓 · 仅允许历史/行情因子）
-                    {activeScriptField === "buy_expr" && <em> · 当前插入目标</em>}
-                  </span>
-                  <textarea
-                    ref={buyExprRef}
-                    rows={2}
-                    spellCheck={false}
-                    value={customScript.buy_expr}
-                    onFocus={() => setActiveScriptField("buy_expr")}
-                    onChange={(e) => {
-                      setCustomScript((prev) => ({ ...prev, buy_expr: e.target.value }));
-                      setScriptCheck(null);
-                    }}
-                    placeholder="例如：channel_pos_pct <= 30"
-                  />
-                </label>
-
-                <label className="bt-script-field">
-                  <span>
-                    卖出条件（平仓 · 支持引用持仓天数与浮盈）
-                    {activeScriptField === "sell_expr" && <em> · 当前插入目标</em>}
-                  </span>
-                  <textarea
-                    ref={sellExprRef}
-                    rows={2}
-                    spellCheck={false}
-                    value={customScript.sell_expr}
-                    onFocus={() => setActiveScriptField("sell_expr")}
-                    onChange={(e) => {
-                      setCustomScript((prev) => ({ ...prev, sell_expr: e.target.value }));
-                      setScriptCheck(null);
-                    }}
-                    placeholder="例如：channel_pos_pct >= 70"
-                  />
-                </label>
-
-                <label className="bt-script-field">
-                  <span>
-                    止损条件（可选 · 触发标为 X 止损退出）
-                    {activeScriptField === "stop_expr" && <em> · 当前插入目标</em>}
-                  </span>
-                  <textarea
-                    ref={stopExprRef}
-                    rows={1}
-                    spellCheck={false}
-                    value={customScript.stop_expr}
-                    onFocus={() => setActiveScriptField("stop_expr")}
-                    onChange={(e) => {
-                      setCustomScript((prev) => ({ ...prev, stop_expr: e.target.value }));
-                      setScriptCheck(null);
-                    }}
-                    placeholder="可留空，例如：unrealized_pnl_pct <= -10"
-                  />
-                </label>
-
-                {scriptCheck && (
-                  <div
-                    className={`bt-script-check ${scriptCheck.valid ? "ok" : "err"}`}
-                    role="status"
-                  >
-                    {scriptCheck.valid ? (
-                      <span>
-                        校验通过 · 引用 {(scriptCheck.referenced_factors ?? []).length} 个因子
-                        {(scriptCheck.engines ?? []).length > 0
-                          ? `（启用引擎：${scriptCheck.engines!.join(" / ")}）`
-                          : ""}
-                      </span>
-                    ) : (
-                      <span>{scriptCheck.error || "表达式存在语法或安全错误"}</span>
-                    )}
-                  </div>
-                )}
-
-                {/* 开放因子与因果函数字典（点击即插入光标处） */}
-                <details className="bt-factor-dict">
-                  <summary>
-                    <span>
-                      开放因子与函数字典（{(catalog?.factors ?? []).length} 因子 ·{" "}
-                      {(catalog?.functions ?? []).length} 函数 · 点击插入）
-                    </span>
-                    <ChevronDown size={14} aria-hidden="true" />
-                  </summary>
-                  <div className="bt-factor-dict-body">
-                    <input
-                      type="text"
-                      className="bt-factor-search"
-                      aria-label="筛选开放因子或函数"
-                      value={factorQuery}
-                      onChange={(e) => setFactorQuery(e.target.value)}
-                      placeholder="搜因子或函数，如 channel / rsi14 / cross…"
-                    />
-                    {!factorQuery.trim() && (
-                      <div className="bt-factor-groups" role="tablist" aria-label="因子分类">
-                        {factorGroups.map((g) => (
-                          <button
-                            key={g}
-                            type="button"
-                            role="tab"
-                            aria-selected={factorGroup === g}
-                            className={`bt-chip-btn ${factorGroup === g ? "active" : ""}`}
-                            onClick={() => setFactorGroup(g)}
-                          >
-                            {g}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                    <div className="bt-factor-chips">
-                      {filteredFactors.map((f) => (
-                        <button
-                          key={f.name}
-                          type="button"
-                          className="bt-factor-chip"
-                          title={`${f.group} · ${f.label}（点击插入到当前光标处）`}
-                          onClick={() => insertTokenIntoScript(f.name)}
-                        >
-                          <code translate="no">{f.name}</code>
-                          <span>{f.label}</span>
-                        </button>
-                      ))}
-                      {filteredFunctions.map((fn) => (
-                        <button
-                          key={fn.name}
-                          type="button"
-                          className="bt-factor-chip fn"
-                          title={`${fn.desc}（点击插入示例语法）`}
-                          onClick={() => insertTokenIntoScript(fn.syntax)}
-                        >
-                          <code translate="no">{fn.syntax}</code>
-                          <span>{fn.desc}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </details>
-              </div>
-            ) : (
-              activeStrategy && (
-                <details className="bt-rule-details" open>
-                  <summary>
-                    <span>当前规则速览：{activeStrategy.style}</span>
-                    <ChevronDown size={14} aria-hidden="true" />
-                  </summary>
-                  <div className="bt-rule-brief">
-                    <div>
-                      <span>何时买</span>
-                      <p>{activeStrategy.buy_rule}</p>
-                    </div>
-                    <div>
-                      <span>何时卖</span>
-                      <p>{activeStrategy.sell_rule}</p>
-                    </div>
-                    <div>
-                      <span>怎么防</span>
-                      <p>{activeStrategy.stop_rule}</p>
-                    </div>
-                    <div className="bt-best-for">适用场景：{activeStrategy.best_for}</div>
-                  </div>
-                </details>
-              )
+              </details>
             )}
           </section>
 
@@ -2605,13 +2275,17 @@ export function StrategyLab({
                 const availItems = result.items.filter((it) => it.available);
                 const uniqueStrats = new Set(availItems.map((it) => it.strategy_id));
                 const isMixedStrat = uniqueStrats.size > 1;
+                const displayTitle =
+                  isMixedStrat && (!result.name || result.name === result.strategy_name)
+                    ? activePortfolio?.name || `分股策略组合（${availItems.length}只）`
+                    : result.name;
                 const visibleItems = recipeExpanded ? availItems : availItems.slice(0, 5);
                 const hiddenCount = Math.max(0, availItems.length - visibleItems.length);
                 return (
                   <>
                     <header className="bt-result-header">
                       <div className="bt-result-title">
-                        <h2>{result.name}</h2>
+                        <h2>{displayTitle}</h2>
                         <span className="bt-meta-pill tabular">
                           {result.start_date} ~ {result.end_date}（{result.trading_days} 个交易日）
                         </span>
@@ -2941,14 +2615,9 @@ export function StrategyLab({
                   symbols={items.map((it) => it.symbol)}
                   strategyId={strategyId}
                   strategyName={
-                    strategyId === "custom_script"
-                      ? `脚本：${customScript.buy_expr.slice(0, 26)}${customScript.buy_expr.length > 26 ? "…" : ""}`
-                      : activeStrategy
-                        ? shortStrategyTitle(activeStrategy)
-                        : strategyId
+                    activeStrategy ? shortStrategyTitle(activeStrategy) : strategyId
                   }
                   strategyParams={strategyParams}
-                  customScript={strategyId === "custom_script" ? customScript : null}
                   overlays={overlays}
                   defaultCostBps={costBps}
                   startDate={startDate}
@@ -3126,13 +2795,6 @@ export function StrategyLab({
                                         );
                                       })}
                                     </ul>
-                                    {pl.strategy_id === "custom_script" && pl.custom_script && (
-                                      <div className="bt-pk-script-preview">
-                                        <div>买：{pl.custom_script.buy_expr}</div>
-                                        <div>卖：{pl.custom_script.sell_expr}</div>
-                                        {pl.custom_script.stop_expr && <div>止损：{pl.custom_script.stop_expr}</div>}
-                                      </div>
-                                    )}
                                   </div>
                                 </details>
                               )}

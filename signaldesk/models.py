@@ -215,20 +215,7 @@ StrategyId = Literal[
     "buy_and_hold",
     "macd_cross",
     "donchian_20_10",
-    "custom_script",
 ]
-
-
-class CustomScriptConfig(StrictModel):
-    buy_expr: str = Field(default="", max_length=600)
-    sell_expr: str = Field(default="", max_length=600)
-    stop_expr: str = Field(default="", max_length=600)
-
-
-class ScriptValidateRequest(StrictModel):
-    buy_expr: str = Field(default="", max_length=600)
-    sell_expr: str = Field(default="", max_length=600)
-    stop_expr: str = Field(default="", max_length=600)
 RebalanceFreq = Literal["none", "monthly", "quarterly"]
 WeightMode = Literal["equal", "custom", "inv_vol"]
 BenchmarkId = Literal["SPY.US", "QQQ.US", "60_40"]
@@ -244,7 +231,6 @@ class StrategyPortfolioItem(StrictModel):
     strategy_version: str = Field(default="", max_length=32)
     effective_start_date: str | None = None
     effective_end_date: str | None = None
-    custom_script: CustomScriptConfig | None = None
 
     @model_validator(mode="after")
     def _validate_effective_dates(self):
@@ -281,7 +267,6 @@ class StrategyPortfolio(StrictModel):
     rebalance: RebalanceFreq = "none"
     start_date: str | None = None
     end_date: str | None = None
-    custom_script: CustomScriptConfig | None = None
     items: list[StrategyPortfolioItem] = Field(min_length=1, max_length=20)
     created_at: float = 0.0
     updated_at: float = 0.0
@@ -330,7 +315,6 @@ class BacktestRequest(StrictModel):
     start_date: str | None = None
     end_date: str | None = None
     strategy_params: dict[str, float | int | bool] = Field(default_factory=dict)
-    custom_script: CustomScriptConfig | None = None
     overlays: BacktestOverlayOptions = Field(default_factory=BacktestOverlayOptions)
     include_replay_symbol: str | None = None
     compute_marginal_overlays: bool = True
@@ -354,9 +338,8 @@ class HorizonMatrixRequest(StrictModel):
 
     portfolio_id: str | None = None
     symbols: list[str] = Field(default_factory=list, max_length=24)
-    strategy_id: StrategyId = "custom_script"
+    strategy_id: StrategyId = "wave_pullback"
     strategy_params: dict[str, float | int | bool] = Field(default_factory=dict)
-    custom_script: CustomScriptConfig | None = None
     overlays: BacktestOverlayOptions = Field(default_factory=BacktestOverlayOptions)
     horizon_months: int = Field(default=12, ge=0, le=120)
     window_mode: HorizonWindowMode = "rolling"
@@ -381,7 +364,6 @@ WorkbenchActionKind = Literal[
     "configure",
     "run_backtest",
     "run_horizons",
-    "validate_script",
     "add_to_compare",
     "clear_compare",
     "switch_tab",
@@ -411,7 +393,6 @@ class BacktestWorkbenchActionRequest(StrictModel):
     start_date: str | None = None
     end_date: str | None = None
     strategy_params: dict[str, float | int | bool] | None = None
-    custom_script: CustomScriptConfig | None = None
     overlays: BacktestOverlayOptions | None = None
     include_replay_symbol: str | None = None
     compute_robustness: bool | None = None

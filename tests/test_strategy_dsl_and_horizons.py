@@ -1,4 +1,4 @@
-"""自定义脚本 DSL、波浪/宏观/拆股/预热修复与多起点多周期回测矩阵全量单测与集成测试。"""
+"""波浪/宏观/拆股/预热修复、多起点多周期回测矩阵、历史配置兼容与 Agent 工作台控制全量测试。"""
 
 from __future__ import annotations
 
@@ -6,13 +6,12 @@ import copy
 from datetime import datetime, time, timezone
 from unittest.mock import patch
 
-import numpy as np
 import pandas as pd
-import pytest
 from fastapi.testclient import TestClient
 
 from signaldesk.app import create_app
 from signaldesk.backtest import (
+    STRATEGY_CATALOG,
     prepare_symbol_data,
     run_backtest,
     run_horizon_matrix,
@@ -33,16 +32,9 @@ from signaldesk.markets import US
 from signaldesk.models import (
     BacktestOverlayOptions,
     BacktestRequest,
-    CustomScriptConfig,
     HorizonMatrixRequest,
     RuleSettings,
     StrategyPortfolioItem,
-)
-from signaldesk.strategy_dsl import (
-    ScriptValidationError,
-    compile_expression,
-    eval_vector_boolean,
-    validate_script_bundle,
 )
 from signaldesk.wave_trend import compute_wave_trend, rolling_wave_trend_signals
 
@@ -61,79 +53,7 @@ def _perturb_bars(bars: list[dict], cut: int, mode: str) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# 1. DSL AST 安全边界与零 eval 白名单校验
-# ---------------------------------------------------------------------------
-def test_dsl_security_rejects_unsafe_expressions():
-    bad_cases = [
-        "__import__('os').system('echo hi')",
-        "eval('1+1')",
-        "close.real > 0",
-        "close[0] > 0",
-        "prev(close, -1) > 0",
-        "prev(close, 0) > 0",
-        "sma(close, 300) > 0",
-        "unknown_factor > 1",
-        "lambda x: x",
-        "[x for x in close]",
-        "close > " + " + ".join(["1"] * 180),
-        "x" * 605,
-    ]
-    for expr in bad_cases:
-        with pytest.raises(ScriptValidationError):
-            compile_expression(expr, allow_position=True)
-
-    # 买入条件严禁引用持仓动态变量
-    with pytest.raises(ScriptValidationError):
-        validate_script_bundle("hold_days > 3", "close < ma50")
-
-    # 合法脚本精确识别所需引擎
-    info = validate_script_bundle(
-        "channel_pos_pct <= 30 and high_52w_ratio >= 0.80 and macro_available and not macro_headwind",
-        "channel_pos_pct >= 70 or hold_days >= 30",
-        "unrealized_pnl_pct <= -10",
-    )
-    assert info["valid"] is True
-    assert info["needs_wave"] is True
-    assert info["needs_academic"] is True
-    assert info["needs_macro"] is True
-    assert info["needs_levels"] is False
-
-
-# ---------------------------------------------------------------------------
-# 2. 内置策略 vs 自定义脚本严格等价（最大净值差 <= 1e-12）
-# ---------------------------------------------------------------------------
-def test_builtin_vs_dsl_exact_parity():
-    rules = RuleSettings()
-    frame = enrich(make_bars("AAPL.US", "day", NOW), "day", NOW, rules, US)
-    prep = prepare_symbol_data("AAPL.US", frame, need_wave=False, need_levels=False, need_academic=False)
-    assert prep is not None
-
-    cases = [
-        ("ma200_trend", {"use_golden_cross": False}, "close > ma200", "close < ma200"),
-        ("ma200_trend", {"use_golden_cross": True}, "ma50 > ma200", "ma50 < ma200"),
-        ("macd_cross", {}, "macd > macd_signal", "macd < macd_signal"),
-        (
-            "donchian_20_10",
-            {"entry_window": 20, "exit_window": 10},
-            "close > prev(highest(high, 20), 1)",
-            "close < prev(lowest(low, 10), 1)",
-        ),
-    ]
-    for sid, params, buy_e, sell_e in cases:
-        r_builtin = run_single_asset_strategy(prep, sid, params=params, cost_bps=10.0)
-        r_dsl = run_single_asset_strategy(
-            prep,
-            "custom_script",
-            custom_script=CustomScriptConfig(buy_expr=buy_e, sell_expr=sell_e),
-            cost_bps=10.0,
-        )
-        assert r_builtin["available"] and r_dsl["available"]
-        np.testing.assert_allclose(r_builtin["equity"], r_dsl["equity"], rtol=0.0, atol=1e-12)
-        assert len(r_builtin["trades"]) == len(r_dsl["trades"])
-
-
-# ---------------------------------------------------------------------------
-# 3. 波浪未确认拐点回归测试（只取最后 4 个已确认拐点投票，保留未确认点绘图）
+# 1. 波浪未确认拐点回归测试（只取最后 4 个已确认拐点投票，保留未确认点绘图）
 # ---------------------------------------------------------------------------
 def test_wave_trend_confirmed_only_voting_matches_rolling():
     rules = RuleSettings()
@@ -208,7 +128,7 @@ def test_macro_dashboard_vs_rolling_parity_and_missing_data_honesty():
         assert dash["risk_gauge"]["red_count"] == int(roll_df.at[d_str, "red_count"])
         assert dash["quadrant"]["code"] == str(roll_df.at[d_str, "quadrant_code"])
 
-    # 缺数场景：绝不能将缺失宏观误判为「常规风险水位」或 DSL 中的 `not macro_headwind == True`
+    # 缺数场景：绝不能将缺失宏观误判为「常规风险水位」
     empty_dash = compute_macro_regime(None, None, None, NOW, demo=False)
     assert empty_dash["risk_gauge"]["unavailable_count"] == 6
     assert len(empty_dash["risk_gauge"]["missing_pillars"]) == 6
@@ -217,16 +137,6 @@ def test_macro_dashboard_vs_rolling_parity_and_missing_data_honesty():
     empty_roll = rolling_macro_regime(None, None, spy_dates[-10:])
     assert not bool(empty_roll["macro_available"].any())
     assert empty_roll["macro_exposure_multiplier"].isna().all()
-
-    # DSL 在宏观缺失时 `not macro_headwind` 必须返回 False（缺数不等于风险解除）
-    nan_env = {
-        "macro_available": np.zeros(5, dtype=bool),
-        "macro_headwind": np.full(5, np.nan, dtype=float),
-        "macro_red_count": np.full(5, np.nan, dtype=float),
-    }
-    assert not bool(eval_vector_boolean(compile_expression("not macro_headwind"), nan_env, 5).any())
-    assert not bool(eval_vector_boolean(compile_expression("macro_headwind"), nan_env, 5).any())
-    assert not bool(eval_vector_boolean(compile_expression("macro_red_count < 2"), nan_env, 5).any())
 
 
 # ---------------------------------------------------------------------------
@@ -284,38 +194,33 @@ def test_high_52w_full_252_warmup_and_spy_self_residual_note():
     spy_fac = compute_academic_factors(spy_frame, spy_frame)
     assert spy_fac["residual_mom_z"] is None
     req = BacktestRequest(
-        strategy_id="custom_script",
+        strategy_id="wave_pullback",
         items=[StrategyPortfolioItem(symbol="SPY.US", weight=1.0)],
-        custom_script=CustomScriptConfig(
-            buy_expr="residual_mom_z > 0",
-            sell_expr="close < ma50",
-        ),
         overlays=BacktestOverlayOptions(residual_mom_positive=True),
         compute_marginal_overlays=False,
     )
     res = run_backtest(req, {"SPY.US": spy_frame}, benchmark_frames={"SPY.US": spy_frame})
     assert res["available"] is True
     assert any("SPY.US" in note and "residual_mom_z" in note for note in res.get("data_notes", []))
-    assert res["headline"]["trade_count"] == 0
 
 
 # ---------------------------------------------------------------------------
-# 7. 多起点多周期回测引擎：零前视、单格等价、滚动/不重叠、未入场与数据不足口径
+# 5. 多起点多周期回测引擎：零前视、单格等价、滚动/不重叠、未入场与数据不足口径
 # ---------------------------------------------------------------------------
 def test_horizon_matrix_equivalence_zero_lookahead_and_missing_states():
     rules = RuleSettings()
     aapl_bars = make_bars("AAPL.US", "day", NOW)
     msft_bars = make_bars("MSFT.US", "day", NOW)
+    spy_bars = make_benchmark_bars("SPY.US", NOW)
     frames = {
         "AAPL.US": enrich(aapl_bars, "day", NOW, rules, US),
         "MSFT.US": enrich(msft_bars, "day", NOW, rules, US),
+        "SPY.US": enrich(spy_bars, "day", NOW, rules, US),
     }
-    cfg = CustomScriptConfig(buy_expr="channel_pos_pct <= 30", sell_expr="channel_pos_pct >= 70")
 
     req_roll = HorizonMatrixRequest(
         symbols=["AAPL.US", "MSFT.US"],
-        strategy_id="custom_script",
-        custom_script=cfg,
+        strategy_id="wave_pullback",
         horizon_months=12,
         window_mode="rolling",
         cost_bps=10.0,
@@ -334,8 +239,7 @@ def test_horizon_matrix_equivalence_zero_lookahead_and_missing_states():
     first_cell = next(c for c in res_roll["rows"][0]["cells"] if c["status"] != "missing")
     rs = run_single_asset_strategy(
         aapl_prep,
-        "custom_script",
-        custom_script=cfg,
+        "wave_pullback",
         cost_bps=10.0,
         start_date=first_cell["start_date"],
         end_date=first_cell["end_date"],
@@ -366,11 +270,11 @@ def test_horizon_matrix_equivalence_zero_lookahead_and_missing_states():
     assert mut_first["hold_return_pct"] == first_cell["hold_return_pct"]
     assert mut_first["status"] == first_cell["status"]
 
-    # 永不入场脚本：计入 comparable_count 分母且 dual_pass == 0
+    # 永不入场场景（融合分买入阈值设为 >100）：计入 comparable_count 分母且 dual_pass == 0
     never_req = HorizonMatrixRequest(
         symbols=["AAPL.US"],
-        strategy_id="custom_script",
-        custom_script=CustomScriptConfig(buy_expr="close < 0", sell_expr="close > 0"),
+        strategy_id="fusion_score",
+        strategy_params={"buy_score": 101.0, "sell_score": 30.0},
         horizon_months=12,
         window_mode="disjoint",
         cost_bps=10.0,
@@ -384,8 +288,7 @@ def test_horizon_matrix_equivalence_zero_lookahead_and_missing_states():
     # 预热不足（强行指定早于第 252 根的起点）：对应格标为 missing 并排除分母
     early_req = HorizonMatrixRequest(
         symbols=["AAPL.US"],
-        strategy_id="custom_script",
-        custom_script=cfg,
+        strategy_id="wave_pullback",
         horizon_months=6,
         window_mode="disjoint",
         start_date=aapl_prep.dates[10],
@@ -400,41 +303,25 @@ def test_horizon_matrix_equivalence_zero_lookahead_and_missing_states():
 
 
 # ---------------------------------------------------------------------------
-# 8. API 端到端测试：脚本校验、多起点矩阵缓存、组合生效期预留字段、LAN 403 门禁
+# 6. API 端到端测试：多起点矩阵缓存、分股组合命名、历史 SQLite 兼容、LAN 403 门禁
 # ---------------------------------------------------------------------------
-def test_api_script_validation_horizon_matrix_and_lan_403(tmp_path):
+def test_api_horizon_matrix_legacy_compat_and_lan_403(tmp_path):
     app = create_app(directory=tmp_path, background=False)
 
     with TestClient(app) as client:
         assert client.get("/api/bootstrap").status_code == 200
 
-        # 1) 策略目录包含开放因子字典、函数字典与 4 项低参数独立基础规则
+        # 1) 策略目录包含 9 套内置策略，已移除旧版 3 行表达式 custom_script
         cat = client.get("/api/backtest/strategies").json()
-        assert len(cat["factors"]) >= 60
-        assert len(cat["functions"]) >= 12
-        elem_ids = {ex["id"] for ex in cat["script_examples"] if ex.get("tier") == "elementary"}
-        assert {"elem_channel", "elem_peak", "elem_swing", "elem_vol"}.issubset(elem_ids)
+        ids = [item["id"] for item in cat["strategies"]]
+        assert len(ids) == 9
+        assert set(ids) == {item["id"] for item in STRATEGY_CATALOG}
+        assert "custom_script" not in ids
 
-        # 2) 脚本语法校验接口（合法通过、非法安全拦截）
-        ok_resp = client.post(
-            "/api/backtest/validate-script",
-            json={"buy_expr": "channel_pos_pct <= 30", "sell_expr": "channel_pos_pct >= 70", "stop_expr": ""},
-        )
-        assert ok_resp.status_code == 200
-        assert ok_resp.json()["valid"] is True
-
-        bad_resp = client.post(
-            "/api/backtest/validate-script",
-            json={"buy_expr": "__import__('os')", "sell_expr": "close < ma50", "stop_expr": ""},
-        )
-        assert bad_resp.status_code == 200
-        assert bad_resp.json()["valid"] is False
-
-        # 3) 多起点回测矩阵 API + 本地缓存复用
+        # 2) 多起点回测矩阵 API + 本地缓存复用
         hm_payload = {
             "symbols": ["NVDA.US", "AAPL.US"],
-            "strategy_id": "custom_script",
-            "custom_script": {"buy_expr": "channel_pos_pct <= 30", "sell_expr": "channel_pos_pct >= 70", "stop_expr": ""},
+            "strategy_id": "wave_pullback",
             "horizon_months": 12,
             "window_mode": "rolling",
             "cost_bps": 10.0,
@@ -450,47 +337,88 @@ def test_api_script_validation_horizon_matrix_and_lan_403(tmp_path):
         assert hm2.status_code == 200
         assert hm2.json()["cached"] is True
 
-        # 4) 模拟组合层保存/读取预留的生效日期、策略版本与自定义脚本字段
+        # 3) 模拟组合层保存/读取预留的生效日期、策略版本与分股多策略命名
         pf_resp = client.post(
             "/api/strategy-portfolios",
             json={
-                "name": "通道基础组合草稿",
+                "name": "哑铃分股组合",
                 "description": "前瞻生效草稿",
-                "default_strategy_id": "custom_script",
+                "default_strategy_id": "wave_pullback",
                 "weight_mode": "equal",
-                "rebalance": "none",
-                "custom_script": {
-                    "buy_expr": "channel_pos_pct <= 30",
-                    "sell_expr": "channel_pos_pct >= 70",
-                    "stop_expr": "",
-                },
+                "rebalance": "quarterly",
                 "items": [
                     {
                         "symbol": "NVDA.US",
                         "weight": 0.5,
-                        "strategy_id": "custom_script",
-                        "strategy_version": "elem-channel-v1",
+                        "strategy_id": "wave_pullback",
+                        "strategy_version": "wave-v1",
                         "effective_start_date": "2026-12-16",
                     },
-                    {"symbol": "AAPL.US", "weight": 0.5, "strategy_id": None},
+                    {"symbol": "AAPL.US", "weight": 0.5, "strategy_id": "ma200_trend"},
                 ],
             },
         )
         assert pf_resp.status_code == 200
         saved_pf = pf_resp.json()["portfolio"]
-        assert saved_pf["custom_script"]["buy_expr"] == "channel_pos_pct <= 30"
         assert saved_pf["items"][0]["effective_start_date"] == "2026-12-16"
-        assert saved_pf["items"][0]["strategy_version"] == "elem-channel-v1"
+        assert saved_pf["items"][0]["strategy_version"] == "wave-v1"
 
-    # 5) 局域网只读客户端访问脚本校验与多起点接口必须返回 403
+        # 未命名的分股混合策略回测标题自动使用「分股策略组合（N只）」而非主策略名
+        mixed_bt = client.post(
+            "/api/backtest",
+            json={
+                "strategy_id": "wave_pullback",
+                "items": [
+                    {"symbol": "NVDA.US", "weight": 0.5, "strategy_id": "wave_pullback"},
+                    {"symbol": "AAPL.US", "weight": 0.5, "strategy_id": "ma200_trend"},
+                ],
+                "compute_marginal_overlays": False,
+            },
+        )
+        assert mixed_bt.status_code == 200
+        assert mixed_bt.json()["name"] == "分股策略组合（2只）"
+
+        # 指定 portfolio_id 时优先显示组合名称
+        pf_bt = client.post(
+            "/api/backtest",
+            json={"portfolio_id": saved_pf["id"], "compute_marginal_overlays": False},
+        )
+        assert pf_bt.status_code == 200
+        assert pf_bt.json()["name"] == "哑铃分股组合"
+
+        # 4) 历史 SQLite 兼容：旧版含 custom_script 字段的组合仍可无损读取
+        pf_key = app.state.monitor._strategy_portfolios_key()
+        legacy_rows = list(app.state.monitor.store.get(pf_key) or [])
+        legacy_rows.append(
+            {
+                "id": "pf-legacy-custom",
+                "name": "历史自定义脚本草稿",
+                "description": "兼容校验",
+                "default_strategy_id": "custom_script",
+                "custom_script": {"buy_expr": "close > ma200", "sell_expr": "close < ma200"},
+                "weight_mode": "equal",
+                "rebalance": "none",
+                "items": [
+                    {
+                        "symbol": "NVDA.US",
+                        "weight": 1.0,
+                        "strategy_id": "custom_script",
+                        "custom_script": {"buy_expr": "close > ma200", "sell_expr": "close < ma200"},
+                    }
+                ],
+            }
+        )
+        app.state.monitor.store.set(pf_key, legacy_rows)
+        pf_list = client.get("/api/strategy-portfolios")
+        assert pf_list.status_code == 200
+        loaded_legacy = next(p for p in pf_list.json()["portfolios"] if p["id"] == "pf-legacy-custom")
+        assert loaded_legacy["default_strategy_id"] == "wave_pullback"
+        assert loaded_legacy["items"][0]["strategy_id"] is None
+
+    # 5) 局域网只读客户端访问多起点接口必须返回 403
     app_lan = create_app(directory=tmp_path, background=False, lan=True)
     with TestClient(app_lan, client=("192.168.1.88", 50000), base_url="http://192.168.1.88:8765") as lan_client:
-        r1 = lan_client.post(
-            "/api/backtest/validate-script",
-            json={"buy_expr": "close > ma200", "sell_expr": "close < ma200"},
-        )
         r2 = lan_client.post("/api/backtest/horizons", json={"symbols": ["NVDA.US"]})
-        assert r1.status_code == 403
         assert r2.status_code == 403
 
 
@@ -513,55 +441,26 @@ def test_workbench_agent_control_api_sync_and_lan_403(tmp_path):
         action_names = {item["action"] for item in schema["actions"]}
         assert "run_backtest" in action_names
         assert "run_horizons" in action_names
-        assert schema["factor_count"] >= 60
-        assert schema["function_count"] >= 12
+        assert "validate_script" not in action_names
 
         init_state = client.get("/api/backtest/workbench").json()
         assert init_state["revision"] == 0
         assert init_state["actions"] == []
 
-        # 2) 配置 + 脚本校验（合法与非法）
+        # 2) 配置参数
         r_cfg = client.post(
             "/api/backtest/workbench/action",
             json={
                 "action": "configure",
                 "actor": "Antigravity",
-                "note": "准备通道脚本参数",
+                "note": "准备多股组合参数",
                 "symbols": ["NVDA.US", "MSFT.US"],
-                "custom_script": {
-                    "buy_expr": "channel_pos_pct <= 30",
-                    "sell_expr": "channel_pos_pct >= 70",
-                    "stop_expr": "",
-                },
+                "strategy_id": "wave_pullback",
             },
         )
         assert r_cfg.status_code == 200
         assert r_cfg.json()["ok"] is True
         assert r_cfg.json()["revision"] == 1
-
-        r_val_ok = client.post(
-            "/api/backtest/workbench/action",
-            json={"action": "validate_script", "actor": "Antigravity"},
-        )
-        assert r_val_ok.status_code == 200
-        assert r_val_ok.json()["ok"] is True
-        assert r_val_ok.json()["result"]["valid"] is True
-
-        r_val_bad = client.post(
-            "/api/backtest/workbench/action",
-            json={
-                "action": "validate_script",
-                "actor": "Antigravity",
-                "custom_script": {
-                    "buy_expr": "__import__('os').system('echo hi')",
-                    "sell_expr": "close < ma50",
-                    "stop_expr": "",
-                },
-            },
-        )
-        assert r_val_bad.status_code == 200
-        assert r_val_bad.json()["ok"] is False
-        assert r_val_bad.json()["action_record"]["status"] == "error"
 
         # 3) 执行单次回测并检查 /api/dashboard 携带轻量 workbench_meta
         r_bt = client.post(
@@ -594,12 +493,7 @@ def test_workbench_agent_control_api_sync_and_lan_403(tmp_path):
                 "action": "run_horizons",
                 "actor": "Antigravity",
                 "symbols": ["NVDA.US", "AAPL.US"],
-                "strategy_id": "custom_script",
-                "custom_script": {
-                    "buy_expr": "channel_pos_pct <= 30",
-                    "sell_expr": "channel_pos_pct >= 70",
-                    "stop_expr": "",
-                },
+                "strategy_id": "wave_pullback",
                 "horizon_months": 12,
                 "horizon_window_mode": "rolling",
             },
@@ -613,7 +507,7 @@ def test_workbench_agent_control_api_sync_and_lan_403(tmp_path):
         # 5) 多方案 PK（连续加入 2 套自动对比并切到 compare）+ 清空 PK
         r_pk1 = client.post(
             "/api/backtest/workbench/action",
-            json={"action": "add_to_compare", "name": "通道脚本", "symbols": ["NVDA.US"]},
+            json={"action": "add_to_compare", "name": "波浪回踩", "symbols": ["NVDA.US"], "strategy_id": "wave_pullback"},
         )
         assert r_pk1.status_code == 200
         assert r_pk1.json()["ok"] is True
@@ -664,7 +558,7 @@ def test_workbench_agent_control_api_sync_and_lan_403(tmp_path):
         wb_full = client.get("/api/backtest/workbench").json()
         assert wb_full["last_backtest"]["available"] is True
         assert wb_full["last_horizons"]["available"] is True
-        assert len(wb_full["actions"]) >= 9
+        assert len(wb_full["actions"]) >= 8
         assert app.state.monitor.store.get("portfolio:demo") == before_portfolio
 
         r_clr = client.post("/api/backtest/workbench/clear-log")

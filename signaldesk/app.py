@@ -34,7 +34,6 @@ from .models import (
     Credentials,
     HorizonMatrixRequest,
     NotificationEnvelope,
-    ScriptValidateRequest,
     Settings,
     StrategyPortfolio,
     utcnow,
@@ -43,7 +42,6 @@ from .operators import REGISTRY
 from .security import data_directory, safe_snapshot, session_token
 from .service import Monitor
 from .storage import Store
-from .strategy_dsl import ScriptValidationError, validate_script_bundle
 
 
 def local_origin(origin: str | None, host: str | None) -> bool:
@@ -694,20 +692,6 @@ def create_app(
     @app.get("/api/backtest/strategies")
     async def backtest_strategies():
         return _sanitize_json(monitor.backtest_catalog())
-
-    @app.post("/api/backtest/validate-script")
-    async def validate_backtest_script(payload: ScriptValidateRequest):
-        try:
-            info = validate_script_bundle(payload.buy_expr, payload.sell_expr, payload.stop_expr)
-            return _sanitize_json(
-                {
-                    "valid": True,
-                    "referenced_factors": info["referenced_factors"],
-                    "engines": info["engines"],
-                }
-            )
-        except ScriptValidationError as error:
-            return _sanitize_json({"valid": False, "error": str(error)})
 
     @app.get("/api/strategy-portfolios")
     async def list_strategy_portfolios():
