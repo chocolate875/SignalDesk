@@ -911,23 +911,22 @@ export default function SettingsPanel({
                 )}
                 {tab === "history" && (
                   <>
-                    <h3>历史 K 线额度治理与免代理数据源</h3>
+                    <h3>历史与额度</h3>
                     <p className="muted">
-                      长桥 301607 按自然月去重标的数量计费；通过「四级常看分层 + 大陆免代理直连前复权源分流」根治额度瓶颈，且严守单标不跨源混拼红线。
+                      控制长桥月度历史 K 线额度与公开前复权源分流。
                     </p>
 
                     {histStatus && (
                       <div className="hist-quota-card">
                         <div className="hist-quota-head">
                           <div>
-                            <b>{histStatus.month} 长桥月度历史额度</b>
+                            <b>{histStatus.month} 长桥历史额度</b>
                             <small>
-                              本月已用 {histStatus.longport_used_count} 只（软上限{" "}
+                              已用 {histStatus.longport_used_count} /{" "}
                               {histStatus.monthly_new_soft_limit} 只
                               {histStatus.quota_blocked_count > 0
-                                ? ` · ${histStatus.quota_blocked_count} 只触发 301607 满额`
+                                ? ` · ${histStatus.quota_blocked_count} 只满额`
                                 : ""}
-                              ）
                             </small>
                           </div>
                           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -941,10 +940,10 @@ export default function SettingsPanel({
                               }`}
                             >
                               {histStatus.quota_blocked_count > 0
-                                ? "已触发满额降级"
+                                ? "满额降级"
                                 : histStatus.soft_limit_reached
-                                  ? "触及自动软上限"
-                                  : "额度健康"}
+                                  ? "达软上限"
+                                  : "正常"}
                             </span>
                             <button
                               type="button"
@@ -988,13 +987,13 @@ export default function SettingsPanel({
                         </div>
                         <div className="hist-stats-row tabular">
                           <span>
-                            分层：T0 必保 {histStatus.tier_counts.T0} · T1 常看{" "}
-                            {histStatus.tier_counts.T1} · T2 懒加载{" "}
-                            {histStatus.tier_counts.T2} · T3 跨月冻结{" "}
+                            分层：T0 {histStatus.tier_counts.T0} · T1{" "}
+                            {histStatus.tier_counts.T1} · T2{" "}
+                            {histStatus.tier_counts.T2} · T3{" "}
                             {histStatus.tier_counts.T3}
                           </span>
                           <span>
-                            缓存来源：长桥 {histStatus.provider_counts.longport} · 东方财富{" "}
+                            来源：长桥 {histStatus.provider_counts.longport} · 东财{" "}
                             {histStatus.provider_counts.eastmoney} · 腾讯{" "}
                             {histStatus.provider_counts.tencent}
                           </span>
@@ -1004,14 +1003,12 @@ export default function SettingsPanel({
 
                     <div className="setting-row">
                       <div>
-                        <b>启用四级常看分层预算（推荐）</b>
-                        <small>
-                          仅自动维护持仓/收藏/设价（T0）与常看 Top-N（T1）；普通自选（T2）仅实时报价、点开再加载历史。
-                        </small>
+                        <b>按常看分层更新（推荐）</b>
+                        <small>仅自动更新持仓、收藏与常看标的，其余点开再加载。</small>
                       </div>
                       <input
                         type="checkbox"
-                        aria-label="启用四级常看分层预算"
+                        aria-label="按常看分层更新"
                         checked={Boolean(histCfg.tiered_budget_enabled)}
                         onChange={(e) =>
                           patch("history", "tiered_budget_enabled", e.target.checked)
@@ -1021,7 +1018,7 @@ export default function SettingsPanel({
 
                     <div className="field-grid">
                       <label className="field">
-                        T1 常看层热度上限（只）
+                        常看层上限（只）
                         <input
                           type="number"
                           min={5}
@@ -1033,7 +1030,7 @@ export default function SettingsPanel({
                         />
                       </label>
                       <label className="field">
-                        长桥月度自动拉新软上限（只）
+                        月度自动拉新上限（只）
                         <input
                           type="number"
                           min={10}
@@ -1052,14 +1049,12 @@ export default function SettingsPanel({
 
                     <div className="setting-row">
                       <div>
-                        <b>跨月冷标的只读冻结（T3）</b>
-                        <small>
-                          上月已缓存但本月未查看的普通自选，跨月后只读展示既有缓存，不自动消耗新月长桥名额。
-                        </small>
+                        <b>跨月冷标的冻结（T3）</b>
+                        <small>本月未查看的自选仅读本地缓存，不自动耗新月额度。</small>
                       </div>
                       <input
                         type="checkbox"
-                        aria-label="跨月冷标的只读冻结"
+                        aria-label="跨月冷标的冻结"
                         checked={Boolean(histCfg.freeze_cross_month_cold)}
                         onChange={(e) =>
                           patch("history", "freeze_cross_month_cold", e.target.checked)
@@ -1069,14 +1064,12 @@ export default function SettingsPanel({
 
                     <div className="setting-row">
                       <div>
-                        <b>启用免代理公开前复权历史源（东方财富主 + 腾讯热备）</b>
-                        <small>
-                          中国大陆直连无需代理；切源时自动执行整段原子替换，绝不混拼不同前复权口径。
-                        </small>
+                        <b>启用公开前复权源（东财 / 腾讯）</b>
+                        <small>国内直连；切源整段替换，不混拼数据。</small>
                       </div>
                       <input
                         type="checkbox"
-                        aria-label="启用免代理公开前复权历史源"
+                        aria-label="启用公开前复权源"
                         checked={Boolean(histCfg.public_fallback_enabled)}
                         onChange={(e) =>
                           patch("history", "public_fallback_enabled", e.target.checked)
@@ -1088,12 +1081,12 @@ export default function SettingsPanel({
                       <>
                         <div className="setting-row">
                           <div>
-                            <b>22 只宏观基准 ETF 优先走免代理公开源</b>
-                            <small>直接省下 22 个长桥月度历史去重名额。</small>
+                            <b>宏观基准 ETF 走公开源</b>
+                            <small>节省 22 个月度名额。</small>
                           </div>
                           <input
                             type="checkbox"
-                            aria-label="宏观基准 ETF 优先走公开源"
+                            aria-label="宏观基准 ETF 走公开源"
                             checked={Boolean(histCfg.public_macro_benchmarks)}
                             onChange={(e) =>
                               patch("history", "public_macro_benchmarks", e.target.checked)
@@ -1102,12 +1095,12 @@ export default function SettingsPanel({
                         </div>
                         <div className="setting-row">
                           <div>
-                            <b>港股与沪深 A 股日线优先走免代理公开源</b>
-                            <small>长桥仍负责实时报价、自选同步与估值指标（不耗历史额）。</small>
+                            <b>港股与 A 股日线走公开源</b>
+                            <small>实时报价与估值仍由长桥提供。</small>
                           </div>
                           <input
                             type="checkbox"
-                            aria-label="港股与A股日线优先走公开源"
+                            aria-label="港股与 A 股日线走公开源"
                             checked={Boolean(histCfg.public_asian_history)}
                             onChange={(e) =>
                               patch("history", "public_asian_history", e.target.checked)
@@ -1116,12 +1109,12 @@ export default function SettingsPanel({
                         </div>
                         <div className="setting-row">
                           <div>
-                            <b>策略回测临时标的优先走免代理公开源</b>
-                            <small>自由试测非自选代码时写入独立回测分区且不占用长桥月度额度。</small>
+                            <b>回测临时标的走公开源</b>
+                            <small>存入独立回测缓存，不占长桥额度。</small>
                           </div>
                           <input
                             type="checkbox"
-                            aria-label="回测临时标的优先走公开源"
+                            aria-label="回测临时标的走公开源"
                             checked={Boolean(histCfg.public_backtest_history)}
                             onChange={(e) =>
                               patch("history", "public_backtest_history", e.target.checked)
@@ -1129,16 +1122,16 @@ export default function SettingsPanel({
                           />
                         </div>
                         <label className="field">
-                          T0 / T1 核心美股历史源偏好
+                          核心美股历史源
                           <select
                             value={histCfg.us_core_provider ?? "longport"}
                             onChange={(e) =>
                               patch("history", "us_core_provider", e.target.value)
                             }
                           >
-                            <option value="longport">长桥优先（满额自动无感降级东财/腾讯）</option>
-                            <option value="eastmoney">东方财富前复权优先（零耗长桥额度）</option>
-                            <option value="tencent">腾讯证券前复权优先（零耗长桥额度）</option>
+                            <option value="longport">长桥优先（满额降级公开源）</option>
+                            <option value="eastmoney">东方财富优先</option>
+                            <option value="tencent">腾讯证券优先</option>
                           </select>
                         </label>
                       </>
@@ -1146,9 +1139,9 @@ export default function SettingsPanel({
 
                     {(histStatus?.available_groups?.length ?? 0) > 0 && (
                       <div className="hist-groups-box">
-                        <b>自动历史更新的自选分组白名单</b>
+                        <b>自动更新分组白名单</b>
                         <small className="muted">
-                          不勾选任何分组 = 全部自选按 T0/T1 规则维护；勾选指定分组后，仅这些分组参与后台自动历史更新（可排除吃灰大池）。
+                          不选则覆盖全部分组；勾选后仅自动更新所选分组。
                         </small>
                         <div className="hist-group-chips">
                           {(histStatus?.available_groups ?? []).map((gName) => {
@@ -1176,13 +1169,13 @@ export default function SettingsPanel({
 
                     <div className="setting-row">
                       <div>
-                        <b>回测临时 K 线缓存管理</b>
+                        <b>回测临时缓存</b>
                         <small>
                           {btCache
-                            ? `当前缓存 ${btCache.total_symbols} 只标的 · ${btCache.total_rows.toLocaleString()} 条日线（约 ${btCache.total_mb_estimate.toFixed(2)} MB）。清理仅释放回测临时分区，绝不影响自选持仓与分析归档。`
+                            ? `${btCache.total_symbols} 只标的 · ${btCache.total_rows.toLocaleString()} 条日线（约 ${btCache.total_mb_estimate.toFixed(2)} MB），不影响持仓与自选。`
                             : btCacheErr
-                              ? "暂时无法读取回测缓存统计，可重新打开设置重试。"
-                              : "正在统计回测临时缓存占用…"}
+                              ? "读取失败，请重新打开设置重试。"
+                              : "正在统计缓存占用…"}
                         </small>
                       </div>
                       <button
@@ -1214,7 +1207,7 @@ export default function SettingsPanel({
                         }}
                       >
                         <Trash2 size={14} aria-hidden="true" />
-                        <span>{btCacheBusy ? "清理中…" : "清理回测缓存"}</span>
+                        <span>{btCacheBusy ? "清理中…" : "清理缓存"}</span>
                       </button>
                     </div>
                   </>
