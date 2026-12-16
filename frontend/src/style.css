@@ -12104,6 +12104,36 @@ html.theme-switching *::after {
   animation: subPaneSlideRight 190ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
+@keyframes workspaceEnterLeft {
+  from {
+    opacity: 0;
+    transform: translateX(-10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes workspaceEnterRight {
+  from {
+    opacity: 0;
+    transform: translateX(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.terminal-grid.workspace-enter-left {
+  animation: workspaceEnterLeft 210ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.bt-page-host.workspace-enter-right {
+  animation: workspaceEnterRight 210ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
 .bt-mobile-subview-bar {
   display: none;
 }
@@ -12170,7 +12200,9 @@ html.theme-switching *::after {
 @media (prefers-reduced-motion: reduce) {
   .workspace-sub-switch,
   .bt-subpage-pane.is-active.pane-from-left,
-  .bt-subpage-pane.is-active.pane-from-right {
+  .bt-subpage-pane.is-active.pane-from-right,
+  .terminal-grid.workspace-enter-left,
+  .bt-page-host.workspace-enter-right {
     animation: none;
   }
 

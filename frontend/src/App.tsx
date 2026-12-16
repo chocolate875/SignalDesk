@@ -625,6 +625,7 @@ export default function App() {
       readWorkspaceViewFromHash() === "backtest" &&
       readBacktestSubViewFromHash() === "scripts",
   );
+  const [workspaceAnimated, setWorkspaceAnimated] = useState<boolean>(false);
   const [loadingHistorySym, setLoadingHistorySym] = useState<string | null>(null);
   const [themeMode, setThemeMode] = useState<ThemeMode>(readInitialThemeMode);
   const [systemDark, setSystemDark] = useState<boolean>(() =>
@@ -718,6 +719,9 @@ export default function App() {
 
   const switchWorkspaceView = useCallback(
     (next: WorkspaceView, subOverride?: BacktestSubView) => {
+      if (next !== workspaceView) {
+        setWorkspaceAnimated(true);
+      }
       setWorkspaceView(next);
       if (next === "backtest") {
         const effSub = subOverride ?? backtestSubView;
@@ -738,7 +742,7 @@ export default function App() {
         window.dispatchEvent(new Event("resize"));
       });
     },
-    [backtestSubView],
+    [backtestSubView, workspaceView],
   );
 
   // 阶段 2.5：仅实盘可见页下、单标的停留 >= 2 秒才上报一次有效查看热度（60 秒前端节流防刷分）
@@ -1254,7 +1258,8 @@ export default function App() {
                 aria-current={workspaceView === "monitor" ? "page" : undefined}
                 onClick={() => switchWorkspaceView("monitor")}
               >
-                看盘与指标
+                <LineChart size={13} aria-hidden="true" />
+                <span>看盘与指标</span>
               </button>
               {workspaceView === "backtest" ? (
                 <div
@@ -1418,7 +1423,11 @@ export default function App() {
 
       <main
         className={`terminal-grid mobile-tab-${mobileTab} ${
-          workspaceView === "backtest" && !lanView ? "workspace-hidden" : ""
+          workspaceView === "backtest" && !lanView
+            ? "workspace-hidden"
+            : workspaceAnimated
+              ? "workspace-enter-left"
+              : ""
         }`}
       >
         <ErrorBoundary compact title="左侧行情列表暂时异常">
@@ -2004,7 +2013,13 @@ export default function App() {
 
       {!lanView && (builtinMounted || scriptLabMounted) && Boolean(data) && (
         <main
-          className={`bt-page-host ${workspaceView === "backtest" ? "" : "workspace-hidden"}`}
+          className={`bt-page-host ${
+            workspaceView === "backtest"
+              ? workspaceAnimated
+                ? "workspace-enter-right"
+                : ""
+              : "workspace-hidden"
+          }`}
           aria-label="策略与回测独立工作台"
         >
           <div
