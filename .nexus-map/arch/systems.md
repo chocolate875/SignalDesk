@@ -37,8 +37,8 @@
 - **边界与职责**：`OfficialAgentBridge` 协议封装官方 `agy acp`（JSON-RPC 2.0 over stdio，禁读写终端）与 `codex exec --output-schema`，强制纯手动触发、持仓无关输出；`events.py` + `notifications.py` 负责状态转移冷却去重与桌面/QQ 脱敏发送。
 
 ## 6. 多端前端工作台（`signaldesk.frontend-ui`）
-- **核心文件**：`frontend/src/App.tsx`、`WatchlistRail.tsx`、`Chart.tsx`、`StockInspector.tsx`、`WaveTrendSection.tsx`、`MacroRegimePanel.tsx`、`StrategyLab.tsx`、`PythonScriptPanel.tsx`、`BacktestChart.tsx`、`WeightStackChart.tsx`、`SignalReplayChart.tsx`、`HorizonMatrixView.tsx`、`FactorAuditView.tsx`、`ExperimentLedgerView.tsx`、`Settings.tsx`、`types.ts`、`style.css`
-- **边界与职责**：单页 React 19 应用，打包至 `frontend/dist/`；通过 `types.ts` 与后端 JSON 契约强耦合（高共变 `0.90`）。当前 `StrategyLab.tsx` 同时承载内置策略与 Python 脚本模式，即将按方案 B 拆分为独立双页面。
+- **核心文件**：`frontend/src/App.tsx`、`WatchlistRail.tsx`、`Chart.tsx`、`StockInspector.tsx`、`WaveTrendSection.tsx`、`MacroRegimePanel.tsx`、`StrategyLab.tsx`、`ScriptLab.tsx`、`PythonScriptPanel.tsx`、`BacktestChart.tsx`、`WeightStackChart.tsx`、`SignalReplayChart.tsx`、`HorizonMatrixView.tsx`、`FactorAuditView.tsx`、`ExperimentLedgerView.tsx`、`Settings.tsx`、`types.ts`、`style.css`
+- **边界与职责**：单页 React 19 应用，打包至 `frontend/dist/`；通过 `types.ts` 与后端 JSON 契约强耦合（高共变 `0.90`）。回测工作台采用方案 B 一级独立双页架构（`#/backtest/builtin` `<StrategyLab />` 与 `#/backtest/scripts` `<ScriptLab />`），两页状态彻底隔离保活。
 
 ## 7. 规划中系统（`signaldesk.screener`）
 - **证据来源**：`TODO.md` 阶段 3（`v1.3.0` / `screen-1.0.0`）

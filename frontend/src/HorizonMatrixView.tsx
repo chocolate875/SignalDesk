@@ -9,11 +9,14 @@ import {
 } from "lucide-react";
 import type {
   BacktestOverlayOptions,
+  FeeModelId,
   HorizonCell,
   HorizonCellStatus,
   HorizonMatrixRequestPayload,
   HorizonMatrixResult,
   HorizonWindowMode,
+  ShareRoundingMode,
+  SlippageMode,
   StrategyId,
 } from "./types";
 
@@ -32,12 +35,21 @@ type Props = {
   defaultCostBps: number;
   startDate: string;
   endDate: string;
+  scriptFile?: string | null;
+  scriptCode?: string | null;
+  initialCapital?: number;
+  feeModel?: FeeModelId;
+  shareRounding?: ShareRoundingMode;
+  slippageMode?: SlippageMode;
+  slippageBps?: number;
+  useDtb3Rf?: boolean;
+  cashInterest?: boolean;
   externalMatrix?: HorizonMatrixResult | null;
   externalRevision?: number;
   externalHorizonMonths?: number;
   externalWindowMode?: HorizonWindowMode;
-  onJumpReplay: (symbol: string, startDate: string, endDate: string) => void;
-  onPrefillDraft: (symbol: string, effectiveDate: string) => void;
+  onJumpReplay?: (symbol: string, startDate: string, endDate: string) => void;
+  onPrefillDraft?: (symbol: string, effectiveDate: string) => void;
 };
 
 const HORIZON_OPTIONS: { months: number; label: string }[] = [
@@ -92,6 +104,15 @@ export function HorizonMatrixView({
   defaultCostBps,
   startDate,
   endDate,
+  scriptFile,
+  scriptCode,
+  initialCapital,
+  feeModel,
+  shareRounding,
+  slippageMode,
+  slippageBps,
+  useDtb3Rf,
+  cashInterest,
   externalMatrix,
   externalRevision = 0,
   externalHorizonMonths,
@@ -148,9 +169,15 @@ export function HorizonMatrixView({
     ],
   );
 
+  const isScriptMode = Boolean(scriptCode?.trim() || scriptFile?.trim());
+
   const runMatrix = useCallback(async () => {
-    if (!symbols.length) {
+    if (!isScriptMode && !symbols.length) {
       setError("请先在左侧至少选择 1 只标的");
+      return;
+    }
+    if (isScriptMode && !scriptCode?.trim() && !scriptFile?.trim()) {
+      setError("请先在左侧载入或编写 Python 策略脚本");
       return;
     }
     const myId = ++reqIdRef.current;
@@ -167,6 +194,19 @@ export function HorizonMatrixView({
       start_date: startDate || null,
       end_date: endDate || null,
       min_warmup_bars: 252,
+      ...(isScriptMode
+        ? {
+            script_file: scriptFile?.trim() || null,
+            script_code: scriptCode?.trim() || null,
+            initial_capital: initialCapital ?? 100000,
+            fee_model: feeModel ?? "fixed_bps",
+            share_rounding: shareRounding ?? "fractional",
+            slippage_mode: slippageMode ?? "none",
+            slippage_bps: slippageBps ?? 0,
+            use_dtb3_rf: Boolean(useDtb3Rf),
+            cash_interest: Boolean(cashInterest),
+          }
+        : {}),
     };
     try {
       const res = await api<HorizonMatrixResult>("/backtest/horizons", {
@@ -525,31 +565,36 @@ export function HorizonMatrixView({
 
                 {selectedCell.status !== "missing" &&
                   selectedCell.start_date &&
-                  selectedCell.end_date && (
+                  selectedCell.end_date &&
+                  (onJumpReplay || onPrefillDraft) && (
                     <div className="hm-insp-actions">
-                      <button
-                        type="button"
-                        className="button secondary hm-act-btn"
-                        onClick={() =>
-                          onJumpReplay(
-                            selectedCell.symbol,
-                            selectedCell.start_date!,
-                            selectedCell.end_date!,
-                          )
-                        }
-                      >
-                        <CandleIcon size={14} aria-hidden="true" />
-                        <span>同窗 K 线复盘</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="button secondary hm-act-btn"
-                        title="用该标的预填模拟组合草稿，生效日起自今日起显式指定（绝不追认历史生效）"
-                        onClick={() => onPrefillDraft(selectedCell.symbol, todayIso())}
-                      >
-                        <BookmarkPlus size={14} aria-hidden="true" />
-                        <span>预填组合草稿</span>
-                      </button>
+                      {onJumpReplay && (
+                        <button
+                          type="button"
+                          className="button secondary hm-act-btn"
+                          onClick={() =>
+                            onJumpReplay(
+                              selectedCell.symbol,
+                              selectedCell.start_date!,
+                              selectedCell.end_date!,
+                            )
+                          }
+                        >
+                          <CandleIcon size={14} aria-hidden="true" />
+                          <span>同窗 K 线复盘</span>
+                        </button>
+                      )}
+                      {onPrefillDraft && (
+                        <button
+                          type="button"
+                          className="button secondary hm-act-btn"
+                          title="用该标的预填模拟组合草稿，生效日起自今日起显式指定（绝不追认历史生效）"
+                          onClick={() => onPrefillDraft(selectedCell.symbol, todayIso())}
+                        >
+                          <BookmarkPlus size={14} aria-hidden="true" />
+                          <span>预填组合草稿</span>
+                        </button>
+                      )}
                     </div>
                   )}
               </div>

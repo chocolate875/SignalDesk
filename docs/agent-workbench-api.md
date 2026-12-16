@@ -6,9 +6,9 @@
 
 ## 1. 工作原理与安全边界
 
-- **实时联动**：每次调用动作接口后，后端执行严格因果计算并递增工作台版本号（`workbench_meta.revision`），通过 WebSocket（`/api/stream`）即时唤醒本机已打开的浏览器：
-  - 若 `navigate_to_backtest` 为 `true`（默认），浏览器即使停留在「看盘与指标」也会自动跳转至 `#/backtest`；
-  - 左侧标的/策略/时间区间与右侧收益曲线、K 线复盘、多起点矩阵、PK 队列全量同步更新；
+- **实时联动**：每次调用动作接口后，后端执行严格因果计算并递增工作台版本号（`workbench_meta.revision`），同时按动作类型设置 `workbench_meta.target_view`（`"builtin"` 策略回测 或 `"scripts"` 脚本回测），通过 WebSocket（`/api/stream`）即时唤醒本机已打开的浏览器：
+  - 若 `navigate_to_backtest` 为 `true`（默认），浏览器自动跳转至 `#/backtest/builtin`（「策略回测」）或 `#/backtest/scripts`（「脚本回测」），两页状态物理隔离互不串态；
+  - 对应工作台的标的/策略/脚本/时间区间与右侧收益曲线、K 线复盘、多起点矩阵、PK 队列、因子体检或实验账本全量同步更新；
   - 工作台顶部实时显示「**Agent 操控状态条**」与可展开的历史操作时间线（最近 20 条）。
 - **本机隔离（LAN 403）**：所有工作台操控端点仅允许 `127.0.0.1` / `localhost` 本机同源访问，局域网只读客户端一律返回 `403`，且 `_for_lan` 会自动剥离 `workbench_meta`。
 - **零实盘污染 & 零交易权限**：全部操作仅作用于模拟回测与本地模拟组合（`strategy_portfolios`），绝不读取/修改券商持仓、远端自选列表或执行任何下单行为。

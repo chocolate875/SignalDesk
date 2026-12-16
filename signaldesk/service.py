@@ -3865,6 +3865,7 @@ class Monitor:
             "last_action": "",
             "last_summary": "",
             "navigate_requested": False,
+            "target_view": "builtin",
             "config": {
                 "portfolio_id": None,
                 "name": "",
@@ -3895,11 +3896,15 @@ class Monitor:
                 "min_warmup_bars": 252,
             },
             "last_backtest": None,
+            "last_builtin_backtest": None,
+            "last_script_backtest": None,
             "last_horizons": None,
+            "last_script_horizons": None,
             "last_factor_audit": None,
             "last_causality": None,
             "compare_runs": [],
             "last_compare": None,
+            "last_script_compare": None,
             "actions": [],
         }
 
@@ -3916,6 +3921,7 @@ class Monitor:
                 "last_action": st["last_action"],
                 "last_summary": st["last_summary"],
                 "active_tab": cfg.get("active_tab", "curve"),
+                "target_view": str(st.get("target_view") or "builtin"),
                 "navigate_requested": bool(st["navigate_requested"]),
                 "action_count": len(actions),
                 "recent_actions": actions[-5:],
@@ -3931,14 +3937,19 @@ class Monitor:
                 "last_actor": st["last_actor"],
                 "last_action": st["last_action"],
                 "last_summary": st["last_summary"],
+                "target_view": str(st.get("target_view") or "builtin"),
                 "navigate_requested": bool(st["navigate_requested"]),
                 "config": dict(st["config"]),
                 "last_backtest": st["last_backtest"],
+                "last_builtin_backtest": st.get("last_builtin_backtest"),
+                "last_script_backtest": st.get("last_script_backtest"),
                 "last_horizons": st["last_horizons"],
+                "last_script_horizons": st.get("last_script_horizons"),
                 "last_factor_audit": st.get("last_factor_audit"),
                 "last_causality": st.get("last_causality"),
                 "compare_runs": list(st["compare_runs"]),
                 "last_compare": st["last_compare"],
+                "last_script_compare": st.get("last_script_compare"),
                 "actions": list(st["actions"]),
                 "portfolios": self.strategy_portfolios(),
             }
@@ -4165,29 +4176,41 @@ class Monitor:
         status = "ok"
         summary = ""
         new_backtest: dict | None = None
+        new_builtin_backtest: dict | None = None
+        new_script_backtest: dict | None = None
         new_horizons: dict | None = None
+        new_script_horizons: dict | None = None
         new_factor_audit: dict | None = None
         new_causality: dict | None = None
         new_compare_runs = prev_compare
         new_compare_res: dict | None = None
+        new_script_compare_res: dict | None = None
         update_bt = False
+        update_builtin_bt = False
+        update_script_bt = False
         update_hm = False
+        update_script_hm = False
         update_fa = False
         update_ca = False
         update_cmp = False
+        update_script_cmp = False
+        target_view = str(self.workbench_state.get("target_view") or "builtin")
 
         if req.action == "configure":
             summary = f"已配置「{str(cfg.get('name') or '') or (default_run_name if is_mixed_strat else strat_name)}」· {sym_preview}"
             action_result = {"config": cfg}
 
         elif req.action == "run_backtest":
+            target_view = "builtin"
             bt_req = _build_bt_request()
             res = await self.run_backtest_job(bt_req)
             action_result = res
             if res.get("available"):
                 new_backtest = res
+                new_builtin_backtest = res
                 update_bt = True
-                if "active_tab" not in fields_set and cfg.get("active_tab") in {"horizons", "compare"}:
+                update_builtin_bt = True
+                if "active_tab" not in fields_set and cfg.get("active_tab") in {"horizons", "compare", "experiments"}:
                     cfg["active_tab"] = "curve"
                 hl = res.get("headline") or {}
                 ret_v = hl.get("total_return_pct")
@@ -4200,6 +4223,8 @@ class Monitor:
                 summary = f"单次回测未完成：{res.get('reason') or '历史数据不足'}"
 
         elif req.action == "run_horizons":
+            is_script_hm = bool(cfg.get("script_file") or (cfg.get("script_code") or "").strip())
+            target_view = "scripts" if is_script_hm else "builtin"
             hm_req = HorizonMatrixRequest(
                 symbols=sym_list,
                 strategy_id=cfg["strategy_id"],
@@ -4211,12 +4236,25 @@ class Monitor:
                 start_date=cfg.get("start_date"),
                 end_date=cfg.get("end_date"),
                 min_warmup_bars=int(cfg.get("min_warmup_bars", 252)),
+                script_file=cfg.get("script_file") if is_script_hm else None,
+                script_code=cfg.get("script_code") if is_script_hm else None,
+                initial_capital=float(cfg.get("initial_capital", 100_000.0)),
+                fee_model=cfg.get("fee_model", "fixed_bps"),
+                share_rounding=cfg.get("share_rounding", "fractional"),
+                slippage_mode=cfg.get("slippage_mode", "none"),
+                slippage_bps=float(cfg.get("slippage_bps", 0.0)),
+                use_dtb3_rf=bool(cfg.get("use_dtb3_rf", False)),
+                cash_interest=bool(cfg.get("cash_interest", False)),
             )
             res = await self.run_horizon_matrix_job(hm_req)
             action_result = res
             if res.get("available"):
-                new_horizons = res
-                update_hm = True
+                if is_script_hm:
+                    new_script_horizons = res
+                    update_script_hm = True
+                else:
+                    new_horizons = res
+                    update_hm = True
                 if "active_tab" not in fields_set:
                     cfg["active_tab"] = "horizons"
                 sm = res.get("summary") or {}
@@ -4231,6 +4269,7 @@ class Monitor:
                 summary = f"多起点回测未完成：{res.get('reason') or '窗口不足'}"
 
         elif req.action == "add_to_compare":
+            target_view = "builtin"
             bt_req = _build_bt_request()
             label = str(req.name or f"{strat_name.split(' · ')[0]} · {sym_preview}")
             payload_dict = bt_req.model_copy(update={"name": label}).model_dump()
@@ -4255,6 +4294,7 @@ class Monitor:
                 action_result = {"queued": len(new_compare_runs), "label": label}
 
         elif req.action == "clear_compare":
+            target_view = "builtin"
             new_compare_runs = []
             new_compare_res = None
             update_cmp = True
@@ -4265,12 +4305,18 @@ class Monitor:
 
         elif req.action == "switch_tab":
             target_tab = cfg.get("active_tab", "curve")
+            if target_tab == "experiments":
+                target_view = "scripts"
+            elif target_tab in {"replay", "factors"}:
+                target_view = "builtin"
             if target_tab == "replay" and "include_replay_symbol" in fields_set:
                 bt_req = _build_bt_request()
                 res = await self.run_backtest_job(bt_req)
                 if res.get("available"):
                     new_backtest = res
+                    new_builtin_backtest = res
                     update_bt = True
+                    update_builtin_bt = True
                 action_result = res
             else:
                 action_result = {"active_tab": target_tab, "replay_symbol": cfg.get("include_replay_symbol")}
@@ -4309,11 +4355,13 @@ class Monitor:
             action_result = {"config": cfg}
 
         elif req.action == "list_scripts":
+            target_view = "scripts"
             res_scripts = self.list_python_scripts()
             action_result = res_scripts
             summary = f"已列出本地 Python 策略脚本（{len(res_scripts['files'])} 个文件 + {len(res_scripts['starters'])} 个模板）"
 
         elif req.action == "run_python_script":
+            target_view = "scripts"
             py_req = PythonStrategyRunRequest(
                 script_file=cfg.get("script_file"),
                 script_code=cfg.get("script_code"),
@@ -4339,7 +4387,9 @@ class Monitor:
             action_result = res
             if res.get("available"):
                 new_backtest = res
+                new_script_backtest = res
                 update_bt = True
+                update_script_bt = True
                 if res.get("causality_check"):
                     new_causality = res["causality_check"]
                     update_ca = True
@@ -4360,6 +4410,7 @@ class Monitor:
                 summary = f"Python 策略未完成：{res.get('reason') or '运行失败'}"
 
         elif req.action == "check_causality":
+            target_view = "scripts"
             ca_req = PythonCausalityCheckRequest(
                 script_file=cfg.get("script_file"),
                 script_code=cfg.get("script_code"),
@@ -4378,6 +4429,7 @@ class Monitor:
                 summary = str(res.get("reason") or "检测到未来函数泄露")
 
         elif req.action == "run_factor_audit":
+            target_view = "builtin"
             fa_req = FactorAuditRequest(
                 symbols=sym_list if ("symbols" in fields_set or "items" in fields_set) else [],
             )
@@ -4388,20 +4440,21 @@ class Monitor:
                 update_fa = True
                 if "active_tab" not in fields_set:
                     cfg["active_tab"] = "factors"
-                summary = f"完成 20 因子横截面与分板块体检（{res.get('included_symbols_count', 0)} 只美股 / {res.get('panel_observations', 0)} 截面）"
+                summary = f"完成 16 因子横截面与分板块体检（{res.get('included_symbols_count', 0)} 只美股 / {res.get('panel_observations', 0)} 截面）"
             else:
                 status = "error"
                 summary = f"因子体检未完成：{res.get('reason') or '样本不足'}"
 
         elif req.action == "compare_experiments":
+            target_view = "scripts"
             eids = list(req.experiment_ids or [])
             if len(eids) < 2:
                 raise ValueError("compare_experiments 至少需要 2 个 experiment_ids")
             cmp_res = self.compare_experiments_job(ExperimentCompareRequest(experiment_ids=eids[:4]))
             action_result = cmp_res
             if cmp_res.get("available"):
-                new_compare_res = cmp_res
-                update_cmp = True
+                new_script_compare_res = cmp_res
+                update_script_cmp = True
                 if "active_tab" not in fields_set:
                     cfg["active_tab"] = "compare"
                 summary = f"已将 {len(cmp_res.get('series', []))} 轮实验拉入同屏 PK 对比"
@@ -4433,12 +4486,19 @@ class Monitor:
             st["last_actor"] = record["actor"]
             st["last_action"] = req.action
             st["last_summary"] = summary
+            st["target_view"] = target_view
             st["navigate_requested"] = bool(req.navigate_to_backtest)
             st["config"] = cfg
             if update_bt:
                 st["last_backtest"] = new_backtest
+            if update_builtin_bt:
+                st["last_builtin_backtest"] = new_builtin_backtest
+            if update_script_bt:
+                st["last_script_backtest"] = new_script_backtest
             if update_hm:
                 st["last_horizons"] = new_horizons
+            if update_script_hm:
+                st["last_script_horizons"] = new_script_horizons
             if update_fa:
                 st["last_factor_audit"] = new_factor_audit
             if update_ca:
@@ -4446,6 +4506,9 @@ class Monitor:
             if update_cmp:
                 st["compare_runs"] = new_compare_runs
                 st["last_compare"] = new_compare_res
+            if update_script_cmp:
+                st["last_script_compare"] = new_script_compare_res
+                st["last_compare"] = new_script_compare_res
             actions_list = list(st["actions"])
             actions_list.append(record)
             st["actions"] = actions_list[-20:]

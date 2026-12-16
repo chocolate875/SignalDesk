@@ -1691,6 +1691,7 @@ export type WorkbenchMeta = {
   last_action: string;
   last_summary: string;
   active_tab: WorkbenchTabId | string;
+  target_view?: "builtin" | "scripts";
   navigate_requested: boolean;
   action_count: number;
   recent_actions: WorkbenchActionRecord[];
@@ -1732,14 +1733,19 @@ export type BacktestWorkbenchState = {
   last_actor: string;
   last_action: string;
   last_summary: string;
+  target_view?: "builtin" | "scripts";
   navigate_requested: boolean;
   config: WorkbenchConfig;
   last_backtest: BacktestResult | null;
+  last_builtin_backtest?: BacktestResult | null;
+  last_script_backtest?: BacktestResult | null;
   last_horizons: HorizonMatrixResult | null;
+  last_script_horizons?: HorizonMatrixResult | null;
   last_factor_audit?: FactorAuditResult | null;
   last_causality?: CausalityCheckResult | null;
   compare_runs: { label: string; payload: BacktestRequestPayload }[];
   last_compare: BacktestCompareResult | null;
+  last_script_compare?: BacktestCompareResult | null;
   actions: WorkbenchActionRecord[];
   portfolios: StrategyPortfolio[];
 };

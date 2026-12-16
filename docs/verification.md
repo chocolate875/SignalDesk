@@ -1,5 +1,17 @@
 # 版本验收记录
 
+## 2026-12-16 方案 B 独立拆分「策略回测」与「脚本回测」双工作台、16 因子提速与自定义策略目录
+
+- **独立双工作台彻底防串态（[App.tsx](../frontend/src/App.tsx)、[ScriptLab.tsx](../frontend/src/ScriptLab.tsx)、[StrategyLab.tsx](../frontend/src/StrategyLab.tsx)、[HorizonMatrixView.tsx](../frontend/src/HorizonMatrixView.tsx)、[service.py](../signaldesk/service.py)、[style.css](../frontend/src/style.css)）**：
+  - 后端 `workbench_state` / `workbench_meta` 将 `last_builtin_backtest` 与 `last_script_backtest`、`last_horizons` 与 `last_script_horizons`、`last_compare` 与 `last_script_compare` 及 `target_view`（`"builtin" | "scripts"`）解耦，Agent 动作自动跳转对应独立工作台；
+  - 前端在「策略与回测」顶部新增一级双页切换条 **`[ 策略回测 | 脚本回测 ]`**（URL hash 同步 `#/backtest/builtin` ↔ `#/backtest/scripts`，双页懒加载且切页保活状态）：`<StrategyLab />` 剥离全部脚本/实验账本代码并收敛为 6 个内置页签；新建独立 `<ScriptLab />` 按脚本文件名隔离缓存各自回测与因果体检结果，切换脚本绝不残留旧结果或串入内置策略，并补齐 3 套示范模板默认 `UNIVERSE` 与 `<HorizonMatrixView />` 脚本模式支持。
+- **因子体检向量化提速、项目内 `strategies/` 目录与 `.nexus-map/` 冷启动架构索引（[factor_eval.py](../signaldesk/factor_eval.py)、[storage.py](../signaldesk/storage.py)、[security.py](../signaldesk/security.py)、[scripts/setup.ps1](../scripts/setup.ps1)、[Settings.tsx](../frontend/src/Settings.tsx)）**：
+  - 清理 4 项淘汰旧指标并将前缀规范为 `技术:`/`学术:`/`经典:`（16 因子），纯 NumPy 矩阵化 + `Store.bars_batch()` 将 150 股 × 1,000 根日线压至 `~7.6s`（演示环境实测 `0.81s`）；
+  - 默认策略目录迁移至项目根目录被 `.gitignore` 忽略的 `strategies/`（冷启动在 `setup.ps1` 与 `Monitor.__init__` 自动建目录，并在「设置 → 运行方式」支持自定义目录），同步补全冷启动文档与 `.nexus-map/` 架构知识库。
+- **全量验证与两轮三视口浏览器实机验收**：
+  - `ruff check signaldesk tests` 0 告警、CSS 最小字号审计 **`545` 处全达标（`min=12.0px, bad=0`）**、前端 `tsc -b && vite build` 零错误构建、`test_bt_v2_and_factors.py` + `test_strategy_dsl_and_horizons.py` + `test_integrations.py` **24 passed**（含 `strategies/` Git 忽略与冷启动建目录断言）；
+  - 隔离演示服务完成 `1440×810`（浅色）、`1280×720`（深色）与 `390×844`（手机深色）两轮实机验收：首轮定位并修复了脚本页桌面双栏类名对齐、4 卡网格排布、`+ 添加` 按钮防折行/顶栏间距及 `vol_managed_trend.py` 默认 `UNIVERSE` 防 400；复测全部 **`PASS`**，全程 **Console errors = 0、HTTP >= 400 = 0、三视口零横向溢出**。
+
 ## 2026-12-16 阶段 2 三期（`bt-1.2.0`）与阶段 2.8（`bt-2.0.0`）：多股横截面轮动、20 因子板块体检与开放式 Python 策略研究平台
 
 - **阶段 2 三期（`bt-1.2.0`）与阶段 2.8（`bt-2.0.0`）全栈交付**

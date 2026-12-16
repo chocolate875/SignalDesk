@@ -11992,6 +11992,263 @@ html.theme-switching *::after {
   text-decoration: underline;
 }
 
+/* ==========================================================================
+   方案 B：回测工作台一级独立双页切换（策略回测 | 脚本回测）与 ScriptLab 样式
+   ========================================================================== */
+.bt-subview-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 18px 0;
+  max-width: 1680px;
+  margin: 0 auto;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.bt-subview-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--sub);
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.bt-subview-tab strong {
+  font-weight: 700;
+  color: inherit;
+}
+
+.bt-subview-desc {
+  font-size: 12px;
+  color: var(--sub);
+  opacity: 0.85;
+}
+
+.bt-subview-tab:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.bt-subview-tab.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.bt-subview-tab.active .bt-subview-desc {
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.sl-command-bar .bt-cmd-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.sl-command-bar .bt-preset-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.sl-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(30, 64, 175, 0.1);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+[data-theme="dark"] .sl-mode-pill {
+  background: rgba(59, 130, 246, 0.18);
+  color: #93c5fd;
+}
+
+.sl-config-panel .py-editor {
+  min-height: 240px;
+}
+
+.sl-mini-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.sl-override-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sl-override-row .py-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.sl-add-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 10px;
+  height: 32px;
+  font-size: 12px;
+}
+
+.sl-hint-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--sub);
+}
+
+.bt-cap-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.bt-cap-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--sub);
+}
+
+.bt-cap-field input,
+.bt-cap-field select {
+  width: 100%;
+  box-sizing: border-box;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.bt-cap-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.bt-cap-checks label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.sl-empty-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  padding: 44px 24px;
+  color: var(--sub);
+}
+
+.sl-empty-stage h3 {
+  margin: 0;
+  font-size: 16px;
+  color: var(--text);
+}
+
+.sl-empty-stage p {
+  margin: 0;
+  max-width: 560px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.sl-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.bt-report-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.bt-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.bt-metrics-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--panel-alt);
+}
+
+.bt-metrics-grid > div span {
+  font-size: 12px;
+  color: var(--sub);
+}
+
+.bt-metrics-grid > div b {
+  font-size: 14px;
+  color: var(--text);
+}
+
+@media (max-width: 768px) {
+  .bt-subview-bar {
+    padding: 8px 12px 0;
+  }
+
+  .bt-subview-tab {
+    flex: 1 1 0;
+    justify-content: center;
+    padding: 8px 10px;
+  }
+
+  .bt-subview-desc {
+    display: none;
+  }
+
+  .bt-cap-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .bt-metrics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 .py-file-group {
   display: flex;
   flex-direction: column;

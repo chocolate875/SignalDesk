@@ -13,7 +13,6 @@ import {
   Copy,
   GitCompareArrows,
   Grid2x2,
-  History,
   Layers,
   ListFilter,
   Loader2,
@@ -28,10 +27,8 @@ import {
   X,
 } from "lucide-react";
 import { BacktestChart } from "./BacktestChart";
-import ExperimentLedgerView from "./ExperimentLedgerView";
 import FactorAuditView from "./FactorAuditView";
 import { HorizonMatrixView } from "./HorizonMatrixView";
-import PythonScriptPanel from "./PythonScriptPanel";
 import { SignalReplayChart } from "./SignalReplayChart";
 import WeightStackChart from "./WeightStackChart";
 import type {
@@ -42,8 +39,6 @@ import type {
   BacktestResult,
   BacktestWorkbenchState,
   BenchmarkId,
-  CausalityCheckResult,
-  ExperimentRecord,
   FactorAuditResult,
   FeeModelId,
   HorizonMatrixResult,
@@ -69,6 +64,7 @@ type ApiFn = <T = Record<string, unknown>>(
 ) => Promise<T>;
 
 type Props = {
+  active?: boolean;
   api: ApiFn;
   stocks: Stock[];
   watchlistGroups: WatchlistGroup[];
@@ -331,6 +327,7 @@ function strategyCardStyle(meta: StrategyMeta): string {
 }
 
 export function StrategyLab({
+  active = true,
   api,
   stocks,
   watchlistGroups,
@@ -345,7 +342,6 @@ export function StrategyLab({
   const [portfolios, setPortfolios] = useState<StrategyPortfolio[]>([]);
   const [activePortfolioId, setActivePortfolioId] = useState<string | null>(null);
 
-  const [strategyMode, setStrategyMode] = useState<"builtin" | "python">("builtin");
   const [strategyId, setStrategyId] = useState<StrategyId>("wave_pullback");
   const [strategyFilter, setStrategyFilter] = useState<StrategyFilterId>("all");
   const [strategyParams, setStrategyParams] = useState<Record<string, number | boolean | string>>({});
@@ -368,13 +364,6 @@ export function StrategyLab({
   const [computeRobustness, setComputeRobustness] = useState<boolean>(false);
   const [perStockStrategy, setPerStockStrategy] = useState<boolean>(false);
 
-  // bt-2.0.0 自由 Python 策略与实验账本状态
-  const [pyFilename, setPyFilename] = useState<string>("dual_momentum_rotation.py");
-  const [pyCode, setPyCode] = useState<string>("");
-  const [pyHypothesis, setPyHypothesis] = useState<string>("");
-  const [pyCausality, setPyCausality] = useState<CausalityCheckResult | null>(null);
-  const [checkingCausality, setCheckingCausality] = useState<boolean>(false);
-  const [expRefreshToken, setExpRefreshToken] = useState<number>(0);
   const [factorAuditCache, setFactorAuditCache] = useState<FactorAuditResult | null>(null);
   const [externalFactorSync, setExternalFactorSync] = useState<{
     revision: number;
@@ -771,14 +760,9 @@ export function StrategyLab({
       if (cfg.slippage_bps != null) setSlippageBps(cfg.slippage_bps);
       if (cfg.use_dtb3_rf != null) setUseDtb3Rf(Boolean(cfg.use_dtb3_rf));
       if (cfg.cash_interest != null) setCashInterest(Boolean(cfg.cash_interest));
-      if (cfg.script_file) setPyFilename(cfg.script_file);
-      if (cfg.script_code) setPyCode(cfg.script_code);
-      if (state.last_backtest?.mode === "python_script") setStrategyMode("python");
-      if (state.last_causality) setPyCausality(state.last_causality);
       if (state.last_factor_audit) {
         setExternalFactorSync({ revision: state.revision, result: state.last_factor_audit });
       }
-      setExpRefreshToken((v) => v + 1);
       setBenchmark(cfg.benchmark);
       setStartDate(nextStart);
       setEndDate(nextEnd);
@@ -791,9 +775,14 @@ export function StrategyLab({
       }
       setAgentActions(Array.isArray(state.actions) ? state.actions : []);
       setPkRuns(Array.isArray(state.compare_runs) ? state.compare_runs : []);
-      setCompareResult(state.last_compare ?? null);
-      if (state.last_backtest) {
-        setResult(state.last_backtest);
+      if (state.target_view !== "scripts") {
+        setCompareResult(state.last_compare ?? null);
+      }
+      const builtinRes =
+        state.last_builtin_backtest ??
+        (state.last_backtest && state.last_backtest.mode !== "python_script" ? state.last_backtest : null);
+      if (builtinRes) {
+        setResult(builtinRes);
         setLastRunSig(
           JSON.stringify({
             strategyId: cfg.strategy_id,
@@ -822,7 +811,7 @@ export function StrategyLab({
           mode: cfg.horizon_window_mode ?? state.last_horizons.window_mode ?? "rolling",
         });
       }
-      if (cfg.active_tab) {
+      if (cfg.active_tab && cfg.active_tab !== "experiments") {
         setStageTab(cfg.active_tab);
       }
       setError("");
@@ -834,9 +823,10 @@ export function StrategyLab({
   useEffect(() => {
     const rev = Number(workbenchMeta?.revision ?? 0);
     if (rev <= 0 || rev <= lastAppliedWorkbenchRevRef.current) return;
+    if (workbenchMeta?.target_view === "scripts") return;
     initialAutoRan.current = true;
     void syncFromWorkbench();
-  }, [syncFromWorkbench, workbenchMeta?.revision]);
+  }, [syncFromWorkbench, workbenchMeta?.revision, workbenchMeta?.target_view]);
 
   const handleClearAgentLog = useCallback(async () => {
     try {
@@ -894,119 +884,18 @@ export function StrategyLab({
     void executeBacktest();
   }, [catalog, executeBacktest, items.length, workbenchMeta?.revision]);
 
-  // Ctrl+Enter / Cmd+Enter 快捷运行回测
+  // 仅当策略回测页处于激活状态时响应 Ctrl+Enter / Cmd+Enter 快捷运行内置回测
   useEffect(() => {
+    if (!active) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !running && !dateInvalid && items.length) {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !running && !dateInvalid && items.length > 0) {
         e.preventDefault();
         void executeBacktest();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [dateInvalid, executeBacktest, items.length, running]);
-
-  const handleRunPythonScript = useCallback(async () => {
-    if (!pyCode.trim()) return;
-    setRunning(true);
-    setError("");
-    setNotice("");
-    try {
-      const res = await api<BacktestResult>("/backtest/run-python", {
-        method: "POST",
-        body: JSON.stringify({
-          script_file: pyFilename.trim() || null,
-          script_code: pyCode,
-          name: "",
-          hypothesis: pyHypothesis.trim(),
-          actor: "用户",
-          symbols: items.map((it) => it.symbol),
-          benchmark,
-          start_date: startDate || null,
-          end_date: endDate || null,
-          initial_capital: initialCapital,
-          fee_model: feeModel,
-          cost_bps: costBps,
-          share_rounding: shareRounding,
-          slippage_mode: slippageMode,
-          slippage_bps: slippageBps,
-          use_dtb3_rf: useDtb3Rf,
-          cash_interest: cashInterest,
-          check_causality: true,
-          save_experiment: true,
-        }),
-        timeoutMs: 60000,
-      });
-      if (!res.available) {
-        setError(res.reason || "Python 策略运行未完成");
-        return;
-      }
-      setResult(res);
-      setPyCausality(res.causality_check ?? null);
-      setExpRefreshToken((v) => v + 1);
-      setStageTab("curve");
-      setNotice(
-        res.causality_check?.passed === false
-          ? "Python 策略已完成，但检测到未来函数警告，请查看红框详情！"
-          : `已完成 Python 策略回测并自动记入实验账本（零未来函数体检通过）`,
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "运行 Python 策略失败");
-    } finally {
-      setRunning(false);
-    }
-  }, [
-    api,
-    benchmark,
-    cashInterest,
-    costBps,
-    endDate,
-    feeModel,
-    initialCapital,
-    items,
-    pyCode,
-    pyFilename,
-    pyHypothesis,
-    shareRounding,
-    slippageBps,
-    slippageMode,
-    startDate,
-    useDtb3Rf,
-  ]);
-
-  const handleCheckCausality = useCallback(async () => {
-    if (!pyCode.trim()) return;
-    setCheckingCausality(true);
-    setError("");
-    try {
-      const res = await api<CausalityCheckResult>("/backtest/check-causality", {
-        method: "POST",
-        body: JSON.stringify({
-          script_file: pyFilename.trim() || null,
-          script_code: pyCode,
-          symbols: items.map((it) => it.symbol),
-          start_date: startDate || null,
-          end_date: endDate || null,
-        }),
-        timeoutMs: 45000,
-      });
-      setPyCausality(res);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "未来函数体检失败");
-    } finally {
-      setCheckingCausality(false);
-    }
-  }, [api, endDate, items, pyCode, pyFilename, startDate]);
-
-  const handleRollbackExperiment = useCallback((exp: ExperimentRecord) => {
-    if (!exp.script_code) return;
-    setStrategyMode("python");
-    setPyFilename(exp.script_file || "restored_strategy.py");
-    setPyCode(exp.script_code);
-    setPyHypothesis(exp.hypothesis || "");
-    setPyCausality(exp.causality_check ?? null);
-    setNotice(`已从实验「${exp.name}」回滚代码至编辑器`);
-  }, []);
+  }, [active, dateInvalid, executeBacktest, items.length, running]);
 
   const handleSelectStrategy = (meta: StrategyMeta) => {
     setStrategyId(meta.id);
@@ -1056,7 +945,7 @@ export function StrategyLab({
     setDatePreset(preset);
     setStartDate(start);
     setEndDate(end);
-    // 已有结果时，点击快捷时间档位即刻平滑重算（TradingView / Portfolio Visualizer 同款体验）
+    // 已有结果时，点击快捷时间档位即刻平滑重算
     if (result && items.length && !running) {
       const payload = buildPayload({ start_date: start || null, end_date: end || null });
       const sig = serializeConfigSig({ start, end });
@@ -2070,54 +1959,15 @@ export function StrategyLab({
             )}
           </section>
 
-          {/* 模块 2：策略选择（内置策略 / 自由 Python 脚本双模式切换） */}
+          {/* 模块 2：内置策略选择 */}
           <section className="bt-step-card">
             <div className="bt-step-head">
               <span className="bt-step-num">2</span>
-              <h2>选择策略</h2>
-              <div className="bt-mode-switch" role="tablist" aria-label="策略模式切换">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={strategyMode === "builtin"}
-                  className={strategyMode === "builtin" ? "active" : ""}
-                  onClick={() => setStrategyMode("builtin")}
-                >
-                  内置 ({catalog?.strategies.length ?? 10})
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={strategyMode === "python"}
-                  className={strategyMode === "python" ? "active" : ""}
-                  onClick={() => setStrategyMode("python")}
-                >
-                  <Code2 size={12} aria-hidden="true" />
-                  <span>Python 脚本</span>
-                </button>
-              </div>
+              <h2>选择内置策略</h2>
+              <span className="bt-step-hint">共 {catalog?.strategies.length ?? 10} 套</span>
             </div>
 
-            {strategyMode === "python" ? (
-              <PythonScriptPanel
-                api={api as <T = unknown>(path: string, init?: RequestInit & { timeoutMs?: number }) => Promise<T>}
-                filename={pyFilename}
-                code={pyCode}
-                hypothesis={pyHypothesis}
-                running={running}
-                causalityResult={pyCausality}
-                onChangeFilename={setPyFilename}
-                onChangeCode={setPyCode}
-                onChangeHypothesis={setPyHypothesis}
-                onRunScript={() => void handleRunPythonScript()}
-                onCheckCausality={() => void handleCheckCausality()}
-                checkingCausality={checkingCausality}
-                onNotice={setNotice}
-                onError={setError}
-              />
-            ) : (
-              <>
-                <div className="bt-strat-filters" role="tablist" aria-label="策略分类筛选">
+            <div className="bt-strat-filters" role="tablist" aria-label="策略分类筛选">
                   {[
                     { id: "all", label: "全部" },
                     { id: "trend", label: "趋势波浪" },
@@ -2191,8 +2041,6 @@ export function StrategyLab({
                     </div>
                   </details>
                 )}
-              </>
-            )}
           </section>
 
           {/* 模块 3：高级参数、基准与 7 项学术/宏观增强 */}
@@ -2587,16 +2435,6 @@ export function StrategyLab({
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={stageTab === "experiments"}
-                  className={stageTab === "experiments" ? "active" : ""}
-                  onClick={() => setStageTab("experiments")}
-                >
-                  <History size={14} aria-hidden="true" />
-                  <span>实验账本</span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
                   aria-selected={stageTab === "report"}
                   className={stageTab === "report" ? "active" : ""}
                   disabled={!result}
@@ -2979,7 +2817,7 @@ export function StrategyLab({
                 />
               )}
 
-              {/* 分页 4：20 因子横截面与分板块集中度体检 */}
+              {/* 分页 4：16 因子横截面与分板块集中度体检 */}
               {stageTab === "factors" && (
                 <FactorAuditView
                   api={api as <T = unknown>(path: string, init?: RequestInit & { timeoutMs?: number }) => Promise<T>}
@@ -2989,19 +2827,6 @@ export function StrategyLab({
                   onResultChange={setFactorAuditCache}
                   externalResult={externalFactorSync.result}
                   externalRevision={externalFactorSync.revision}
-                />
-              )}
-
-              {/* 分页 5：本地研究实验账本（Agent / 用户迭代历史 + 一键 PK 与回滚） */}
-              {stageTab === "experiments" && (
-                <ExperimentLedgerView
-                  api={api as <T = unknown>(path: string, init?: RequestInit & { timeoutMs?: number }) => Promise<T>}
-                  refreshToken={expRefreshToken}
-                  onCompareResult={(cmp) => {
-                    setCompareResult(cmp);
-                    setStageTab("compare");
-                  }}
-                  onRollbackCode={handleRollbackExperiment}
                 />
               )}
 

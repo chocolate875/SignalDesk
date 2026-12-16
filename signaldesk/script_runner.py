@@ -174,6 +174,7 @@ def on_bar(ctx):
 import numpy as np
 import pandas as pd
 
+UNIVERSE = ["NVDA.US", "AAPL.US", "MSFT.US", "QQQ.US"]
 WARMUP_BARS = 65
 
 
@@ -219,6 +220,7 @@ def on_bar(ctx):
         "description": "直接读取系统预计算的宏观六分项红灯与波浪通道分位，在宏观逆风时自动降仓并把仓位向低波/防御资产倾斜。",
         "code": '''"""宏观红灯感知 + 波浪通道哑铃自适应（示范策略：调用内置波浪与宏观因果因子）"""
 
+UNIVERSE = ["SPY.US", "QQQ.US", "GLD.US", "TLT.US"]
 WARMUP_BARS = 40
 
 

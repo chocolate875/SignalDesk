@@ -8,6 +8,7 @@ import {
   CircleDot,
   ClipboardCheck,
   Clock3,
+  Code2,
   FlaskConical,
   LineChart,
   List,
@@ -28,6 +29,7 @@ import Chart from "./Chart";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { MacroStripWithGuide } from "./GuidePopover";
 import { MacroRegimeModal, MacroRegimeTrigger } from "./MacroRegimePanel";
+import { ScriptLab } from "./ScriptLab";
 import SettingsPanel from "./Settings";
 import StockInspector, { type InspectorTab } from "./StockInspector";
 import { StrategyLab } from "./StrategyLab";
@@ -472,12 +474,22 @@ const lanView = !["127.0.0.1", "localhost"].includes(location.hostname);
 
 type MobileTab = "watchlist" | "chart" | "inspector";
 type WorkspaceView = "monitor" | "backtest";
+type BacktestSubView = "builtin" | "scripts";
 
 function readWorkspaceViewFromHash(): WorkspaceView {
   if (typeof window === "undefined") return "monitor";
-  return window.location.hash.replace(/^#\/?/, "").startsWith("backtest")
+  const h = window.location.hash.replace(/^#\/?/, "");
+  return h.startsWith("backtest") || h.startsWith("scripts")
     ? "backtest"
     : "monitor";
+}
+
+function readBacktestSubViewFromHash(): BacktestSubView {
+  if (typeof window === "undefined") return "builtin";
+  const h = window.location.hash.replace(/^#\/?/, "");
+  return h === "scripts" || h.startsWith("backtest/scripts")
+    ? "scripts"
+    : "builtin";
 }
 
 function readPairCodeFromUrl(): string {
@@ -600,8 +612,18 @@ export default function App() {
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView>(
     readWorkspaceViewFromHash,
   );
-  const [backtestMounted, setBacktestMounted] = useState<boolean>(
-    () => readWorkspaceViewFromHash() === "backtest",
+  const [backtestSubView, setBacktestSubView] = useState<BacktestSubView>(
+    readBacktestSubViewFromHash,
+  );
+  const [builtinMounted, setBuiltinMounted] = useState<boolean>(
+    () =>
+      readWorkspaceViewFromHash() === "backtest" &&
+      readBacktestSubViewFromHash() === "builtin",
+  );
+  const [scriptLabMounted, setScriptLabMounted] = useState<boolean>(
+    () =>
+      readWorkspaceViewFromHash() === "backtest" &&
+      readBacktestSubViewFromHash() === "scripts",
   );
   const [loadingHistorySym, setLoadingHistorySym] = useState<string | null>(null);
   const [themeMode, setThemeMode] = useState<ThemeMode>(readInitialThemeMode);
@@ -669,17 +691,23 @@ export default function App() {
   useEffect(() => {
     const onHash = () => {
       const next = readWorkspaceViewFromHash();
+      const sub = readBacktestSubViewFromHash();
       setWorkspaceView(next);
-      if (next === "backtest") setBacktestMounted(true);
+      if (next === "backtest") {
+        setBacktestSubView(sub);
+        if (sub === "scripts") setScriptLabMounted(true);
+        else setBuiltinMounted(true);
+      }
     };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
-  const switchWorkspaceView = useCallback((next: WorkspaceView) => {
-    setWorkspaceView(next);
-    if (next === "backtest") setBacktestMounted(true);
-    const targetHash = next === "backtest" ? "#/backtest" : "#/monitor";
+  const switchBacktestSubView = useCallback((sub: BacktestSubView) => {
+    setBacktestSubView(sub);
+    if (sub === "scripts") setScriptLabMounted(true);
+    else setBuiltinMounted(true);
+    const targetHash = sub === "scripts" ? "#/backtest/scripts" : "#/backtest/builtin";
     if (window.location.hash !== targetHash) {
       window.history.replaceState(null, "", targetHash);
     }
@@ -687,6 +715,31 @@ export default function App() {
       window.dispatchEvent(new Event("resize"));
     });
   }, []);
+
+  const switchWorkspaceView = useCallback(
+    (next: WorkspaceView, subOverride?: BacktestSubView) => {
+      setWorkspaceView(next);
+      if (next === "backtest") {
+        const effSub = subOverride ?? backtestSubView;
+        setBacktestSubView(effSub);
+        if (effSub === "scripts") setScriptLabMounted(true);
+        else setBuiltinMounted(true);
+        const targetHash =
+          effSub === "scripts" ? "#/backtest/scripts" : "#/backtest/builtin";
+        if (window.location.hash !== targetHash) {
+          window.history.replaceState(null, "", targetHash);
+        }
+      } else {
+        if (window.location.hash !== "#/monitor") {
+          window.history.replaceState(null, "", "#/monitor");
+        }
+      }
+      window.requestAnimationFrame(() => {
+        window.dispatchEvent(new Event("resize"));
+      });
+    },
+    [backtestSubView],
+  );
 
   // 阶段 2.5：仅实盘可见页下、单标的停留 >= 2 秒才上报一次有效查看热度（60 秒前端节流防刷分）
   useEffect(() => {
@@ -761,7 +814,10 @@ export default function App() {
     if (rev <= lastWorkbenchRevRef.current) return;
     lastWorkbenchRevRef.current = rev;
     if (meta.navigate_requested) {
-      switchWorkspaceView("backtest");
+      switchWorkspaceView(
+        "backtest",
+        meta.target_view === "scripts" ? "scripts" : "builtin",
+      );
     }
     if (meta.last_summary) {
       setToast(`${meta.last_actor || "Agent"}：${meta.last_summary}`);
@@ -1915,28 +1971,74 @@ export default function App() {
         </ErrorBoundary>
       </main>
 
-      {!lanView && backtestMounted && Boolean(data) && (
+      {!lanView && (builtinMounted || scriptLabMounted) && Boolean(data) && (
         <main
           className={`bt-page-host ${workspaceView === "backtest" ? "" : "workspace-hidden"}`}
           aria-label="策略与回测独立工作台"
         >
-          <ErrorBoundary title="策略与回测工作台暂时异常">
-            <StrategyLab
-              api={api}
-              stocks={data?.stocks ?? []}
-              watchlistGroups={data?.watchlist_groups ?? []}
-              selectedSymbol={selected}
-              workbenchMeta={data?.workbench_meta ?? null}
-              theme={resolvedTheme}
-              reverse={reverse}
-              isMobile={isMobile}
-              onJumpMonitor={(sym) => {
-                setSelected(sym);
-                switchWorkspaceView("monitor");
-                if (isMobile) setMobileTab("chart");
-              }}
-            />
-          </ErrorBoundary>
+          <div className="bt-subview-bar" role="tablist" aria-label="回测工作台模式切换">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={backtestSubView === "builtin"}
+              className={`bt-subview-tab ${backtestSubView === "builtin" ? "active" : ""}`}
+              onClick={() => switchBacktestSubView("builtin")}
+            >
+              <FlaskConical size={15} aria-hidden="true" />
+              <strong>策略回测</strong>
+              <span className="bt-subview-desc">10 套内置策略 · 组合 · 因子体检</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={backtestSubView === "scripts"}
+              className={`bt-subview-tab ${backtestSubView === "scripts" ? "active" : ""}`}
+              onClick={() => switchBacktestSubView("scripts")}
+            >
+              <Code2 size={15} aria-hidden="true" />
+              <strong>脚本回测</strong>
+              <span className="bt-subview-desc">本地 .py 沙箱 · 零未来函数 · 实验账本</span>
+            </button>
+          </div>
+
+          {builtinMounted && (
+            <div className={backtestSubView === "builtin" ? "" : "workspace-hidden"}>
+              <ErrorBoundary title="策略回测工作台暂时异常">
+                <StrategyLab
+                  active={workspaceView === "backtest" && backtestSubView === "builtin"}
+                  api={api}
+                  stocks={data?.stocks ?? []}
+                  watchlistGroups={data?.watchlist_groups ?? []}
+                  selectedSymbol={selected}
+                  workbenchMeta={data?.workbench_meta ?? null}
+                  theme={resolvedTheme}
+                  reverse={reverse}
+                  isMobile={isMobile}
+                  onJumpMonitor={(sym) => {
+                    setSelected(sym);
+                    switchWorkspaceView("monitor");
+                    if (isMobile) setMobileTab("chart");
+                  }}
+                />
+              </ErrorBoundary>
+            </div>
+          )}
+
+          {scriptLabMounted && (
+            <div className={backtestSubView === "scripts" ? "" : "workspace-hidden"}>
+              <ErrorBoundary title="脚本回测工作台暂时异常">
+                <ScriptLab
+                  active={workspaceView === "backtest" && backtestSubView === "scripts"}
+                  api={api}
+                  stocks={data?.stocks ?? []}
+                  theme={resolvedTheme}
+                  reverse={reverse}
+                  isMobile={isMobile}
+                  workbenchMeta={data?.workbench_meta ?? null}
+                />
+              </ErrorBoundary>
+            </div>
+          )}
         </main>
       )}
 
