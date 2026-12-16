@@ -1257,7 +1257,13 @@ export default function App() {
                 看盘与指标
               </button>
               {workspaceView === "backtest" ? (
-                <div className="workspace-sub-switch" role="tablist" aria-label="策略与回测子工作台">
+                <div
+                  className="workspace-sub-switch"
+                  data-active={backtestSubView}
+                  role="tablist"
+                  aria-label="策略与回测子工作台"
+                >
+                  <span className="workspace-sub-thumb" aria-hidden="true" />
                   <button
                     type="button"
                     role="tab"
@@ -2001,31 +2007,43 @@ export default function App() {
           className={`bt-page-host ${workspaceView === "backtest" ? "" : "workspace-hidden"}`}
           aria-label="策略与回测独立工作台"
         >
-          <div className="bt-mobile-subview-bar" role="tablist" aria-label="移动端回测模式切换">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={backtestSubView === "builtin"}
-              className={`bt-subview-tab ${backtestSubView === "builtin" ? "active" : ""}`}
-              onClick={() => switchBacktestSubView("builtin")}
-            >
-              <FlaskConical size={14} aria-hidden="true" />
-              <strong>策略回测</strong>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={backtestSubView === "scripts"}
-              className={`bt-subview-tab ${backtestSubView === "scripts" ? "active" : ""}`}
-              onClick={() => switchBacktestSubView("scripts")}
-            >
-              <Code2 size={14} aria-hidden="true" />
-              <strong>脚本回测</strong>
-            </button>
+          <div
+            className="bt-mobile-subview-bar"
+            data-active={backtestSubView}
+            role="tablist"
+            aria-label="移动端回测模式切换"
+          >
+            <div className="bt-mobile-subview-track" data-active={backtestSubView}>
+              <span className="bt-mobile-subview-thumb" aria-hidden="true" />
+              <button
+                type="button"
+                role="tab"
+                aria-selected={backtestSubView === "builtin"}
+                className={`bt-subview-tab ${backtestSubView === "builtin" ? "active" : ""}`}
+                onClick={() => switchBacktestSubView("builtin")}
+              >
+                <FlaskConical size={14} aria-hidden="true" />
+                <strong>策略回测</strong>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={backtestSubView === "scripts"}
+                className={`bt-subview-tab ${backtestSubView === "scripts" ? "active" : ""}`}
+                onClick={() => switchBacktestSubView("scripts")}
+              >
+                <Code2 size={14} aria-hidden="true" />
+                <strong>脚本回测</strong>
+              </button>
+            </div>
           </div>
 
           {builtinMounted && (
-            <div className={`bt-subpage-pane ${backtestSubView === "builtin" ? "" : "workspace-hidden"}`}>
+            <div
+              className={`bt-subpage-pane ${
+                backtestSubView === "builtin" ? "is-active pane-from-left" : "workspace-hidden"
+              }`}
+            >
               <ErrorBoundary title="策略回测工作台暂时异常">
                 <StrategyLab
                   active={workspaceView === "backtest" && backtestSubView === "builtin"}
@@ -2048,7 +2066,11 @@ export default function App() {
           )}
 
           {scriptLabMounted && (
-            <div className={`bt-subpage-pane ${backtestSubView === "scripts" ? "" : "workspace-hidden"}`}>
+            <div
+              className={`bt-subpage-pane ${
+                backtestSubView === "scripts" ? "is-active pane-from-right" : "workspace-hidden"
+              }`}
+            >
               <ErrorBoundary title="脚本回测工作台暂时异常">
                 <ScriptLab
                   active={workspaceView === "backtest" && backtestSubView === "scripts"}

@@ -11993,37 +11993,99 @@ html.theme-switching *::after {
 }
 
 /* ==========================================================================
-   顶栏内嵌「策略 | 脚本」二级胶囊切换 + 移动端切换条 + ScriptLab 样式
+   顶栏内嵌「策略 | 脚本」滑动胶囊切换 + 方向性内容转场 + ScriptLab 样式
    ========================================================================== */
+@keyframes subSwitchEnter {
+  from {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes subPaneSlideLeft {
+  from {
+    opacity: 0;
+    transform: translateX(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes subPaneSlideRight {
+  from {
+    opacity: 0;
+    transform: translateX(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
 .workspace-sub-switch {
-  display: inline-flex;
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: center;
-  gap: 2px;
   padding: 2px;
   border-radius: 999px;
   background: var(--panel);
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1);
+  transform-origin: left center;
+  animation: subSwitchEnter 180ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.workspace-sub-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  bottom: 2px;
+  width: calc(50% - 2px);
+  border-radius: 999px;
+  background: var(--accent);
+  pointer-events: none;
+  transform: translateX(0);
+  transition: transform 200ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.workspace-sub-switch[data-active="scripts"] .workspace-sub-thumb {
+  transform: translateX(100%);
 }
 
 .workspace-sub-switch button {
+  position: relative;
+  z-index: 1;
+  justify-content: center;
   height: 24px;
-  padding: 0 10px;
+  padding: 0 11px;
   font-size: 12px;
   font-weight: 600;
   color: var(--sub);
   border-radius: 999px;
+  background: transparent;
   box-shadow: none;
+  transition: color 180ms cubic-bezier(0.23, 1, 0.32, 1), transform 130ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
 .workspace-sub-switch button.active {
-  background: var(--accent);
+  background: transparent;
   color: #ffffff;
   box-shadow: none;
 }
 
 .workspace-sub-switch button:hover:not(.active) {
   color: var(--text);
-  background: var(--panel-alt);
+  background: transparent;
+}
+
+.workspace-sub-switch button:active {
+  transform: scale(0.97);
 }
 
 .bt-subpage-pane {
@@ -12034,22 +12096,61 @@ html.theme-switching *::after {
   overflow: hidden;
 }
 
+.bt-subpage-pane.is-active.pane-from-left {
+  animation: subPaneSlideLeft 190ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.bt-subpage-pane.is-active.pane-from-right {
+  animation: subPaneSlideRight 190ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
 .bt-mobile-subview-bar {
   display: none;
 }
 
+.bt-mobile-subview-track {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 100%;
+  padding: 3px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--panel-alt);
+}
+
+.bt-mobile-subview-thumb {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  bottom: 3px;
+  width: calc(50% - 3px);
+  border-radius: 9px;
+  background: var(--accent);
+  pointer-events: none;
+  transform: translateX(0);
+  transition: transform 200ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.bt-mobile-subview-track[data-active="scripts"] .bt-mobile-subview-thumb {
+  transform: translateX(100%);
+}
+
 .bt-subview-tab {
+  position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   padding: 7px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--line);
-  background: var(--card);
+  border-radius: 9px;
+  border: none;
+  background: transparent;
   color: var(--sub);
   font-size: 13px;
   cursor: pointer;
-  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  transition: color 180ms cubic-bezier(0.23, 1, 0.32, 1), transform 130ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
 .bt-subview-tab strong {
@@ -12058,9 +12159,27 @@ html.theme-switching *::after {
 }
 
 .bt-subview-tab.active {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: transparent;
   color: #ffffff;
+}
+
+.bt-subview-tab:active {
+  transform: scale(0.97);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workspace-sub-switch,
+  .bt-subpage-pane.is-active.pane-from-left,
+  .bt-subpage-pane.is-active.pane-from-right {
+    animation: none;
+  }
+
+  .workspace-sub-thumb,
+  .bt-mobile-subview-thumb,
+  .workspace-sub-switch button,
+  .bt-subview-tab {
+    transition: none;
+  }
 }
 
 .sl-command-bar .bt-cmd-left {
