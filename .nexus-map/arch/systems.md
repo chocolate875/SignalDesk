@@ -41,5 +41,5 @@
 - **边界与职责**：单页 React 19 应用，打包至 `frontend/dist/`；通过 `types.ts` 与后端 JSON 契约强耦合（高共变 `0.90`）。回测工作台采用方案 B 一级独立双页架构（`#/backtest/builtin` `<StrategyLab />` 与 `#/backtest/scripts` `<ScriptLab />`），两页状态彻底隔离保活。
 
 ## 7. 规划中系统（`signaldesk.screener`）
-- **证据来源**：`TODO.md` 阶段 7（`v1.7.0` / `screen-1.0.0`）
+- **证据来源**：`TODO.md` 阶段 8（`v1.8.0` / `screen-1.0.0`）
 - **证据缺口**：尚未实现任何代码模块，未来将作为顶栏独立选股工作台复用板块分类与多源历史底座。

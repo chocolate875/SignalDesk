@@ -16,7 +16,7 @@
 | `signaldesk.backtest-studio` | `signaldesk/backtest.py`, `execution.py`, `script_runner.py`, `_script_worker.py`, `factor_eval.py` | `bt-2.0.0` 零未来函数回测、多市场真实费率撮合、16 因子矩阵化板块体检、三层隔离本地 `.py` 沙箱 | 快速演进区 |
 | `signaldesk.agent-notify` | `signaldesk/agent_bridge.py`, `codex_bridge.py`, `events.py`, `notifications.py` | 官方 `agy acp` / `codex exec` 手动脱敏复核、事件冷却状态机与桌面/QQ 通知 | 稳定 |
 | `signaldesk.frontend-ui` | `frontend/src/`（21 模块，19,727 行） | 16:9 三栏与手机竖屏看盘、独立策略/脚本回测工作台、宏观板块热力与设置页 | 高热点 (`style.css` 40次, `types.ts` 29次, `App.tsx` 26次) |
-| `signaldesk.screener` | *planned*（见 `TODO.md`） | 阶段 7 可解释选股与板块集中度防扎堆工作台（`evidence gap`: 尚未实现代码） | 规划中 |
+| `signaldesk.screener` | *planned*（见 `TODO.md`） | 阶段 8 可解释选股与板块集中度防扎堆工作台（`evidence gap`: 尚未实现代码） | 规划中 |
 
 ## 五条不可逾越的工程红线（摘要）
 1. **严格只读，绝不下单**：严禁向券商适配器加写/交易接口。
