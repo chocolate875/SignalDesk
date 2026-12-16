@@ -30,7 +30,7 @@
   - 自动识别宽基、行业、商品及杠杆/反向 ETF，停用易失真的基金主体 PE/PB，改用近 1 年高点回撤、价格分位、Yang-Zhang 波动率与美债变动评估，并对反向/高倍杠杆 ETF 施加专属复利损耗风控护栏。
 - **独立「策略与回测」工作台与开放式 Python 策略引擎（`bt-2.0.0`，`execution.py` / `backtest.py` / `script_runner.py` / `StrategyLab.tsx`）**：
   - 彻底独立于看盘页、支持 `[ 内置 (10) | Python 脚本 ]` 双模式与 7 大主分析分页（`收益与回撤` | `K 线买卖复盘` | `多起点回测` | `多方案 PK` | `因子体检` | `实验账本` | `专业量化报告`）：内置 **10 套策略**（6 套精选实战策略 + `cross_section_rotation` 多股横截面轮动 + 基线买入持有 + 2 套经典对照）、**7 项学术/宏观增强层**与自定义起止区间；
-  - **开放式本地 `.py` 自由策略引擎与三层安全沙箱**：用户与本机 Agent 可直接在 `%LOCALAPPDATA%\SignalDesk\strategies\*.py` 编写或通过 HTTP 提交 Python 策略脚本（内置 3 套模板，自由选标的、调用/新建指标、输出连续目标权重与自定义绘图线）；在剥离凭据/密钥环境变量 + AST 白名单 + 不可撤销 CPython `sys.addaudithook` 的独立短生命周期子进程沙箱中执行，配套**自动尾部篡改零未来函数体检门禁（`causality_check`）**与「**实验账本（`backtest_experiments`）**」（自动记录假设、多重检验试错次数防过拟合提醒、一键 PK 与回滚）；
+  - **开放式本地 `.py` 自由策略引擎与三层安全沙箱**：用户与本机 Agent 可直接在项目根目录被 `.gitignore` 忽略的 `strategies/*.py`（支持在「设置 → 运行方式」或 `SIGNALDESK_STRATEGIES_DIR` 自定义目录）编写，或通过 HTTP 提交 Python 策略脚本（内置 3 套模板，自由选标的、调用/新建指标、输出连续目标权重与自定义绘图线）；在剥离凭据/密钥环境变量 + AST 白名单 + 不可撤销 CPython `sys.addaudithook` 的独立短生命周期子进程沙箱中执行，配套**自动尾部篡改零未来函数体检门禁（`causality_check`）**与「**实验账本（`backtest_experiments`）**」（自动记录假设、多重检验试错次数防过拟合提醒、一键 PK 与回滚）；
   - **真实资金量、多市场精细费率与堆叠仓位图（`execution.py` / `WeightStackChart.tsx`）**：通用 `simulate_target_weights` 撮合器支持真实 `initial_capital`、美/港/A 股真实阶梯费率模板（`us_tiered` / `hk_tiered` / `cn_a_share` / `auto` / `fixed_bps` / `custom`）、碎股/整股/整手取整、`Amihud` 动态流动性冲击滑点、FRED `DTB3` 实际无风险利率与可选闲置现金生息，并直观呈现每日标的权重/现金堆叠面积图与费用明细；
   - **「多起点回测」与「因子体检（16 因子分板块集中度）」**：多起点矩阵同时支持内置与 Python 策略，每格从 100% 现金独立起算、7 状态色块透明呈现；「因子体检」采用纯 NumPy 矩阵化加速，覆盖现役 11 项技术/学术因子与 5 项经典因子（12-1 动量、1 月反转、低波动、低 Beta、MA200 距离），输出 RankIC / ICIR / 5 点 IC 衰减 / Q1–Q5 五分位与多空价差 / 20 日秩换手，并按 GICS 板块拆解 RankIC 与 Top-20% 板块集中度（HHI / 超配倍数）；
   - 全部回测、脚本、因子体检与 13 类 Agent 操控动作严格限 `127.0.0.1` 本机（局域网一律 `403`），严格执行 **`T` 日收盘信号 → `T+1` 开盘成交**、破坏性尾部篡改不变量门禁与实盘零污染。
@@ -102,19 +102,57 @@ SignalDesk/
 
 ---
 
-## 环境管理与快速开始（基于 `uv`）
+## 环境管理与冷启动完整流程（全新环境 / 重置后首次启动）
 
-本项目采用 **[uv](https://docs.astral.sh/uv/)** 管理 Python `3.12+` 虚拟环境与精确依赖锁（`uv.lock`），前端由 Node.js `20.19+ / 22+`（`npm ci`）构建静态产物，日常运行仅需本机 Python 进程。
+本项目采用 **[uv](https://docs.astral.sh/uv/)** 管理 Python `3.12+` 虚拟环境与精确依赖锁（`uv.lock`），前端由 Node.js `20.19+ / 22+`（`npm ci`）构建静态产物至 `frontend/dist/`（不入 Git，由 FastAPI 直接托管，零外部 CDN），日常运行仅需本机 Python 进程。
 
-### Windows 一键启动
+### 1. 前置依赖（全新机器一次性安装）
 
-1. 从仓库克隆或进入 `SignalDesk` 目录后，直接双击 [Start-SignalDesk.cmd](Start-SignalDesk.cmd)（首次运行会自动调用 [scripts/setup.ps1](scripts/setup.ps1) 执行 `uv sync --frozen` 与前端构建，就绪后自动打开 `http://127.0.0.1:8765`）。
-2. 需要退出托盘并停止后台监控时，双击 [Stop-SignalDesk.cmd](Stop-SignalDesk.cmd)。
-3. 如需手动执行完整初始化：
-   ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1
-   .\Start-SignalDesk.cmd
-   ```
+- **Git**
+- **uv**（管理 Python `3.12+` 与 `.venv`，安装参考 [uv 官方文档](https://docs.astral.sh/uv/getting-started/installation/)）
+- **Node.js `20.19+` / `22+`**（含 `npm`，仅在构建或更新前端静态资源时需要）
+
+### 2. 首次克隆冷启动步骤
+
+#### 方式 A：Windows 一键冷启动（推荐）
+克隆或进入 `SignalDesk` 根目录后，直接双击 [Start-SignalDesk.cmd](Start-SignalDesk.cmd)（或终端执行 `.\Start-SignalDesk.cmd`）：
+1. 若检测到 `.venv` 或 `frontend/dist/index.html` 缺失，自动调用 [scripts/setup.ps1](scripts/setup.ps1) 执行 `uv sync --frozen` 与 `npm --prefix frontend ci && npm --prefix frontend run build`；
+2. 自动在后台启动本机服务（默认 `http://127.0.0.1:8765`）并轮询 `/api/health` 直到就绪，随后自动在默认浏览器打开看板；
+3. 需要退出托盘并彻底停止后台进程时，双击 [Stop-SignalDesk.cmd](Stop-SignalDesk.cmd)。
+
+#### 方式 B：手动 / 跨平台冷启动（Windows PowerShell / macOS / Linux）
+```powershell
+# 1. 同步锁定的 Python 3.12+ 虚拟环境（含 pytest / ruff）
+uv sync --frozen
+
+# 2. 构建前端静态资源（首次冷启动必须执行，生成 frontend/dist/）
+npm --prefix frontend ci
+npm --prefix frontend run build
+
+# 3. 启动无界面本机服务（浏览器打开 http://127.0.0.1:8765）
+uv run signaldesk --headless --port 8765
+```
+> 若仅需先完成初始化不立即启动，Windows 也可执行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1`。
+
+### 3. 首次运行自动初始化内容（零手工建库）
+
+首次启动时程序会自动完成以下初始化，无需手动建库或创建文件夹：
+- **默认演示模式（Demo）开箱即用**：离线合成持仓、行情与 1,000 根前复权基准日线，不要求任何券商账号或 API Key；
+- **运行期数据目录自动创建**：默认 Windows 为 `%LOCALAPPDATA%\SignalDesk`、Linux/macOS 为 `$XDG_DATA_HOME/signaldesk`（未设时 `~/.local/share/signaldesk`，可通过 `SIGNALDESK_DATA_DIR` 覆盖），自动初始化 SQLite WAL 数据库 `signaldesk.sqlite3` 与加密凭据目录 `credentials/`；
+- **本地 Python 策略目录自动创建**：默认位于**项目根目录 `SignalDesk/strategies/`**（已在 `.gitignore` 中忽略，绝不入 Git，方便 IDE 与外部 Agent 直接读写）；可在看板 **「设置 → 运行方式 → Python 策略脚本目录」** 自定义任意本地路径（支持绝对路径或相对项目根目录的路径），或通过环境变量 `SIGNALDESK_STRATEGIES_DIR` 覆盖（使用 `SIGNALDESK_DATA_DIR` 或测试隔离运行时自动隔离在 `<data_dir>/strategies/`）。
+
+### 4. 从演示模式切到实盘的冷启动流程
+
+1. 打开看板 **「设置 → 长桥数据」**，使用默认的 **OAuth 2.0** 点击「登录长桥」完成只读授权（或录入只读 API Key）；
+2. 在 **「设置 → 运行方式」** 将行情模式切换为 **「实盘 · LongPort 只读数据」** 并保存；
+3. 后台会自动完成实盘冷启动初始化：测速择优 `.cn/.com` 网关 → 同步持仓与自选分组 → 按四级历史额度治理（T0 持仓/收藏与 T1 常看自动拉取，T2 普通自选懒加载）及免代理公开源（东方财富主 + 腾讯热备）补齐 22 只宏观基准 ETF、A/港股与核心美股前复权日线。首次实盘冷启动约需 15–40 秒，后续重启将秒级复用本地 SQLite 缓存。
+
+### 5. 重置后重新冷启动与常见排查
+
+- **重置缓存 / 全部数据**：运行 [Clean-SignalDesk.cmd](Clean-SignalDesk.cmd)（`cache` 只清 K 线保留设置与凭据；`all` 清库与凭据回到演示模式），**两种模式均不会删除用户自写的 `strategies/` 策略脚本**。
+- **前端未构建提示**：若直接运行 `uv run signaldesk` 看到页面空白或缺少静态资源，执行 `npm --prefix frontend ci && npm --prefix frontend run build` 即可。
+- **本机代理拦截 `127.0.0.1`**：终端或脚本访问本机接口时，Python 请传 `httpx.Client(trust_env=False)`，`curl` 请加 `--noproxy 127.0.0.1`。
+- **端口占用**：默认使用 `8765`，如需换端口可运行 `uv run signaldesk --headless --port 8766`。
 
 ---
 

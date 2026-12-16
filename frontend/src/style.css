@@ -11945,9 +11945,51 @@ html.theme-switching *::after {
 }
 
 .py-dir-hint span {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.py-dir-refresh {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--sub);
+  cursor: pointer;
+}
+
+.py-dir-refresh:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.setting-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.link-reset-btn {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+}
+
+.link-reset-btn:hover {
+  text-decoration: underline;
 }
 
 .py-file-group {

@@ -79,7 +79,7 @@ from .script_runner import (
     save_local_script,
     validate_python_script_ast,
 )
-from .security import Vault
+from .security import Vault, default_strategies_directory, resolve_strategies_directory
 from .storage import Store
 from .wave_trend import compute_wave_trend
 
@@ -3248,10 +3248,12 @@ class Monitor:
 
         # 支持 bt-2.0.0 自由 Python 策略脚本直跑多起点矩阵
         if resolved.script_file or (resolved.script_code and resolved.script_code.strip()):
+            s_root = self.strategies_directory()
             code, _, _ = resolve_script_source(
                 self.store.directory,
                 script_file=resolved.script_file,
                 script_code=resolved.script_code,
+                strategies_root=s_root,
             )
             ast_info = validate_python_script_ast(code)
             raw_syms = [normalize_symbol(s) for s in (resolved.symbols or ast_info["declared_universe"])]
@@ -3297,6 +3299,7 @@ class Monitor:
                 end_date=resolved.end_date,
                 min_warmup_bars=resolved.min_warmup_bars,
                 lot_sizes=self._lot_sizes_lookup(),
+                strategies_root=s_root,
             )
         if not req.symbols and req.portfolio_id:
             found = next((p for p in self.strategy_portfolios(mode) if p["id"] == req.portfolio_id), None)
@@ -3507,17 +3510,33 @@ class Monitor:
             min_bars=req.min_bars,
         )
 
+    def default_strategies_dir(self):
+        return default_strategies_directory(self.store.directory)
+
+    def strategies_directory(self):
+        return resolve_strategies_directory(self.store.directory, self.settings.strategies_dir)
+
     def list_python_scripts(self) -> dict:
-        return list_local_scripts(self.store.directory)
+        s_root = self.strategies_directory()
+        res = list_local_scripts(self.store.directory, strategies_root=s_root)
+        res["is_custom"] = bool(str(self.settings.strategies_dir or "").strip())
+        res["default_directory"] = str(self.default_strategies_dir())
+        return res
 
     def read_python_script(self, filename: str) -> dict:
-        return read_local_script(self.store.directory, filename)
+        return read_local_script(self.store.directory, filename, strategies_root=self.strategies_directory())
 
     def save_python_script(self, req: PythonScriptSaveRequest) -> dict:
-        return save_local_script(self.store.directory, req.filename, req.code, overwrite=req.overwrite)
+        return save_local_script(
+            self.store.directory,
+            req.filename,
+            req.code,
+            overwrite=req.overwrite,
+            strategies_root=self.strategies_directory(),
+        )
 
     def delete_python_script(self, filename: str) -> bool:
-        return delete_local_script(self.store.directory, filename)
+        return delete_local_script(self.store.directory, filename, strategies_root=self.strategies_directory())
 
     def _record_experiment(
         self,
@@ -3617,10 +3636,12 @@ class Monitor:
 
     async def run_python_strategy_job(self, req: PythonStrategyRunRequest) -> dict:
         mode = self.settings.mode
+        s_root = self.strategies_directory()
         code, script_label, _ = resolve_script_source(
             self.store.directory,
             script_file=req.script_file,
             script_code=req.script_code,
+            strategies_root=s_root,
         )
         ast_info = validate_python_script_ast(code)
         raw_syms = [normalize_symbol(s) for s in (req.symbols or ast_info["declared_universe"])]
@@ -3652,6 +3673,7 @@ class Monitor:
             req,
             self.store.directory,
             frames_by_symbol,
+            strategies_root=s_root,
             benchmark_frames=benchmark_frames,
             fred_bundle=fred_bundle,
             names_by_symbol=self._names_lookup(mode),
@@ -3688,6 +3710,7 @@ class Monitor:
             self.store.directory,
             script_file=req.script_file,
             script_code=req.script_code,
+            strategies_root=self.strategies_directory(),
         )
         ast_info = validate_python_script_ast(code)
         raw_syms = [normalize_symbol(s) for s in (req.symbols or ast_info["declared_universe"])]

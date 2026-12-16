@@ -175,7 +175,7 @@ curl -s --noproxy 127.0.0.1 -b sd.cookie \
 
 #### 本地自由 Python 策略脚本协议（`strategies/*.py`）
 
-- 脚本存放在本机 `%LOCALAPPDATA%\SignalDesk\strategies\*.py`（受 `SIGNALDESK_DATA_DIR` 覆盖，不入 Git），Agent 可直接通过 `POST /api/backtest/scripts` 写入或直接编辑该目录 `.py` 文件后用 `run_python_script` 运行。
+- 默认脚本目录位于**项目根目录 `strategies/*.py`**（已被 `.gitignore` 忽略，不入 Git），也可在「设置 → 运行方式 → Python 策略脚本目录」或通过 `SIGNALDESK_STRATEGIES_DIR` 自定义任意本地目录（使用 `SIGNALDESK_DATA_DIR` 隔离运行时自动隔离在 `<data_dir>/strategies/`）；Agent 可先调用 `GET /api/backtest/scripts` 获取当前生效绝对路径 `directory`，然后通过 `POST /api/backtest/scripts` 写入或直接编辑目录内 `.py` 文件并用 `run_python_script` 运行。
 - 可定义 `UNIVERSE = [...]`、`WARMUP_BARS = 126`、可选 `compute_indicators(data)` 及必需 `on_bar(ctx)`：`ctx` 为物理切片后的只读 `BarContext`（仅含 `<= T` 数据），返回 `None`（保持当前仓位自然漂移）、`{symbol: target_weight}` 或 `{"weights": {...}, "reasons": {...}, "plot_series": {...}}`。
 - 安全与因果红线：在剥离凭据与 API Key 环境变量 + AST 白名单 + CPython `sys.addaudithook` 的独立子进程沙箱中执行，默认自动执行尾部篡改零未来函数体检。
 
@@ -268,7 +268,7 @@ def on_bar(ctx):
 with httpx.Client(base_url="http://127.0.0.1:8765", timeout=90, trust_env=False) as c:
     c.get("/api/bootstrap").raise_for_status()
 
-    # 1. 保存本地策略文件（%LOCALAPPDATA%/SignalDesk/strategies/demo_mom.py）
+    # 1. 保存本地策略文件（默认 <项目目录>/strategies/demo_mom.py，可在设置中自定义）
     c.post("/api/backtest/scripts", json={"filename": "demo_mom.py", "code": CODE}).raise_for_status()
 
     # 2. 先做尾部篡改零未来函数体检

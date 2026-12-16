@@ -1596,6 +1596,8 @@ export type StarterScript = {
 
 export type LocalScriptsList = {
   directory: string;
+  default_directory?: string;
+  is_custom?: boolean;
   files: LocalScriptFile[];
   starters: StarterScript[];
 };

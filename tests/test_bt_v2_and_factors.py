@@ -407,6 +407,36 @@ def test_bt_v2_api_scripts_experiments_factor_audit_agent_and_lan_403(tmp_path):
         assert hm_py.status_code == 200
         assert hm_py.json()["available"] is True
 
+        # 自定义策略目录配置：默认隔离在 tmp_path/strategies，改配后立即切换至自定义目录并支持保存/列表/运行
+        from signaldesk.security import (
+            default_strategies_directory,
+            default_system_data_directory,
+            project_root,
+        )
+
+        assert default_strategies_directory(default_system_data_directory()) == (project_root() / "strategies").resolve()
+        custom_sdir = tmp_path / "custom_quant_strategies"
+        s_get = client.get("/api/settings")
+        assert s_get.status_code == 200
+        cur_settings = s_get.json()["settings"]
+        cur_settings["strategies_dir"] = str(custom_sdir)
+        s_put = client.put("/api/settings", json=cur_settings)
+        assert s_put.status_code == 200
+        save_custom = client.post(
+            "/api/backtest/scripts",
+            json={"filename": "custom_dir_demo.py", "code": code},
+        )
+        assert save_custom.status_code == 200
+        assert (custom_sdir / "custom_dir_demo.py").is_file()
+        lst_custom = client.get("/api/backtest/scripts").json()
+        assert lst_custom["is_custom"] is True
+        assert lst_custom["directory"] == str(custom_sdir.resolve())
+        assert any(f["filename"] == "custom_dir_demo.py" for f in lst_custom["files"])
+        # 清空恢复默认策略目录
+        cur_settings["strategies_dir"] = ""
+        assert client.put("/api/settings", json=cur_settings).status_code == 200
+        assert client.get("/api/backtest/scripts").json()["is_custom"] is False
+
         # 删除脚本与实验
         assert client.delete("/api/backtest/scripts/agent_alpha.py").status_code == 200
         assert client.delete(f"/api/backtest/experiments/{exp1_id}").status_code == 200

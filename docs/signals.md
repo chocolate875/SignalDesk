@@ -205,7 +205,7 @@ RVOL日线基准为此前20个已完成交易日的成交量均值；分时基�
 
 ### 4. 开放式本地 Python 策略引擎、三层安全沙箱与零未来函数体检（`script_runner.py` / `_script_worker.py`）
 
-- **脚本目录与协议**：支持在 `%LOCALAPPDATA%\SignalDesk\strategies\*.py`（受 `SIGNALDESK_DATA_DIR` 覆盖，不入 Git）直接保存/编辑脚本，或通过 HTTP 提交内联代码；内置 3 套模板（`dual_momentum_rotation.py`、`vol_managed_trend.py`、`macro_barbell_adaptive.py`）；两段式接口包含 `UNIVERSE` / `WARMUP_BARS`、可选 `compute_indicators(data)` 与 `on_bar(ctx)`（物理闭包切片 `BarContext` 仅暴露 `<= T` 数据，支持返回权重字典或含 `weights` / `reasons` / `plot_series` 的对象）；
+- **脚本目录与协议**：默认位于**项目根目录 `strategies/*.py`**（已被 `.gitignore` 忽略，不入 Git），支持在「设置 → 运行方式」或 `SIGNALDESK_STRATEGIES_DIR` 自定义本地目录（使用 `SIGNALDESK_DATA_DIR` 或测试临时目录隔离运行时自动落在 `<data_dir>/strategies/`），亦支持通过 HTTP 提交内联代码；内置 3 套模板（`dual_momentum_rotation.py`、`vol_managed_trend.py`、`macro_barbell_adaptive.py`）；两段式接口包含 `UNIVERSE` / `WARMUP_BARS`、可选 `compute_indicators(data)` 与 `on_bar(ctx)`（物理闭包切片 `BarContext` 仅暴露 `<= T` 数据，支持返回权重字典或含 `weights` / `reasons` / `plot_series` 的对象）；
 - **三层隔离沙箱**：① 独立短生命周期子进程（超时强杀单次 `15s` / 多起点 `45s`），环境变量经 `strategy_worker_environment()` 彻底剥离券商/QQ/Vault、全部 LLM API Key 及 `APPDATA`/`LOCALAPPDATA`/`USERPROFILE`；② AST 白名单校验拦截所有双下划线属性、帧逃逸、`pd.io`/`np.ctypeslib`/IO 调用与非白名单导入；③ 子进程在 `exec()` 前安装不可撤销的 CPython `sys.addaudithook`，运行时阻断 `subprocess.*`/`socket.*`/`ctypes.*`/`os.system`、文件写入与非标准库文件读取；
 - **自动尾部篡改因果体检（`run_causality_check`）**：自动选取预热后截断点 `K`，将 `K` 之后未来 K 线截断/暴涨 10 倍/暴跌 90% 后重跑脚本，同时校验 `[0 : K]` 内每日 `target_weights` 与 `compute_indicators` 摘要比特级一致（`diff <= 1e-12`），精准捕获 `.shift(-N)` 等未来函数并阻断合并/标注红灯；
 - **实验台账（`backtest_experiments`）**：自动落盘脚本代码哈希、假设说明、资金费率配置、因果体检状态、全区间/样本外绩效与同标的池试错轮次（Trial Count 多重检验过拟合预警）。

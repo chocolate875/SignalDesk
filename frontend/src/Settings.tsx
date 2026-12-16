@@ -491,6 +491,43 @@ export default function SettingsPanel({
                         <option value="live">实盘 · LongPort只读数据</option>
                       </select>
                     </label>
+                    <div className="field">
+                      <div className="setting-label-row">
+                        <span>Python 策略脚本目录（留空使用项目默认目录）</span>
+                        {Boolean(data.settings.strategies_dir) && (
+                          <button
+                            type="button"
+                            className="link-reset-btn"
+                            onClick={() => patch(null, "strategies_dir", "")}
+                          >
+                            恢复默认
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        type="text"
+                        value={data.settings.strategies_dir ?? ""}
+                        placeholder={
+                          data.default_strategies_directory
+                            ? `默认：${data.default_strategies_directory}`
+                            : "留空默认放在项目根目录 strategies/（已被 .gitignore 忽略）"
+                        }
+                        onChange={(e) =>
+                          patch(null, "strategies_dir", e.target.value)
+                        }
+                      />
+                      <small className="muted">
+                        当前生效目录：
+                        <code>
+                          {data.settings.strategies_dir?.trim()
+                            ? data.settings.strategies_dir.trim()
+                            : data.strategies_directory ||
+                              data.default_strategies_directory ||
+                              "strategies/"}
+                        </code>
+                        （默认放在项目目录且已被 <code>.gitignore</code> 忽略，支持绝对路径或相对项目根目录的路径，方便 IDE / Agent 直接读写）
+                      </small>
+                    </div>
                     <div className="notice">
                       演示模式不会自动向 QQ 或 Codex
                       发送事件。实盘数据与演示数据分开保存。

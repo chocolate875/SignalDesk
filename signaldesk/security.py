@@ -7,13 +7,60 @@ import secrets
 from pathlib import Path
 
 
+def default_system_data_directory() -> Path:
+    if os.name == "nt":
+        return Path(os.environ["LOCALAPPDATA"]) / "SignalDesk"
+    return Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "signaldesk"
+
+
 def data_directory() -> Path:
     override = os.environ.get("SIGNALDESK_DATA_DIR")
     if override:
         return Path(override).expanduser().resolve()
-    if os.name == "nt":
-        return Path(os.environ["LOCALAPPDATA"]) / "SignalDesk"
-    return Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "signaldesk"
+    return default_system_data_directory()
+
+
+def project_root() -> Path | None:
+    """定位仓库根目录（含 pyproject.toml 与 signaldesk 包）；若为只读打包安装则返回 None。"""
+    candidate = Path(__file__).resolve().parent.parent
+    if (candidate / "pyproject.toml").is_file() and (candidate / "signaldesk").is_dir():
+        return candidate
+    return None
+
+
+def default_strategies_directory(data_dir: Path | None = None) -> Path:
+    """默认本地 Python 策略目录：正常项目运行落在 <项目根目录>/strategies（被 .gitignore 忽略）；
+    当使用 SIGNALDESK_DATA_DIR 或测试临时目录隔离运行时落在 <data_dir>/strategies，避免污染用户策略。
+    """
+    env_override = os.environ.get("SIGNALDESK_STRATEGIES_DIR", "").strip()
+    if env_override:
+        return Path(env_override).expanduser().resolve()
+    if os.environ.get("SIGNALDESK_DATA_DIR", "").strip():
+        return (data_dir or data_directory()).resolve() / "strategies"
+    if data_dir is not None:
+        try:
+            if data_dir.resolve() != default_system_data_directory().resolve():
+                return data_dir.resolve() / "strategies"
+        except OSError:
+            return data_dir / "strategies"
+    root = project_root()
+    if root is not None:
+        return (root / "strategies").resolve()
+    return default_system_data_directory().resolve() / "strategies"
+
+
+def resolve_strategies_directory(data_dir: Path | None = None, custom_dir: str | None = None) -> Path:
+    """解析生效的 Python 策略目录：优先自定义路径（相对路径基于项目根目录），留空走默认目录。"""
+    raw = str(custom_dir or "").strip()
+    if not raw:
+        return default_strategies_directory(data_dir)
+    if "\x00" in raw or "\n" in raw or "\r" in raw:
+        raise ValueError("策略目录路径包含非法控制字符")
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        anchor = project_root() or (data_dir or data_directory())
+        candidate = anchor / candidate
+    return candidate.resolve()
 
 
 class _Blob(ctypes.Structure):

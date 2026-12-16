@@ -252,8 +252,8 @@ class ScriptSecurityError(ValueError):
     """AST 静态安全审查或文件名路径安全校验失败。"""
 
 
-def strategies_dir(base_dir: Path) -> Path:
-    d = base_dir / "strategies"
+def strategies_dir(base_dir: Path, *, strategies_root: Path | None = None) -> Path:
+    d = strategies_root.resolve() if strategies_root is not None else (base_dir / "strategies")
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -330,8 +330,8 @@ def validate_python_script_ast(code: str) -> dict[str, Any]:
     }
 
 
-def list_local_scripts(base_dir: Path) -> dict[str, Any]:
-    sdir = strategies_dir(base_dir)
+def list_local_scripts(base_dir: Path, *, strategies_root: Path | None = None) -> dict[str, Any]:
+    sdir = strategies_dir(base_dir, strategies_root=strategies_root)
     files: list[dict[str, Any]] = []
     for p in sorted(sdir.glob("*.py")):
         if not p.is_file() or p.is_symlink() or not SCRIPT_FILENAME_RE.match(p.name):
@@ -363,10 +363,11 @@ def list_local_scripts(base_dir: Path) -> dict[str, Any]:
     }
 
 
-def read_local_script(base_dir: Path, filename: str) -> dict[str, Any]:
+def read_local_script(base_dir: Path, filename: str, *, strategies_root: Path | None = None) -> dict[str, Any]:
     clean = validate_script_filename(filename)
-    path = (strategies_dir(base_dir) / clean).resolve()
-    if path.parent != strategies_dir(base_dir).resolve() or not path.is_file():
+    sdir = strategies_dir(base_dir, strategies_root=strategies_root).resolve()
+    path = (sdir / clean).resolve()
+    if path.parent != sdir or not path.is_file():
         raise FileNotFoundError(f"未找到本地策略脚本：{clean}")
     text = path.read_text(encoding="utf-8")
     return {
@@ -377,10 +378,17 @@ def read_local_script(base_dir: Path, filename: str) -> dict[str, Any]:
     }
 
 
-def save_local_script(base_dir: Path, filename: str, code: str, *, overwrite: bool = True) -> dict[str, Any]:
+def save_local_script(
+    base_dir: Path,
+    filename: str,
+    code: str,
+    *,
+    overwrite: bool = True,
+    strategies_root: Path | None = None,
+) -> dict[str, Any]:
     clean = validate_script_filename(filename)
     info = validate_python_script_ast(code)
-    sdir = strategies_dir(base_dir).resolve()
+    sdir = strategies_dir(base_dir, strategies_root=strategies_root).resolve()
     path = (sdir / clean).resolve()
     if path.parent != sdir:
         raise ScriptSecurityError("非法脚本路径")
@@ -395,9 +403,9 @@ def save_local_script(base_dir: Path, filename: str, code: str, *, overwrite: bo
     }
 
 
-def delete_local_script(base_dir: Path, filename: str) -> bool:
+def delete_local_script(base_dir: Path, filename: str, *, strategies_root: Path | None = None) -> bool:
     clean = validate_script_filename(filename)
-    sdir = strategies_dir(base_dir).resolve()
+    sdir = strategies_dir(base_dir, strategies_root=strategies_root).resolve()
     path = (sdir / clean).resolve()
     if path.parent != sdir or not path.is_file():
         return False
@@ -410,13 +418,14 @@ def resolve_script_source(
     *,
     script_file: str | None = None,
     script_code: str | None = None,
+    strategies_root: Path | None = None,
 ) -> tuple[str, str, str]:
     """返回 (source_code, display_file_or_inline, code_hash)。"""
     if script_code and script_code.strip():
         code = script_code
         label = script_file or "inline_strategy.py"
     elif script_file:
-        rec = read_local_script(base_dir, script_file)
+        rec = read_local_script(base_dir, script_file, strategies_root=strategies_root)
         code = rec["code"]
         label = rec["filename"]
     else:
@@ -678,6 +687,7 @@ def run_python_strategy(
     base_dir: Path,
     frames_by_symbol: dict[str, pd.DataFrame],
     *,
+    strategies_root: Path | None = None,
     benchmark_frames: dict[str, pd.DataFrame] | None = None,
     fred_bundle: dict | None = None,
     names_by_symbol: dict[str, str] | None = None,
@@ -690,6 +700,7 @@ def run_python_strategy(
             base_dir,
             script_file=request.script_file,
             script_code=request.script_code,
+            strategies_root=strategies_root,
         )
         ast_info = validate_python_script_ast(code)
     except (ScriptSecurityError, FileNotFoundError) as exc:
@@ -1053,6 +1064,7 @@ def run_python_horizon_matrix(
     end_date: str | None = None,
     min_warmup_bars: int = 252,
     lot_sizes: dict[str, int] | None = None,
+    strategies_root: Path | None = None,
     timeout_seconds: float = 45.0,
 ) -> dict[str, Any]:
     """为自由 Python 策略脚本运行多起点、多时间尺度稳健性矩阵（每格从 100% 现金独立起算）。"""
@@ -1063,7 +1075,7 @@ def run_python_horizon_matrix(
 
     try:
         code, script_label, code_hash = resolve_script_source(
-            base_dir, script_file=script_file, script_code=script_code
+            base_dir, script_file=script_file, script_code=script_code, strategies_root=strategies_root
         )
         ast_info = validate_python_script_ast(code)
     except (ScriptSecurityError, FileNotFoundError) as exc:

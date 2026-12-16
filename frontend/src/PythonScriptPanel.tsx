@@ -4,6 +4,7 @@ import {
   Code2,
   FileCode2,
   Play,
+  RefreshCw,
   Save,
   ShieldAlert,
   ShieldCheck,
@@ -118,7 +119,21 @@ export default function PythonScriptPanel({
     <div className="py-studio">
       <div className="py-dir-hint" title={list?.directory ?? ""}>
         <FileCode2 size={13} aria-hidden="true" />
-        <span>本地目录：{list?.directory ?? "%LOCALAPPDATA%\\SignalDesk\\strategies"}</span>
+        <span>
+          策略目录：{list?.directory ?? "项目目录/strategies（可在「设置 → 运行方式」自定义）"}
+        </span>
+        <button
+          type="button"
+          className="py-dir-refresh"
+          title="重新扫描本地策略目录（IDE / Agent 修改后点此刷新）"
+          aria-label="刷新策略目录"
+          onClick={() => {
+            void loadScripts();
+            onNotice("已重新扫描策略脚本目录");
+          }}
+        >
+          <RefreshCw size={12} aria-hidden="true" />
+        </button>
       </div>
 
       {list && list.files.length > 0 && (

@@ -337,8 +337,8 @@
   - 向脚本一次性提供原始前复权 OHLCV、系统已有因果指标（`fusion-2.0.0` / 波浪通道 / 筹码点位 / 学术因子 / 宏观六分项与 11 板块广度），支持跨标的读取与基准对照。
 
 #### 2.8.2 Phase B：本地 `.py` 自由策略脚本协议、子进程安全沙箱与自动零未来函数体检
-- [x] **自由 Python 策略脚本协议（支持直接写本地 `.py` 文件）**：
-  - 约定本机专属策略目录（默认 `%LOCALAPPDATA%\SignalDesk\strategies\*.py`，受 `SIGNALDESK_DATA_DIR` 覆盖，不入 Git），内置 3 套精选起步模板（`dual_momentum_rotation.py`、`vol_managed_trend.py`、`macro_barbell_adaptive.py`），同时支持**直接引用本地 `.py` 文件名运行**与**通过 HTTP 提交代码文本运行**；
+- [x] **自由 Python 策略脚本协议（支持直接写本地 `.py` 文件与自定义目录）**：
+  - 默认策略目录位于**项目根目录 `strategies/*.py`**（已被 `.gitignore` 忽略，方便本地 IDE 与外部 Agent 直接读写），同时支持在「设置 → 运行方式」或 `SIGNALDESK_STRATEGIES_DIR` 自定义本地目录（使用 `SIGNALDESK_DATA_DIR` 隔离运行时自动隔离在 `<data_dir>/strategies/`），内置 3 套精选起步模板（`dual_momentum_rotation.py`、`vol_managed_trend.py`、`macro_barbell_adaptive.py`），支持**直接引用本地 `.py` 文件名运行**与**通过 HTTP 提交代码文本运行**；
   - 实现极简两段式生命周期契约：`UNIVERSE` / `WARMUP_BARS`、`compute_indicators(data)`（可选）与 `on_bar(ctx)`（物理闭包切片 `BarContext` 仅暴露 `<= T` 历史，支持返回 `None` 保持自然漂移或 `{symbol: weight}` / `{"weights": ..., "reasons": ..., "plot_series": ...}`）。
 - [x] **三层加固独立短生命周期子进程沙箱（`signaldesk/script_runner.py` + `signaldesk/_script_worker.py`）**：
   - 严禁在 FastAPI 主进程直接 `exec()`；每次执行在独立子进程中运行，环境经 `strategy_worker_environment()` 彻底剥离券商/QQ/Vault、全部 LLM API Key 及 `APPDATA`/`LOCALAPPDATA`/`USERPROFILE`；

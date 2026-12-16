@@ -494,11 +494,21 @@ def create_app(
             "startup": startup.state(),
             "operators": [op.metadata() for op in REGISTRY.values()],
             "history_status": monitor.history_governance_status(),
+            "strategies_directory": str(monitor.strategies_directory()),
+            "default_strategies_directory": str(monitor.default_strategies_dir()),
         }
 
     @app.put("/api/settings")
     async def update_settings(value: Settings):
         nonlocal lan_runtime_override, settings_rebuild_task
+        if value.strategies_dir:
+            from .security import resolve_strategies_directory
+
+            try:
+                target_sdir = resolve_strategies_directory(monitor.store.directory, value.strategies_dir)
+                target_sdir.mkdir(parents=True, exist_ok=True)
+            except (OSError, ValueError) as exc:
+                raise HTTPException(400, f"策略目录无效或不可写入：{exc}") from exc
         prev = monitor.settings
         prev_lan_enabled = prev.lan.enabled
         prev_lan_port = prev.lan.port

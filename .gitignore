@@ -8,6 +8,7 @@ data/
 logs/
 cache/
 snapshots/
+/strategies/
 .env
 .env.*
 *.db

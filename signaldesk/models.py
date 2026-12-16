@@ -152,6 +152,15 @@ class Settings(StrictModel):
     codex: CodexSettings = Field(default_factory=CodexSettings)
     antigravity: AntigravitySettings = Field(default_factory=AntigravitySettings)
     history: HistorySettings = Field(default_factory=HistorySettings)
+    strategies_dir: str = Field(default="", max_length=260)
+
+    @field_validator("strategies_dir")
+    @classmethod
+    def _clean_strategies_dir(cls, value: str) -> str:
+        text = str(value or "").strip()
+        if "\x00" in text or "\n" in text or "\r" in text:
+            raise ValueError("策略目录路径包含非法字符")
+        return text
 
 
 class AnalysisResult(StrictModel):
@@ -392,7 +401,7 @@ class FactorAuditRequest(StrictModel):
 
 
 class PythonScriptSaveRequest(StrictModel):
-    """保存本地 Python 策略脚本至 %LOCALAPPDATA%\\SignalDesk\\strategies\\*.py。"""
+    """保存本地 Python 策略脚本至项目默认 strategies/*.py 或用户自定义策略目录。"""
 
     filename: str = Field(min_length=1, max_length=68)
     code: str = Field(min_length=1, max_length=60_000)

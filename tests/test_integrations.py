@@ -193,13 +193,17 @@ def test_no_private_runtime_files_tracked():
     root = Path(__file__).resolve().parent.parent
     result = subprocess.run(["git", "ls-files"], cwd=root, capture_output=True, text=True, check=True)
     tracked = result.stdout.splitlines()
-    assert not any(p.startswith((".runtime/", "data/", "logs/", ".private/", ".agents/skills/")) for p in tracked)
+    assert not any(
+        p.startswith((".runtime/", "data/", "logs/", ".private/", ".agents/skills/", "strategies/"))
+        for p in tracked
+    )
     paths = [
         b".runtime/codex-exports/snapshot.json",
         b"data/account.sqlite3",
         b".env",
         b"logs/private.log",
         b".agents/skills/example/SKILL.md",
+        b"strategies/my_alpha.py",
     ]
     ignored = subprocess.run(
         ["git", "check-ignore", "-z", "--stdin"], input=b"\0".join(paths) + b"\0", cwd=root, capture_output=True
