@@ -1212,9 +1212,16 @@ export default function SettingsPanel({
                       </div>
                     )}
 
-                    <div className="setting-row">
+                    <div className={`setting-row${btCache?.over_limit ? " is-cache-warn" : ""}`}>
                       <div>
-                        <b>回测与仿真缓存</b>
+                        <b>
+                          回测与仿真缓存
+                          {btCache?.over_limit && (
+                            <span className="bt-cache-warn-pill">
+                              已超 {btCache.warn_threshold_mb ?? 512} MB 建议清理
+                            </span>
+                          )}
+                        </b>
                         <small>
                           {btCache
                             ? `${btCache.total_symbols} 只标的 · ${btCache.total_rows.toLocaleString()} 条回测日线 · ${btCache.sim_cache?.snapshots ?? 0} 条仿真快照（约 ${btCache.total_mb_estimate.toFixed(2)} MB），不影响持仓、自选与实验元数据。`
@@ -1225,7 +1232,7 @@ export default function SettingsPanel({
                       </div>
                       <button
                         type="button"
-                        className="button secondary"
+                        className={btCache?.over_limit ? "button primary" : "button secondary"}
                         disabled={
                           btCacheBusy ||
                           !btCache ||

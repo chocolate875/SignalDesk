@@ -10179,6 +10179,25 @@ html.theme-switching *::after {
   transition: width 180ms ease;
 }
 
+.setting-row.is-cache-warn {
+  border-radius: 10px;
+  padding: 12px;
+  background: var(--tone-warning-bg);
+  border: 1px solid rgba(217, 119, 6, 0.28);
+}
+
+.bt-cache-warn-pill {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--tone-warning-bg);
+  color: var(--tone-warning-fg);
+  border: 1px solid rgba(217, 119, 6, 0.35);
+}
+
 .bt-reason-cell {
   white-space: normal !important;
   min-width: 220px;

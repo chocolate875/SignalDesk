@@ -140,6 +140,7 @@ _AGENT_TOP_STRIP_FIELDS = (
     "account_id",
     "channels",
     "analyses",
+    "backtest_cache_warning",
 )
 
 
@@ -159,6 +160,7 @@ def _for_lan(payload: dict) -> dict:
         payload.pop("analyses", None)
         payload["summary"].pop("sleeve_weights", None)
     payload.pop("workbench_meta", None)
+    payload.pop("backtest_cache_warning", None)
     return payload
 
 
@@ -909,6 +911,10 @@ def create_app(
         except ValueError as error:
             raise HTTPException(400, str(error)) from None
         return _sanitize_json(result)
+
+    @app.post("/api/backtest/scripts/cached-lookup")
+    async def lookup_python_script_cached_endpoint(payload: PythonStrategyRunRequest):
+        return _sanitize_json(monitor.lookup_python_script_cached_result(payload))
 
     @app.get("/api/backtest/scripts")
     async def list_python_scripts_endpoint():

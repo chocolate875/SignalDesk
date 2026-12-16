@@ -368,6 +368,16 @@ export function ScriptLab({
 
   const [resultsByScript, setResultsByScript] = useState<Record<string, BacktestResult>>({});
   const [causalityByScript, setCausalityByScript] = useState<Record<string, CausalityCheckResult>>({});
+  const [cacheAutoLoadByScript, setCacheAutoLoadByScript] = useState<
+    Record<
+      string,
+      {
+        matchKind: "exact" | "date_diff" | "stale_bars";
+        matchedStart?: string | null;
+        matchedEnd?: string | null;
+      }
+    >
+  >({});
   const [lastRunSnapshotByScript, setLastRunSnapshotByScript] = useState<
     Record<string, { code: string; startDate: string; endDate: string; paramsSig: string }>
   >({});
@@ -518,16 +528,6 @@ export function ScriptLab({
     ],
   );
 
-  const handleScriptLoaded = useCallback((evt: ScriptLoadedEvent) => {
-    setBackendDeclaredCfg(evt.declared_config ?? {});
-    setDeclaredConfigErrors(evt.declared_config_errors ?? []);
-    // 切换文件或模板时清空上一份脚本的临时手动覆盖；外部更新或保存时保留已有手动覆盖、跟随项自动刷新
-    if (evt.source === "select" || evt.source === "template" || evt.source === "init") {
-      setFieldModes({ ...INITIAL_FIELD_MODES });
-      setDraftNumeric({});
-    }
-  }, []);
-
   // 右侧分析画布状态
   const [stageTab, setStageTab] = useState<ScriptStageTab>("curve");
   const [chartMode, setChartMode] = useState<"equity" | "drawdown">("equity");
@@ -554,11 +554,134 @@ export function ScriptLab({
     windowMode?: HorizonWindowMode;
   }>({ revision: 0, matrix: null });
 
+  const currentParamsSig = useMemo(
+    () => serializeParamsSig(draftNumeric),
+    [draftNumeric, serializeParamsSig],
+  );
+
   const lastSyncedRevRef = useRef<number>(0);
   const activePropRef = useRef<boolean>(active);
   activePropRef.current = active;
   const stageTabRef = useRef<ScriptStageTab>(stageTab);
   stageTabRef.current = stageTab;
+  const startDateRef = useRef<string>(startDate);
+  startDateRef.current = startDate;
+  const endDateRef = useRef<string>(endDate);
+  endDateRef.current = endDate;
+  const currentParamsSigRef = useRef<string>(currentParamsSig);
+  currentParamsSigRef.current = currentParamsSig;
+  const resultsByScriptRef = useRef(resultsByScript);
+  resultsByScriptRef.current = resultsByScript;
+  const autoLookupSeqRef = useRef<Record<string, number>>({});
+
+  const lookupCachedForScript = useCallback(
+    async (
+      fname: string,
+      code: string,
+      opts?: { forceIfPresent?: boolean; useScriptDefaults?: boolean },
+    ) => {
+      const key = (fname || "").trim() || "__inline__";
+      if (!code.trim()) return;
+      if (!opts?.forceIfPresent && resultsByScriptRef.current[key]) return;
+      const seq = (autoLookupSeqRef.current[key] ?? 0) + 1;
+      autoLookupSeqRef.current[key] = seq;
+      const effStart = startDateRef.current || null;
+      const effEnd = endDateRef.current || null;
+      const useScriptDefaults = Boolean(opts?.useScriptDefaults);
+      const reqBody: Record<string, unknown> = {
+        script_file: (fname || "").trim() || null,
+        script_code: code,
+        symbols: [],
+        start_date: effStart,
+        end_date: effEnd,
+        check_causality: true,
+        save_experiment: false,
+      };
+      if (!useScriptDefaults) {
+        if (fieldModes.initial_capital === "override") reqBody.initial_capital = manualValues.initial_capital;
+        if (fieldModes.fee_model === "override") reqBody.fee_model = manualValues.fee_model;
+        if (fieldModes.cost_bps === "override") reqBody.cost_bps = manualValues.cost_bps;
+        if (fieldModes.share_rounding === "override") reqBody.share_rounding = manualValues.share_rounding;
+        if (fieldModes.slippage_mode === "override") reqBody.slippage_mode = manualValues.slippage_mode;
+        if (fieldModes.slippage_bps === "override") reqBody.slippage_bps = manualValues.slippage_bps;
+        if (fieldModes.benchmark === "override") reqBody.benchmark = manualValues.benchmark;
+        if (fieldModes.use_dtb3_rf === "override") reqBody.use_dtb3_rf = manualValues.use_dtb3_rf;
+        if (fieldModes.cash_interest === "override") reqBody.cash_interest = manualValues.cash_interest;
+      }
+      try {
+        const res = await api<{
+          found: boolean;
+          match_kind?: "exact" | "date_diff" | "stale_bars";
+          matched_start_date?: string | null;
+          matched_end_date?: string | null;
+          matched_requested_start_date?: string | null;
+          matched_requested_end_date?: string | null;
+          result?: BacktestResult;
+        }>("/backtest/scripts/cached-lookup", {
+          method: "POST",
+          body: JSON.stringify(reqBody),
+          timeoutMs: 12000,
+        });
+        if (autoLookupSeqRef.current[key] !== seq) return;
+        if (!res.found || !res.result?.available) return;
+        const kind = res.match_kind || "exact";
+        setResultsByScript((prev) => {
+          if (!opts?.forceIfPresent && prev[key]) return prev;
+          return { ...prev, [key]: res.result! };
+        });
+        if (res.result.causality_check) {
+          setCausalityByScript((prev) => ({ ...prev, [key]: res.result!.causality_check! }));
+        }
+        setCacheAutoLoadByScript((prev) => ({
+          ...prev,
+          [key]: {
+            matchKind: kind,
+            matchedStart: res.matched_start_date ?? res.result?.start_date,
+            matchedEnd: res.matched_end_date ?? res.result?.end_date,
+          },
+        }));
+        setLastRunSnapshotByScript((prev) => ({
+          ...prev,
+          [key]: {
+            code,
+            startDate:
+              kind === "date_diff"
+                ? res.matched_requested_start_date ?? res.matched_start_date ?? ""
+                : effStart || "",
+            endDate:
+              kind === "date_diff"
+                ? res.matched_requested_end_date ?? res.matched_end_date ?? ""
+                : effEnd || "",
+            paramsSig: currentParamsSigRef.current,
+          },
+        }));
+      } catch {
+        // 自动缓存探测失败静默降级至未运行占位，不干扰编辑
+      }
+    },
+    [api, fieldModes, manualValues],
+  );
+
+  const handleScriptLoaded = useCallback(
+    (evt: ScriptLoadedEvent) => {
+      setBackendDeclaredCfg(evt.declared_config ?? {});
+      setDeclaredConfigErrors(evt.declared_config_errors ?? []);
+      // 切换文件或模板时清空上一份脚本的临时手动覆盖；外部更新或保存时保留已有手动覆盖、跟随项自动刷新
+      const resetOverrides =
+        evt.source === "select" || evt.source === "template" || evt.source === "init";
+      if (resetOverrides) {
+        setFieldModes({ ...INITIAL_FIELD_MODES });
+        setDraftNumeric({});
+      }
+      if (evt.source === "init" || evt.source === "select" || evt.source === "template" || evt.source === "external") {
+        void lookupCachedForScript(evt.filename, evt.code, {
+          forceIfPresent: evt.source === "external",
+          useScriptDefaults: resetOverrides,
+        });
+      }
+    },
+    [lookupCachedForScript],
+  );
 
   const activeScriptJob = computeJobs?.getRunningByKind("python_script", "scripts") ?? null;
   const activeHorizonJob = computeJobs?.getRunningByKind("horizon_matrix", "scripts") ?? null;
@@ -610,11 +733,8 @@ export function ScriptLab({
     },
     [pushNotice],
   );
-  const currentParamsSig = useMemo(
-    () => serializeParamsSig(draftNumeric),
-    [draftNumeric, serializeParamsSig],
-  );
   const lastRunSnap = lastRunSnapshotByScript[scriptKey] ?? null;
+  const autoLoadInfo = cacheAutoLoadByScript[scriptKey] ?? null;
   const codeDirty = Boolean(result && lastRunSnap && lastRunSnap.code !== pyCode);
   const dateDirty = Boolean(
     result &&
@@ -622,15 +742,17 @@ export function ScriptLab({
       (lastRunSnap.startDate !== (startDate || "") || lastRunSnap.endDate !== (endDate || "")),
   );
   const paramsDirty = Boolean(result && lastRunSnap && lastRunSnap.paramsSig !== currentParamsSig);
-  const configDirty = codeDirty || dateDirty || paramsDirty;
+  const staleBarsDirty = Boolean(result && autoLoadInfo?.matchKind === "stale_bars");
+  const configDirty = codeDirty || dateDirty || paramsDirty || staleBarsDirty;
   const dirtyReasonText = useMemo(() => {
     const parts: string[] = [];
     if (codeDirty) parts.push("脚本代码");
     if (dateDirty) parts.push("时间区间");
     if (paramsDirty) parts.push("资金或执行参数");
+    if (staleBarsDirty && !parts.length) return "已载入历史缓存（底层行情或宏观数据已更新）";
     if (!parts.length) return "配置已修改";
     return `${parts.join("、")}已修改`;
-  }, [codeDirty, dateDirty, paramsDirty]);
+  }, [codeDirty, dateDirty, paramsDirty, staleBarsDirty]);
   const dateInvalid = Boolean(startDate && endDate && startDate >= endDate);
 
   const handleSelectFilename = useCallback((nextName: string) => {
@@ -723,8 +845,15 @@ export function ScriptLab({
           payload,
           target: { subView: "scripts", stageTab: "curve" },
           onDone: (res) => {
+            autoLookupSeqRef.current[key] = (autoLookupSeqRef.current[key] ?? 0) + 1;
             setResultsByScript((prev) => ({ ...prev, [key]: res }));
             setLastRunSnapshotByScript((prev) => ({ ...prev, [key]: runSnap }));
+            setCacheAutoLoadByScript((prev) => {
+              if (!(key in prev)) return prev;
+              const next = { ...prev };
+              delete next[key];
+              return next;
+            });
             if (res.causality_check) {
               setCausalityByScript((prev) => ({ ...prev, [key]: res.causality_check! }));
             }
@@ -758,8 +887,15 @@ export function ScriptLab({
           setError(res.reason || "Python 策略运行未完成");
           return;
         }
+        autoLookupSeqRef.current[key] = (autoLookupSeqRef.current[key] ?? 0) + 1;
         setResultsByScript((prev) => ({ ...prev, [key]: res }));
         setLastRunSnapshotByScript((prev) => ({ ...prev, [key]: runSnap }));
+        setCacheAutoLoadByScript((prev) => {
+          if (!(key in prev)) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
         if (res.causality_check) {
           setCausalityByScript((prev) => ({ ...prev, [key]: res.causality_check! }));
         }
@@ -1706,8 +1842,15 @@ export function ScriptLab({
                         </span>
                       )}
                       {result.cached_hit && (
-                        <span className="bt-meta-pill tone-cache" title="参数、脚本与行情均未变化，已直接读取本地缓存结果免重复计算">
-                          相同仿真直读 · 免重算
+                        <span
+                          className="bt-meta-pill tone-cache"
+                          title={
+                            autoLoadInfo
+                              ? "切换或载入脚本时已自动读取本地历史相同仿真缓存，免重复计算"
+                              : "参数、脚本与行情均未变化，已直接读取本地缓存结果免重复计算"
+                          }
+                        >
+                          {autoLoadInfo ? "已载入历史相同仿真缓存" : "相同仿真直读 · 免重算"}
                         </span>
                       )}
                     </div>

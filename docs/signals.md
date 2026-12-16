@@ -248,7 +248,8 @@ RVOL日线基准为此前20个已完成交易日的成交量均值；分时基�
    - **波浪趋势投票**：`wave_trend.py` `compute_wave_trend()` 趋势投票仅取最后 4 个已确认拐点（与 `rolling_wave_trend_signals()` 完全一致），同时保留末端未确认拐点用于图表绘制；
    - **宏观看板与滚动回放统一**：`rolling_macro_regime()` 与 `compute_macro_regime()` 共用同一套六分项亮灯规则（含 `WALCL−TGA−RRP` `-1σ` 与 `SOFR−IORB > 0`、`NFCI`、`HY OAS / BAA10Y` 10 年分位与 `<10%` 过热、`DFII10` 与 `T10Y3M` 倒挂、`SPY/QQQ/RSP/IWM/HYG/IEF` + 11 板块广度与进攻防御风格、`VIX/VIX3M` 与 `SPY HV20` VRP）；缺数项显式计入 `unavailable_count` 与 `missing_pillars`，禁止将缺数判为风险解除；
    - **满 252 日预热与 `SPY` 残差说明**：`high_52w_ratio` 在看板与滚动面板均要求满 252 根连续已确认常规日线（不足诚实返回 `None`/`NaN`，绝不填零）；`SPY.US` 对自身无残差动量（`residual_mom_z` 恒缺失），开启「残差动量 > 0」过滤开关时在回测结果 `data_notes` 显式提示；
-   - **本地与第三方云端绩效隔离**：MACD 等递归 EMA 指标在区间起算预热深度不同（如 2023-01-01 截断后需等待 34 根预热），严禁混用长桥云端与本项目本地回测绩效。
+   - **本地与第三方云端绩效隔离**：MACD 等递归 EMA 指标在区间起算预热深度不同（如 2023-01-01 截断后需等待 34 根预热），严禁混用长桥云端与本项目本地回测绩效；
+   - **仿真结果持久化缓存与 512 MB 治理**：内置策略单次回测（`bt-sim-cache:*`）、Python 脚本单次回测（`exp-result:*` + `python-sim-cache-index` + 切脚本自动零网络查回 `/api/backtest/scripts/cached-lookup`）与双方多起点矩阵（`horizon-cache:*`）均持久化至本机 SQLite `kv`（实盘宏观签名 `fred_sig` 采用观测内容摘要而非抓取时间戳 `fetched_at`）；设置页「清理缓存」与 `Clean-SignalDesk.cmd` 一并彻底清理，且总占用超过 `512 MB` 时主动提示清理。
 2. **多起点、多时间尺度回测矩阵（`run_horizon_matrix` / `run_python_horizon_matrix`）**：
    - 同时支持内置策略与自由 Python 脚本；一次固定同一套策略与参数（切换评价期限 `3/6/12/24/36/60/120` 个月或完整样本绝不重选参），支持逐月滚动（`rolling`）与首月锚定不重叠（`disjoint`）；
    - 每格以该月首个交易日收盘为首次决策点、次日开盘执行（同标的/同池基准次日开盘买入），仅使用窗口前历史预热指标，绝不继承前序持仓、成本、峰值或待执行指令，期末按收盘净值结算；

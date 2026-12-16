@@ -44,6 +44,11 @@ export type WatchlistSync = {
   error: string;
   unsupported_count: number;
   unsupported: string[];
+  backtest_cache_warning?: {
+    total_mb: number;
+    threshold_mb: number;
+    over_limit: boolean;
+  };
 };
 export type InstrumentInfo = {
   asset_type:
@@ -794,6 +799,11 @@ export type Dashboard = {
     sell_rated?: number;
   };
   unsupported: string[];
+  backtest_cache_warning?: {
+    total_mb: number;
+    threshold_mb: number;
+    over_limit: boolean;
+  };
 };
 export type ChartRow = Record<string, number | string | boolean | null> & {
   timestamp: string;
@@ -1540,6 +1550,8 @@ export type BacktestCacheStats = {
   total_symbols: number;
   total_bytes_estimate: number;
   total_mb_estimate: number;
+  warn_threshold_mb?: number;
+  over_limit?: boolean;
 };
 
 export type HistoryGovernanceStatus = {

@@ -36,6 +36,7 @@
 | `GET /api/backtest/workbench` | 读取工作台最新状态（配置、回测、多起点、PK、因子体检、实验账本） |
 | `POST /api/backtest/workbench/action` | **核心动作 URL**：执行 13 类工作台操控并经 WebSocket 实时同步到浏览器 |
 | `GET /api/backtest/scripts` | 列出本地 `strategies/*.py` 脚本文件、声明的 `UNIVERSE/CONFIG` 与示范模板 |
+| `POST /api/backtest/scripts/cached-lookup` | 零网络、零沙箱探测当前脚本与参数是否命中本地历史持久化仿真缓存 |
 | `GET / POST / DELETE /api/backtest/scripts/{filename}` | 读取、保存（`POST /api/backtest/scripts`）或删除本地 `.py` 脚本 |
 | `POST /api/backtest/run-python` | 在三层隔离沙箱运行本地 `.py` 或内联脚本（未传字段自动按「脚本 `CONFIG` > 系统默认 `$5,000 / longbridge / lot`」解析） |
 | `POST /api/backtest/check-causality` | 对 Python 脚本执行尾部截断零未来函数体检 |

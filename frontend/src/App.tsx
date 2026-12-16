@@ -688,6 +688,7 @@ export default function App() {
   const selectedRef = useRef<string>(selected);
   const viewReportedAtRef = useRef<Record<string, number>>({});
   const lastWorkbenchRevRef = useRef<number | null>(null);
+  const cacheWarnedOverLimitRef = useRef(false);
 
   useEffect(() => {
     selectedRef.current = selected;
@@ -859,6 +860,23 @@ export default function App() {
       notify(`${meta.last_actor || "Agent"}：${meta.last_summary}`);
     }
   }, [data?.workbench_meta, notify, switchWorkspaceView]);
+
+  // 回测日线与持久化仿真缓存超过 512 MB 时，向本机用户发起一次去重清理提醒
+  useEffect(() => {
+    if (lanView) return;
+    const warn = data?.backtest_cache_warning;
+    if (!warn) return;
+    if (warn.over_limit) {
+      if (!cacheWarnedOverLimitRef.current) {
+        cacheWarnedOverLimitRef.current = true;
+        notify(
+          `回测与仿真缓存已占用 ${warn.total_mb.toFixed(1)} MB（超过 ${warn.threshold_mb} MB），可在「设置 → 历史与额度」一键清理`,
+        );
+      }
+    } else {
+      cacheWarnedOverLimitRef.current = false;
+    }
+  }, [data?.backtest_cache_warning, lanView, notify]);
 
   useEffect(() => {
     if (

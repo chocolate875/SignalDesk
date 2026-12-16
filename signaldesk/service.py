@@ -111,6 +111,7 @@ QUOTE_RETRY_INTERVAL = 5 * 60
 HISTORY_RETRY_INTERVAL = 5 * 60
 VALUATION_MAX_AGE = timedelta(days=3)
 SYNC_INTERVAL = 15
+BACKTEST_CACHE_WARN_MB = 512.0
 
 
 class Monitor:
@@ -147,6 +148,7 @@ class Monitor:
         self.horizon_result_cache: dict[str, dict] = {}
         self.backtest_result_cache: dict[str, dict] = {}
         self.python_result_cache: dict[str, dict] = {}
+        self._cache_warn_cache: tuple[float, dict] | None = None
         self._script_worker_sem: asyncio.Semaphore | None = None
         self.workbench_revision = 0
         self.workbench_state: dict[str, object] = self._initial_workbench_state()
@@ -1487,6 +1489,7 @@ class Monitor:
             },
             "unsupported": self.unsupported if self.settings.mode == "live" else [],
             "workbench_meta": self.workbench_meta(),
+            "backtest_cache_warning": self.backtest_cache_warning_summary(),
         }
 
     async def snapshot(self) -> dict:
@@ -3079,6 +3082,7 @@ class Monitor:
                 "prepared": len(self.horizon_prepared_cache),
             }
         total_bytes = live_stat["bytes_estimate"] + demo_stat["bytes_estimate"] + sim_stat["bytes_estimate"]
+        total_mb = round(total_bytes / (1024 * 1024), 2)
         return {
             "live": live_stat,
             "demo": demo_stat,
@@ -3086,8 +3090,31 @@ class Monitor:
             "total_rows": live_stat["rows"] + demo_stat["rows"],
             "total_symbols": live_stat["symbols"] + demo_stat["symbols"],
             "total_bytes_estimate": total_bytes,
-            "total_mb_estimate": round(total_bytes / (1024 * 1024), 2),
+            "total_mb_estimate": total_mb,
+            "warn_threshold_mb": BACKTEST_CACHE_WARN_MB,
+            "over_limit": total_mb >= BACKTEST_CACHE_WARN_MB,
         }
+
+    def backtest_cache_warning_summary(self, *, force: bool = False) -> dict:
+        """返回回测与持久化仿真缓存占用是否超过 512 MB 阈值（20 秒轻量缓存）。"""
+        now_mono = time.monotonic()
+        with self.frame_lock:
+            cached = self._cache_warn_cache
+            if not force and cached is not None and (now_mono - cached[0]) < 20.0:
+                return dict(cached[1])
+        live_stat = self.store.bar_source_stats("backtest-live")
+        demo_stat = self.store.bar_source_stats("backtest-demo")
+        sim_stat = self.store.sim_cache_stats()
+        total_bytes = live_stat["bytes_estimate"] + demo_stat["bytes_estimate"] + sim_stat["bytes_estimate"]
+        total_mb = round(total_bytes / (1024 * 1024), 2)
+        summary = {
+            "total_mb": total_mb,
+            "threshold_mb": BACKTEST_CACHE_WARN_MB,
+            "over_limit": total_mb >= BACKTEST_CACHE_WARN_MB,
+        }
+        with self.frame_lock:
+            self._cache_warn_cache = (now_mono, summary)
+        return dict(summary)
 
     def clear_backtest_cache(self) -> dict:
         """清空回测临时 K 线缓存、持久化仿真结果快照及全部内存回测缓存，保留自选持仓与实验账本元数据。"""
@@ -3100,6 +3127,7 @@ class Monitor:
             self.horizon_result_cache.clear()
             self.backtest_result_cache.clear()
             self.python_result_cache.clear()
+            self._cache_warn_cache = None
         return {
             "ok": True,
             "deleted_rows": r_live["deleted_rows"] + r_demo["deleted_rows"],
@@ -3374,11 +3402,7 @@ class Monitor:
                 "req": resolved.model_dump(),
                 "sym_sigs": sym_sigs,
                 "bm_sigs": bm_sigs,
-                "fred_sig": (
-                    f"demo:{utcnow().strftime('%Y-%m-%d')}"
-                    if mode == "demo"
-                    else ((fred_bundle or {}).get("fetched_at") if fred_bundle else None)
-                ),
+                "fred_sig": self._fred_content_signature(fred_bundle, mode=mode),
                 "lot_sizes": {s: lot_sizes.get(s) for s in sorted(frames_by_symbol)},
             },
             sort_keys=True,
@@ -3387,6 +3411,15 @@ class Monitor:
         bt_cache_key = hashlib.sha256(bt_key_payload.encode("utf-8")).hexdigest()
         with self.frame_lock:
             cached_bt = self.backtest_result_cache.get(bt_cache_key)
+        if cached_bt is None:
+            cached_bt = self.store.get_sim_cache("bt-sim-cache:", bt_cache_key)
+            if isinstance(cached_bt, dict) and cached_bt.get("available"):
+                with self.frame_lock:
+                    if len(self.backtest_result_cache) >= 32:
+                        self.backtest_result_cache.pop(next(iter(self.backtest_result_cache)))
+                    self.backtest_result_cache[bt_cache_key] = copy.deepcopy(cached_bt)
+            else:
+                cached_bt = None
         if cached_bt is not None:
             _emit(100, "已完成", "命中相同仿真缓存，已直接读取结果")
             return {**copy.deepcopy(cached_bt), "cached_hit": True}
@@ -3411,6 +3444,17 @@ class Monitor:
                 if len(self.backtest_result_cache) >= 32:
                     self.backtest_result_cache.pop(next(iter(self.backtest_result_cache)))
                 self.backtest_result_cache[bt_cache_key] = copy.deepcopy(result)
+                self._cache_warn_cache = None
+            try:
+                self.store.put_sim_cache(
+                    "bt-sim-cache:",
+                    "bt-sim-cache-index",
+                    bt_cache_key,
+                    result,
+                    max_entries=40,
+                )
+            except Exception:
+                pass
         _emit(100, "已完成", "策略回测完成")
         return result
 
@@ -3448,6 +3492,26 @@ class Monitor:
                 result["reason"] = "；".join(f"{sym}：{msg}" for sym, msg in missing_reasons.items())
         _emit(100, "已完成", "多方案 PK 完成")
         return result
+
+    @staticmethod
+    def _fred_content_signature(fred_bundle: dict | None, *, mode: str) -> str | None:
+        """构造严格基于 FRED 宏观观测点内容（而非易变 fetched_at）的确定性指纹。"""
+        if mode == "demo":
+            return f"demo:{utcnow().strftime('%Y-%m-%d')}"
+        if not isinstance(fred_bundle, dict):
+            return None
+        series = fred_bundle.get("series") or {}
+        if not isinstance(series, dict) or not series:
+            return "empty"
+        digest_items = []
+        for sid in sorted(series.keys()):
+            pts = series.get(sid) or []
+            if isinstance(pts, list) and pts:
+                digest_items.append([str(sid), len(pts), pts[-1]])
+            else:
+                digest_items.append([str(sid), 0, None])
+        raw = json.dumps(digest_items, sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     @staticmethod
     def _frame_fingerprint(frame) -> tuple:
@@ -3554,11 +3618,7 @@ class Monitor:
                     },
                     "sym_sigs": {s: self._frame_fingerprint(frames_by_symbol_py.get(s)) for s in sorted(frames_by_symbol_py)},
                     "bm_sigs": {s: self._frame_fingerprint(bm_py.get(s)) for s in sorted(bm_py)},
-                    "fred_sig": (
-                        f"demo:{utcnow().strftime('%Y-%m-%d')}"
-                        if mode == "demo"
-                        else ((fred_py or {}).get("fetched_at") if fred_py else None)
-                    ),
+                    "fred_sig": self._fred_content_signature(fred_py, mode=mode),
                     "lot_sizes": {s: lot_sizes_py.get(s) for s in sorted(frames_by_symbol_py)},
                 },
                 sort_keys=True,
@@ -3567,6 +3627,15 @@ class Monitor:
             hm_py_cache_key = hashlib.sha256(hm_py_key_payload.encode("utf-8")).hexdigest()
             with self.frame_lock:
                 cached_py_hm = self.horizon_result_cache.get(hm_py_cache_key)
+            if cached_py_hm is None:
+                cached_py_hm = self.store.get_sim_cache("horizon-cache:", hm_py_cache_key)
+                if isinstance(cached_py_hm, dict) and cached_py_hm.get("available"):
+                    with self.frame_lock:
+                        if len(self.horizon_result_cache) >= 24:
+                            self.horizon_result_cache.pop(next(iter(self.horizon_result_cache)))
+                        self.horizon_result_cache[hm_py_cache_key] = copy.deepcopy(cached_py_hm)
+                else:
+                    cached_py_hm = None
             if cached_py_hm is not None:
                 _emit(100, "已完成", "命中相同多起点缓存，已直接读取结果")
                 return {**copy.deepcopy(cached_py_hm), "cached": True}
@@ -3614,6 +3683,17 @@ class Monitor:
                     if len(self.horizon_result_cache) >= 24:
                         self.horizon_result_cache.pop(next(iter(self.horizon_result_cache)))
                     self.horizon_result_cache[hm_py_cache_key] = copy.deepcopy(res_py)
+                    self._cache_warn_cache = None
+                try:
+                    self.store.put_sim_cache(
+                        "horizon-cache:",
+                        "horizon-cache-index",
+                        hm_py_cache_key,
+                        res_py,
+                        max_entries=30,
+                    )
+                except Exception:
+                    pass
             _emit(100, "已完成", "脚本多起点矩阵完成")
             return res_py
         if not req.symbols and req.portfolio_id:
@@ -3681,11 +3761,7 @@ class Monitor:
         # 构造严格因果缓存键（覆盖标的、复权数据版本、规则与参数版本、脚本、起点、期限与成本）
         spy_sig = self._frame_fingerprint(benchmark_frames.get("SPY.US"))
         sym_sigs = {sym: self._frame_fingerprint(frames_by_symbol.get(sym)) for sym in symbols}
-        fred_sig = (
-            (f"demo:{utcnow().strftime('%Y-%m-%d')}" if mode == "demo" else (fred_bundle or {}).get("fetched_at"))
-            if need_macro
-            else None
-        )
+        fred_sig = self._fred_content_signature(fred_bundle, mode=mode) if need_macro else None
         key_payload = json.dumps(
             {
                 "v": BACKTEST_VERSION,
@@ -3722,8 +3798,18 @@ class Monitor:
         cache_key = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()
         with self.frame_lock:
             cached = self.horizon_result_cache.get(cache_key)
+        if cached is None:
+            cached = self.store.get_sim_cache("horizon-cache:", cache_key)
+            if isinstance(cached, dict) and cached.get("available"):
+                with self.frame_lock:
+                    if len(self.horizon_result_cache) >= 32:
+                        self.horizon_result_cache.pop(next(iter(self.horizon_result_cache)))
+                    self.horizon_result_cache[cache_key] = copy.deepcopy(cached)
+            else:
+                cached = None
         if cached is not None:
-            return {**cached, "cached": True}
+            _emit(100, "已完成", "命中相同多起点缓存，已直接读取结果")
+            return {**copy.deepcopy(cached), "cached": True}
 
         # 复用单标的因果预计算（切换 3/6/12/24/36/60/120 月与滚动/不重叠不重算波浪与学术因子）
         prepared_override: dict[str, object] = {}
@@ -3781,7 +3867,18 @@ class Monitor:
             with self.frame_lock:
                 if len(self.horizon_result_cache) >= 32:
                     self.horizon_result_cache.pop(next(iter(self.horizon_result_cache)))
-                self.horizon_result_cache[cache_key] = result
+                self.horizon_result_cache[cache_key] = copy.deepcopy(result)
+                self._cache_warn_cache = None
+            try:
+                self.store.put_sim_cache(
+                    "horizon-cache:",
+                    "horizon-cache-index",
+                    cache_key,
+                    result,
+                    max_entries=30,
+                )
+            except Exception:
+                pass
         _emit(100, "已完成", "多起点矩阵计算完成")
         return result
 
@@ -3918,6 +4015,8 @@ class Monitor:
         script_code: str | None,
         symbols: list[str],
         capital_config: dict,
+        requested_start_date: str | None = None,
+        requested_end_date: str | None = None,
     ) -> dict:
         from uuid import uuid4
 
@@ -3981,6 +4080,8 @@ class Monitor:
             "overfit_warning": overfit_warning,
             "start_date": result.get("start_date"),
             "end_date": result.get("end_date"),
+            "requested_start_date": requested_start_date,
+            "requested_end_date": requested_end_date,
             "trading_days": int(result.get("trading_days") or 0),
             "capital_config": capital_config,
             "causality_check": causality,
@@ -4005,9 +4106,226 @@ class Monitor:
             snap = {k: v for k, v in result.items() if k != "experiment"}
             snap["experiment_id"] = exp_id
             self.store.save_experiment_result(exp_id, snap)
+            with self.frame_lock:
+                self._cache_warn_cache = None
         except Exception:
             pass
         return record
+
+    def _peek_cached_backtest_frame(self, symbol: str, *, mode: str):
+        """零网络读取已缓存的回测日线 DataFrame（仅检查内存与 SQLite 本地分区）。"""
+        sym = normalize_symbol(symbol)
+        venue = market_for(sym)
+        now = utcnow()
+        with self.frame_lock:
+            mem = self.frames.get((mode, sym, "day"))
+            if mem is not None and len(mem) >= 60:
+                return mem
+            bm = self.macro_frames.get((mode, sym))
+            if bm is not None and len(bm) >= 60:
+                return bm
+        bt_source = "backtest-live" if mode == "live" else "backtest-demo"
+        for src in (mode, f"macro-{mode}", bt_source):
+            bars = self.store.bars(src, sym, "day", count=2000)
+            if len(bars) >= 60:
+                return enrich(bars, "day", now, self.settings.rules, venue)
+        return None
+
+    def _build_python_sim_cache_key(
+        self,
+        *,
+        mode: str,
+        ast_info: dict,
+        symbols: list[str],
+        req: PythonStrategyRunRequest,
+        eff_cfg: dict,
+        eff_sources: dict,
+        frames_by_symbol: dict,
+        benchmark_frames: dict,
+        fred_bundle: dict | None,
+        lot_sizes: dict[str, int],
+    ) -> str | None:
+        if ast_info.get("declared_config_errors"):
+            return None
+        py_key_payload = json.dumps(
+            {
+                "v": BACKTEST_VERSION,
+                "mode": mode,
+                "code_hash": ast_info.get("code_hash") or "",
+                "symbols": symbols,
+                "start_date": req.start_date,
+                "end_date": req.end_date,
+                "effective_config": eff_cfg,
+                "config_sources": eff_sources,
+                "check_causality": bool(req.check_causality),
+                "sym_sigs": {s: self._frame_fingerprint(frames_by_symbol.get(s)) for s in sorted(frames_by_symbol)},
+                "bm_sigs": {s: self._frame_fingerprint(benchmark_frames.get(s)) for s in sorted(benchmark_frames)},
+                "fred_sig": self._fred_content_signature(fred_bundle, mode=mode),
+                "lot_sizes": {s: lot_sizes.get(s) for s in sorted(frames_by_symbol)},
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        return hashlib.sha256(py_key_payload.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _effective_config_matches_experiment(eff_cfg: dict, cap_cfg: dict | None) -> bool:
+        if not isinstance(cap_cfg, dict):
+            return False
+        for k in (
+            "initial_capital",
+            "fee_model",
+            "share_rounding",
+            "slippage_mode",
+            "benchmark",
+            "use_dtb3_rf",
+            "cash_interest",
+        ):
+            v1 = eff_cfg.get(k)
+            v2 = cap_cfg.get(k)
+            if isinstance(v1, bool) or isinstance(v2, bool):
+                if bool(v1) != bool(v2):
+                    return False
+            elif isinstance(v1, (int, float)) or isinstance(v2, (int, float)):
+                try:
+                    if abs(float(v1 or 0) - float(v2 or 0)) > 1e-6:
+                        return False
+                except (TypeError, ValueError):
+                    return False
+            elif str(v1 or "") != str(v2 or ""):
+                return False
+        if eff_cfg.get("fee_model") == "fixed_bps":
+            if abs(float(eff_cfg.get("cost_bps") or 0) - float(cap_cfg.get("cost_bps") or 0)) > 1e-6:
+                return False
+        if eff_cfg.get("slippage_mode") == "fixed_bps":
+            if abs(float(eff_cfg.get("slippage_bps") or 0) - float(cap_cfg.get("slippage_bps") or 0)) > 1e-6:
+                return False
+        return True
+
+    def lookup_python_script_cached_result(self, req: PythonStrategyRunRequest) -> dict:
+        """零网络/零沙箱查找当前脚本是否已有匹配的历史持久化仿真快照（切脚本或刷新页面时自动回显）。"""
+        mode = self.settings.mode
+        s_root = self.strategies_directory()
+        try:
+            code, _, _ = resolve_script_source(
+                self.store.directory,
+                script_file=req.script_file,
+                script_code=req.script_code,
+                strategies_root=s_root,
+            )
+            ast_info = validate_python_script_ast(code)
+        except Exception:
+            return {"found": False}
+
+        eff_req, eff_cfg_preview, eff_sources_preview = resolve_script_config_with_sources(
+            req, ast_info.get("declared_config") or {}
+        )
+        raw_syms = [normalize_symbol(s) for s in (req.symbols or ast_info.get("declared_universe") or [])]
+        symbols = list(dict.fromkeys(s for s in raw_syms if s))[:30]
+        if not symbols:
+            return {"found": False}
+
+        frames_by_symbol: dict[str, object] = {}
+        for sym in symbols:
+            fr = self._peek_cached_backtest_frame(sym, mode=mode)
+            if fr is not None:
+                frames_by_symbol[sym] = fr
+
+        benchmark_frames: dict[str, object] = {}
+        with self.frame_lock:
+            for bm_sym, bm_df in self.macro_frames.items():
+                if bm_sym[0] == mode and bm_df is not None and not bm_df.empty:
+                    benchmark_frames[bm_sym[1]] = bm_df
+        for bm_sym in {
+            "SPY.US",
+            "QQQ.US" if eff_req.benchmark == "QQQ.US" else "SPY.US",
+            "IEF.US" if eff_req.benchmark == "60_40" else "SPY.US",
+        }:
+            if bm_sym not in benchmark_frames:
+                bm_df = self._peek_cached_backtest_frame(bm_sym, mode=mode)
+                if bm_df is not None:
+                    benchmark_frames[bm_sym] = bm_df
+
+        fred_bundle = demo_fred_bundle(utcnow()) if mode == "demo" else self.store.get("macro-fred:live")
+        lot_sizes = self._lot_sizes_lookup()
+        py_sim_key = self._build_python_sim_cache_key(
+            mode=mode,
+            ast_info=ast_info,
+            symbols=symbols,
+            req=req,
+            eff_cfg=eff_cfg_preview,
+            eff_sources=eff_sources_preview,
+            frames_by_symbol=frames_by_symbol,
+            benchmark_frames=benchmark_frames,
+            fred_bundle=fred_bundle,
+            lot_sizes=lot_sizes,
+        )
+
+        # 1) 精确缓存命中（代码、参数、起止日与底层行情指纹完全一致）
+        if py_sim_key:
+            cached_py: dict | None = None
+            with self.frame_lock:
+                cached_py = self.python_result_cache.get(py_sim_key)
+            if cached_py is None:
+                persisted_map = self.store.get("python-sim-cache-index") or {}
+                if isinstance(persisted_map, dict):
+                    mapped_exp_id = persisted_map.get(py_sim_key)
+                    if isinstance(mapped_exp_id, str) and mapped_exp_id:
+                        snap_disk = self.store.get_experiment_result(mapped_exp_id)
+                        exp_meta = self.store.get_experiment(mapped_exp_id)
+                        if isinstance(snap_disk, dict) and snap_disk.get("available"):
+                            cached_py = copy.deepcopy(snap_disk)
+                            if exp_meta:
+                                cached_py["experiment"] = {
+                                    k: v for k, v in exp_meta.items() if k not in {"equity_curve", "script_code"}
+                                }
+            if isinstance(cached_py, dict) and cached_py.get("available"):
+                out = copy.deepcopy(cached_py)
+                out["cached_hit"] = True
+                return {
+                    "found": True,
+                    "match_kind": "exact",
+                    "matched_start_date": out.get("start_date"),
+                    "matched_end_date": out.get("end_date"),
+                    "requested_start_date": req.start_date,
+                    "requested_end_date": req.end_date,
+                    "result": out,
+                }
+
+        # 2) 同源码 + 同配置最新实验快照回退（例如跨零点导致「近2年」滚动了一天或行情感知更新）
+        code_hash = str(ast_info.get("code_hash") or "")
+        if code_hash:
+            for exp in self.store.list_experiments(limit=80):
+                if exp.get("mode") != "python_script":
+                    continue
+                if str(exp.get("script_hash") or "") != code_hash:
+                    continue
+                if not self._effective_config_matches_experiment(eff_cfg_preview, exp.get("capital_config")):
+                    continue
+                snap = self.store.get_experiment_result(str(exp["id"]))
+                if not isinstance(snap, dict) or not snap.get("available"):
+                    continue
+                exp_req_start = str(exp.get("requested_start_date") or exp.get("start_date") or "")
+                exp_req_end = str(exp.get("requested_end_date") or exp.get("end_date") or "")
+                cur_req_start = str(req.start_date or "")
+                cur_req_end = str(req.end_date or "")
+                date_diff = (cur_req_start != exp_req_start) or (cur_req_end != exp_req_end)
+                out = copy.deepcopy(snap)
+                out["cached_hit"] = True
+                out["experiment"] = {k: v for k, v in exp.items() if k not in {"equity_curve", "script_code"}}
+                return {
+                    "found": True,
+                    "match_kind": "date_diff" if date_diff else "stale_bars",
+                    "matched_start_date": exp.get("start_date"),
+                    "matched_end_date": exp.get("end_date"),
+                    "matched_requested_start_date": exp_req_start or None,
+                    "matched_requested_end_date": exp_req_end or None,
+                    "requested_start_date": req.start_date,
+                    "requested_end_date": req.end_date,
+                    "result": out,
+                }
+
+        return {"found": False}
 
     async def run_python_strategy_job(
         self,
@@ -4070,32 +4388,19 @@ class Monitor:
         lot_sizes = self._lot_sizes_lookup()
 
         # 相同脚本 + 相同生效参数 + 相同时间区间 + 相同底层行情：直接命中仿真缓存，免重复跑沙箱与因果体检
-        py_sim_key: str | None = None
-        if not (ast_info.get("declared_config_errors") or []):
-            py_key_payload = json.dumps(
-                {
-                    "v": BACKTEST_VERSION,
-                    "mode": mode,
-                    "code_hash": ast_info.get("code_hash") or "",
-                    "symbols": symbols,
-                    "start_date": req.start_date,
-                    "end_date": req.end_date,
-                    "effective_config": eff_cfg_preview,
-                    "config_sources": eff_sources_preview,
-                    "check_causality": bool(req.check_causality),
-                    "sym_sigs": {s: self._frame_fingerprint(frames_by_symbol.get(s)) for s in sorted(frames_by_symbol)},
-                    "bm_sigs": {s: self._frame_fingerprint(benchmark_frames.get(s)) for s in sorted(benchmark_frames)},
-                    "fred_sig": (
-                        f"demo:{utcnow().strftime('%Y-%m-%d')}"
-                        if mode == "demo"
-                        else ((fred_bundle or {}).get("fetched_at") if fred_bundle else None)
-                    ),
-                    "lot_sizes": {s: lot_sizes.get(s) for s in sorted(frames_by_symbol)},
-                },
-                sort_keys=True,
-                ensure_ascii=False,
-            )
-            py_sim_key = hashlib.sha256(py_key_payload.encode("utf-8")).hexdigest()
+        py_sim_key = self._build_python_sim_cache_key(
+            mode=mode,
+            ast_info=ast_info,
+            symbols=symbols,
+            req=req,
+            eff_cfg=eff_cfg_preview,
+            eff_sources=eff_sources_preview,
+            frames_by_symbol=frames_by_symbol,
+            benchmark_frames=benchmark_frames,
+            fred_bundle=fred_bundle,
+            lot_sizes=lot_sizes,
+        )
+        if py_sim_key:
             cached_py: dict | None = None
             with self.frame_lock:
                 cached_py = self.python_result_cache.get(py_sim_key)
@@ -4112,6 +4417,10 @@ class Monitor:
                                 cached_py["experiment"] = {
                                     k: v for k, v in exp_meta.items() if k not in {"equity_curve", "script_code"}
                                 }
+                            with self.frame_lock:
+                                if len(self.python_result_cache) >= 32:
+                                    self.python_result_cache.pop(next(iter(self.python_result_cache)))
+                                self.python_result_cache[py_sim_key] = copy.deepcopy(cached_py)
             if cached_py is not None:
                 _emit(100, "已完成", "命中相同仿真缓存，已直接读取结果")
                 out_cached = copy.deepcopy(cached_py)
@@ -4159,6 +4468,8 @@ class Monitor:
                 script_code=code,
                 symbols=symbols,
                 capital_config=eff_cfg_save,
+                requested_start_date=req.start_date,
+                requested_end_date=req.end_date,
             )
             result["experiment"] = {k: v for k, v in exp.items() if k not in {"equity_curve", "script_code"}}
             if py_sim_key:

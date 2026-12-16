@@ -760,4 +760,119 @@ def test_docs_agent_workbench_api_examples_execute_against_live_app(tmp_path, mo
         assert h1["available"] is True
         assert h1["rows"][0]["symbol"] == "PORTFOLIO"
         assert h1["rows"][0]["is_portfolio"] is True
-   
+        assert h1["portfolio_summary"]["comparable_count"] > 0
+        assert len(h1["rows"]) == 3  # PORTFOLIO + NVDA + AAPL
+
+        h2 = admin_client.post("/api/backtest/horizons", json=hm_body).json()
+        assert h2["available"] is True and h2.get("cached") is True
+
+        # 阶段 7.6：清空仅内存缓存模拟重启服务，内置单次与多起点仍应直接从 SQLite 持久化缓存命中
+        monitor = app.state.monitor
+        monitor.backtest_result_cache.clear()
+        monitor.horizon_result_cache.clear()
+        b_disk = admin_client.post("/api/backtest", json=bt_body).json()
+        assert b_disk["available"] is True and b_disk.get("cached_hit") is True
+        assert b_disk["headline"]["total_return_pct"] == b1["headline"]["total_return_pct"]
+
+        h_disk = admin_client.post("/api/backtest/horizons", json=hm_body).json()
+        assert h_disk["available"] is True and h_disk.get("cached") is True
+
+        # Python 脚本多起点同样具备 SQLite 持久化缓存（清内存后仍直接命中）
+        py_hm_body = {
+            "script_code": py_body["script_code"],
+            "horizon_months": 12,
+            "window_mode": "disjoint",
+        }
+        ph1 = admin_client.post("/api/backtest/horizons", json=py_hm_body).json()
+        assert ph1["available"] is True
+        monitor.horizon_result_cache.clear()
+        ph2 = admin_client.post("/api/backtest/horizons", json=py_hm_body).json()
+        assert ph2["available"] is True and ph2.get("cached") is True
+
+        # 自动查回历史相同脚本仿真缓存（exact + date_diff + 无关代码未命中）
+        r_save_for_lookup = admin_client.post("/api/backtest/run-python", json=py_body).json()
+        assert r_save_for_lookup["available"] is True
+        monitor.python_result_cache.clear()
+        lk_exact = admin_client.post("/api/backtest/scripts/cached-lookup", json=py_body).json()
+        assert lk_exact["found"] is True
+        assert lk_exact["match_kind"] == "exact"
+        assert lk_exact["result"]["cached_hit"] is True
+
+        lk_date_diff = admin_client.post(
+            "/api/backtest/scripts/cached-lookup",
+            json={**py_body, "start_date": "2025-01-03", "end_date": "2026-07-01"},
+        ).json()
+        assert lk_date_diff["found"] is True
+        assert lk_date_diff["match_kind"] == "date_diff"
+
+        lk_miss = admin_client.post(
+            "/api/backtest/scripts/cached-lookup",
+            json={**py_body, "script_code": 'UNIVERSE = ["NVDA.US"]\ndef on_bar(ctx):\n    return {"NVDA.US": 0.25}\n'},
+        ).json()
+        assert lk_miss["found"] is False
+
+        # 实盘 fred_sig 基于观测内容而非 fetched_at 时间戳
+        sig1 = monitor._fred_content_signature(
+            {"fetched_at": "2026-12-16T08:00:00Z", "series": {"DTB3": [["2026-12-15", 4.1]]}},
+            mode="live",
+        )
+        sig2 = monitor._fred_content_signature(
+            {"fetched_at": "2026-12-17T08:00:00Z", "series": {"DTB3": [["2026-12-15", 4.1]]}},
+            mode="live",
+        )
+        sig3 = monitor._fred_content_signature(
+            {"fetched_at": "2026-12-17T08:00:00Z", "series": {"DTB3": [["2026-12-15", 4.2]]}},
+            mode="live",
+        )
+        assert sig1 == sig2 and sig1 != sig3
+
+        # 清理回测缓存同时清空内存缓存与全部 SQLite 仿真快照（脚本 / 内置 / 多起点）
+        stats_before = admin_client.get("/api/cache/backtest").json()
+        assert stats_before["warn_threshold_mb"] == 512.0
+        assert stats_before["over_limit"] is False
+        assert stats_before["sim_cache"]["snapshots"] >= 3
+
+        clr = admin_client.post("/api/cache/backtest/clear").json()
+        assert clr["ok"] is True
+        assert clr["stats"]["sim_cache"]["snapshots"] == 0
+        assert clr["stats"]["sim_cache"]["kv_rows"] == 0
+        b3 = admin_client.post("/api/backtest", json=bt_body).json()
+        assert b3["available"] is True and not b3.get("cached_hit")
+
+
+def test_backtest_cache_512mb_warning_and_cleanup_script(tmp_path, monkeypatch):
+    from signaldesk.cleanup import clean_data
+    from signaldesk.service import Monitor
+    from signaldesk.storage import Store
+
+    store = Store(tmp_path)
+    monitor = Monitor(store)
+    store.put_sim_cache("bt-sim-cache:", "bt-sim-cache-index", "k1", {"available": True}, max_entries=10)
+    store.put_sim_cache("horizon-cache:", "horizon-cache-index", "h1", {"available": True}, max_entries=10)
+    store.save_experiment_result("exp-1", {"available": True})
+    store.set("python-sim-cache-index", {"p1": "exp-1"})
+
+    assert monitor.backtest_cache_stats()["sim_cache"]["snapshots"] == 3
+    monkeypatch.setattr(
+        store,
+        "bar_source_stats",
+        lambda src: {
+            "source": src,
+            "rows": 100,
+            "symbols": 1,
+            "bytes_estimate": 520 * 1024 * 1024 if src == "backtest-live" else 0,
+        },
+    )
+    warn = monitor.backtest_cache_warning_summary(force=True)
+    assert warn["over_limit"] is True
+    assert warn["total_mb"] >= 512.0
+    assert monitor.backtest_cache_stats()["over_limit"] is True
+
+    store.close()
+    msg = clean_data(tmp_path, cache_only=False, backtest_only=True)
+    assert "6 条仿真结果缓存" in msg  # 3 条快照 + 3 条索引
+    store2 = Store(tmp_path)
+    try:
+        assert store2.sim_cache_stats()["kv_rows"] == 0
+    finally:
+        store2.close()

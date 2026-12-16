@@ -15,6 +15,12 @@ DATABASE = "signaldesk.sqlite3"
 CACHE_MODE = "cache"
 BACKTEST_CACHE_MODE = "backtest-cache"
 FULL_MODE = "all"
+_DELETE_SIM_CACHE_SQL = (
+    "DELETE FROM kv WHERE key LIKE 'exp-result:%' "
+    "OR key LIKE 'bt-sim-cache:%' "
+    "OR key LIKE 'horizon-cache:%' "
+    "OR key IN ('python-sim-cache-index', 'bt-sim-cache-index', 'horizon-cache-index')"
+)
 DATABASE_FILES = (DATABASE, f"{DATABASE}-wal", f"{DATABASE}-shm", f"{DATABASE}-journal")
 CREDENTIAL_FILES = tuple(
     f"credentials/{service}.{suffix}"
@@ -60,9 +66,7 @@ def clean_data(directory: Path, *, cache_only: bool, backtest_only: bool = False
                 bar_count = db.execute(
                     "DELETE FROM bars WHERE source IN ('backtest-live-fwd-v3', 'backtest-demo')"
                 ).rowcount
-                sim_count = db.execute(
-                    "DELETE FROM kv WHERE key LIKE 'exp-result:%' OR key = 'python-sim-cache-index'"
-                ).rowcount
+                sim_count = db.execute(_DELETE_SIM_CACHE_SQL).rowcount
             return (
                 f"已清理 {bar_count:,} 条回测临时 K 线缓存与 {sim_count:,} 条仿真结果缓存，"
                 "自选持仓、设置与实验账本记录已保留。"
@@ -73,9 +77,7 @@ def clean_data(directory: Path, *, cache_only: bool, backtest_only: bool = False
                 return "没有找到本地数据库。"
             with closing(sqlite3.connect(f"{database.as_uri()}?mode=rw", uri=True)) as db, db:
                 bar_count = db.execute("DELETE FROM bars").rowcount
-                sim_count = db.execute(
-                    "DELETE FROM kv WHERE key LIKE 'exp-result:%' OR key = 'python-sim-cache-index'"
-                ).rowcount
+                sim_count = db.execute(_DELETE_SIM_CACHE_SQL).rowcount
             if sim_count:
                 return f"已清理 {bar_count:,} 条 K 线缓存与 {sim_count:,} 条仿真结果缓存。下次实盘同步会重新拉取。"
             return f"已清理 {bar_count:,} 条 K 线缓存。下次实盘同步会重新拉取。"
@@ -113,7 +115,10 @@ def main() -> None:
         cache_only = mode == CACHE_MODE
         backtest_only = mode == BACKTEST_CACHE_MODE
         if backtest_only:
-            print("将删除回测临时 K 线缓存（backtest-live-fwd-v3 / backtest-demo）及仿真结果快照缓存（exp-result:* / python-sim-cache-index）。自选、持仓和实验记录本身保留。")
+            print(
+                "将删除回测临时 K 线缓存（backtest-live-fwd-v3 / backtest-demo）及全部策略/脚本/多起点持久化仿真缓存。"
+                "自选、持仓和实验记录本身保留。"
+            )
         elif cache_only:
             print("将删除所有市场的本地 K 线缓存及仿真结果快照缓存。设定、持仓分类、自选和凭据会保留。")
         else:

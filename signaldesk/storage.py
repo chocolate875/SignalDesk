@@ -357,16 +357,57 @@ class Store:
         prefix_len = len("exp-result:")
         return {str(r[0])[prefix_len:] for r in rows}
 
+    def get_sim_cache(self, prefix: str, key: str) -> dict | None:
+        """读取 SQLite 中按前缀与哈希键持久化的回测/多起点仿真结果快照。"""
+        val = self.get(f"{prefix}{key}")
+        return val if isinstance(val, dict) else None
+
+    def put_sim_cache(
+        self,
+        prefix: str,
+        index_key: str,
+        key: str,
+        value: dict,
+        *,
+        max_entries: int = 40,
+    ) -> None:
+        """写入带 LRU 淘汰上限的持久化仿真缓存快照。"""
+        clean_cap = max(1, int(max_entries))
+        with self.lock, self.db:
+            row = self.db.execute("SELECT value FROM kv WHERE key=?", (index_key,)).fetchone()
+            idx_list: list[str] = []
+            if row:
+                try:
+                    loaded = json.loads(row[0])
+                    if isinstance(loaded, list):
+                        idx_list = [str(k) for k in loaded if isinstance(k, str)]
+                except Exception:
+                    idx_list = []
+            if key in idx_list:
+                idx_list = [k for k in idx_list if k != key]
+            idx_list.append(key)
+            while len(idx_list) > clean_cap:
+                old_k = idx_list.pop(0)
+                self.db.execute("DELETE FROM kv WHERE key=?", (f"{prefix}{old_k}",))
+            self._write_kv(f"{prefix}{key}", value)
+            self._write_kv(index_key, idx_list)
+
     def sim_cache_stats(self) -> dict:
-        """统计 SQLite 中持久化的仿真结果快照与缓存索引条目及占用估算。"""
+        """统计 SQLite 中持久化的全部仿真结果快照（脚本/内置/多起点）与缓存索引条目及占用估算。"""
         with self.lock:
             row = self.db.execute(
                 """SELECT COUNT(*), COALESCE(SUM(LENGTH(value)), 0)
                    FROM kv
-                   WHERE key LIKE 'exp-result:%' OR key = 'python-sim-cache-index'"""
+                   WHERE key LIKE 'exp-result:%'
+                      OR key LIKE 'bt-sim-cache:%'
+                      OR key LIKE 'horizon-cache:%'
+                      OR key IN ('python-sim-cache-index', 'bt-sim-cache-index', 'horizon-cache-index')"""
             ).fetchone()
             snap_row = self.db.execute(
-                "SELECT COUNT(*) FROM kv WHERE key LIKE 'exp-result:%'"
+                """SELECT COUNT(*) FROM kv
+                   WHERE key LIKE 'exp-result:%'
+                      OR key LIKE 'bt-sim-cache:%'
+                      OR key LIKE 'horizon-cache:%'"""
             ).fetchone()
         kv_rows = int(row[0] or 0) if row else 0
         bytes_est = int(row[1] or 0) if row else 0
@@ -379,13 +420,17 @@ class Store:
         }
 
     def clear_simulation_caches(self) -> dict:
-        """清理 SQLite 中持久化的仿真结果快照（exp-result:*）与同仿真索引，保留实验账本元数据。"""
+        """清理 SQLite 中持久化的全部仿真结果快照与同仿真索引，保留实验账本元数据与组合配置。"""
         with self.lock, self.db:
             snap_count = self.db.execute(
-                "DELETE FROM kv WHERE key LIKE 'exp-result:%'"
+                """DELETE FROM kv
+                   WHERE key LIKE 'exp-result:%'
+                      OR key LIKE 'bt-sim-cache:%'
+                      OR key LIKE 'horizon-cache:%'"""
             ).rowcount
             idx_count = self.db.execute(
-                "DELETE FROM kv WHERE key = 'python-sim-cache-index'"
+                """DELETE FROM kv
+                   WHERE key IN ('python-sim-cache-index', 'bt-sim-cache-index', 'horizon-cache-index')"""
             ).rowcount
         return {
             "deleted_snapshots": int(snap_count or 0),
