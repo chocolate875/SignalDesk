@@ -435,7 +435,11 @@ class TencentHistorySource:
 
     provider_id = "tencent"
     label = "腾讯证券前复权（免代理备源）"
-    KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+    KLINE_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
+    KLINE_URLS = (
+        "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get",
+        "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+    )
 
     def __init__(self, store: Store, *, min_interval: float = 1.5, timeout: float = 12.0):
         self.store = store
@@ -486,20 +490,21 @@ class TencentHistorySource:
         limit: int,
     ) -> dict[str, Any]:
         last_err: Exception | None = None
-        for attempt in range(2):
+        for url in self.KLINE_URLS:
             await self._throttle()
             try:
                 resp = await client.get(
-                    self.KLINE_URL,
+                    url,
                     params={"param": f"{tx_code},day,{start_str},{end_str},{limit},qfq"},
-                    headers={**_DEFAULT_HEADERS, "Referer": "https://gu.qq.com/"},
+                    headers=_DEFAULT_HEADERS,
                 )
                 resp.raise_for_status()
-                return resp.json()
+                payload = resp.json()
+                if isinstance(payload, dict) and payload.get("data") is not None:
+                    return payload
             except Exception as err:
                 last_err = err
-                if attempt == 0:
-                    await asyncio.sleep(0.8)
+                continue
         if last_err is not None:
             raise last_err
         return {}
