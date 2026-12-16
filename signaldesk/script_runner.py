@@ -6,11 +6,13 @@ import ast
 import hashlib
 import json
 import math
+import os
 import pickle
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -478,6 +480,30 @@ def _serialize_prepared_for_worker(
     return out
 
 
+_ACTIVE_WORKERS_LOCK = threading.Lock()
+_ACTIVE_WORKERS: set[subprocess.Popen] = set()
+
+
+def terminate_active_workers() -> int:
+    """服务退出时立即终止仍在运行的沙箱子进程，避免拖住托盘或进程退出。"""
+    with _ACTIVE_WORKERS_LOCK:
+        procs = list(_ACTIVE_WORKERS)
+    killed = 0
+    for proc in procs:
+        if proc.poll() is not None:
+            continue
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            killed += 1
+        except OSError:
+            pass
+    return killed
+
+
 def _invoke_worker_subprocess(
     payload: dict[str, Any],
     *,
@@ -495,22 +521,41 @@ def _invoke_worker_subprocess(
             pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
 
         cmd = [sys.executable, "-m", "signaldesk._script_worker", str(in_p), str(out_p)]
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "env": env,
+            "cwd": td,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                env=env,
-                cwd=td,
-            )
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "error": f"策略脚本执行超时（>{timeout_seconds:.0f}s），已被安全沙箱终止"}
+            proc = subprocess.Popen(cmd, **popen_kwargs)
         except OSError as exc:
             return {"ok": False, "error": f"启动沙箱子进程失败：{exc}"}
 
+        with _ACTIVE_WORKERS_LOCK:
+            _ACTIVE_WORKERS.add(proc)
+        try:
+            stdout_txt, stderr_txt = proc.communicate(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.communicate(timeout=2.0)
+            except Exception:
+                pass
+            return {"ok": False, "error": f"策略脚本执行超时（>{timeout_seconds:.0f}s），已被安全沙箱终止"}
+        finally:
+            with _ACTIVE_WORKERS_LOCK:
+                _ACTIVE_WORKERS.discard(proc)
+
         if not out_p.exists():
-            err_txt = (proc.stderr or proc.stdout or "").strip()[-400:]
+            err_txt = (stderr_txt or stdout_txt or "").strip()[-400:]
             return {"ok": False, "error": f"策略沙箱异常退出（code={proc.returncode}）：{err_txt}"}
         try:
             return json.loads(out_p.read_text(encoding="utf-8"))

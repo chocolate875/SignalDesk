@@ -86,6 +86,7 @@ from .script_runner import (
     run_python_horizon_matrix,
     run_python_strategy,
     save_local_script,
+    terminate_active_workers,
     validate_python_script_ast,
 )
 from .security import Vault, default_strategies_directory, resolve_strategies_directory
@@ -2841,6 +2842,7 @@ class Monitor:
             await asyncio.sleep(0 if not self.queue.empty() else 0.25)
 
     async def stop(self):
+        terminate_active_workers()
         for task in self.tasks:
             task.cancel()
         bg_tasks = list(self.script_job_tasks.values())
