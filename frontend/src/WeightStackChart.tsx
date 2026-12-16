@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as echarts from "echarts";
 import { Coins, Layers, LineChart } from "lucide-react";
 import type { CapitalSummary, WeightHistoryPoint } from "./types";
@@ -28,6 +28,12 @@ function fmtMoney(v: number | null | undefined): string {
   return v.toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 }
 
+function fmtShares(v: number | null | undefined): string {
+  if (v == null || !Number.isFinite(v)) return "0";
+  if (Math.abs(v - Math.round(v)) < 1e-4) return Math.round(v).toLocaleString("en-US");
+  return Number(v.toFixed(4)).toString();
+}
+
 export default function WeightStackChart({
   weightsHistory,
   plotSeries,
@@ -40,8 +46,19 @@ export default function WeightStackChart({
   const stackInst = useRef<echarts.ECharts | null>(null);
   const plotRef = useRef<HTMLDivElement | null>(null);
   const plotInst = useRef<echarts.ECharts | null>(null);
+  const [stackMode, setStackMode] = useState<"weights" | "shares">("weights");
 
   const hasWeights = Boolean(weightsHistory && weightsHistory.length >= 2);
+  const hasSharesData = useMemo(
+    () =>
+      Boolean(
+        weightsHistory?.some(
+          (p) => p.shares && Object.values(p.shares).some((v) => Number.isFinite(v) && v > 0),
+        ),
+      ),
+    [weightsHistory],
+  );
+  const effectiveStackMode = hasSharesData ? stackMode : "weights";
   const plotKeys = useMemo(
     () => Object.keys(plotSeries ?? {}).filter((k) => (plotSeries?.[k]?.length ?? 0) >= 2),
     [plotSeries],
@@ -60,11 +77,15 @@ export default function WeightStackChart({
     const gridCol = dark ? "rgba(148,163,184,0.12)" : "rgba(15,23,42,0.08)";
 
     const dates = weightsHistory.map((p) => p.date);
+    const pointByDate = new Map(weightsHistory.map((p) => [p.date, p]));
     // 按总权重占比排序，保留前 7 只标的 + 其余归入「其他标的」+ 现金
     const totals = new Map<string, number>();
     for (const p of weightsHistory) {
       for (const [sym, w] of Object.entries(p.weights || {})) {
         totals.set(sym, (totals.get(sym) ?? 0) + w);
+      }
+      for (const [sym, sh] of Object.entries(p.shares || {})) {
+        if (!totals.has(sym) && sh > 0) totals.set(sym, 0.001);
       }
     }
     const sortedSyms = Array.from(totals.entries())
@@ -73,43 +94,59 @@ export default function WeightStackChart({
     const topSyms = sortedSyms.slice(0, 7);
     const otherSyms = sortedSyms.slice(7);
 
-    const series: echarts.SeriesOption[] = topSyms.map((sym, idx) => ({
-      name: sym.replace(/\.US$/, ""),
-      type: "line",
-      stack: "alloc",
-      areaStyle: { opacity: 0.72 },
-      lineStyle: { width: 1 },
-      symbol: "none",
-      emphasis: { focus: "series" },
-      itemStyle: { color: PALETTE[idx % PALETTE.length] },
-      data: weightsHistory.map((p) => Number((p.weights?.[sym] ?? 0).toFixed(2))),
-    }));
+    const series: echarts.SeriesOption[] =
+      effectiveStackMode === "shares"
+        ? topSyms.map((sym, idx) => ({
+            name: sym.replace(/\.US$/, ""),
+            type: "line",
+            step: "end",
+            lineStyle: { width: 2 },
+            symbol: "none",
+            emphasis: { focus: "series" },
+            itemStyle: { color: PALETTE[idx % PALETTE.length] },
+            data: weightsHistory.map((p) => Number((p.shares?.[sym] ?? 0).toFixed(4))),
+          }))
+        : [
+            ...topSyms.map<echarts.SeriesOption>((sym, idx) => ({
+              name: sym.replace(/\.US$/, ""),
+              type: "line",
+              stack: "alloc",
+              areaStyle: { opacity: 0.72 },
+              lineStyle: { width: 1 },
+              symbol: "none",
+              emphasis: { focus: "series" },
+              itemStyle: { color: PALETTE[idx % PALETTE.length] },
+              data: weightsHistory.map((p) => Number((p.weights?.[sym] ?? 0).toFixed(2))),
+            })),
+            ...(otherSyms.length > 0
+              ? [
+                  {
+                    name: "其他标的",
+                    type: "line",
+                    stack: "alloc",
+                    areaStyle: { opacity: 0.6 },
+                    lineStyle: { width: 1 },
+                    symbol: "none",
+                    itemStyle: { color: "#64748b" },
+                    data: weightsHistory.map((p) =>
+                      Number(otherSyms.reduce((s, sym) => s + (p.weights?.[sym] ?? 0), 0).toFixed(2)),
+                    ),
+                  } as echarts.SeriesOption,
+                ]
+              : []),
+            {
+              name: "现金",
+              type: "line",
+              stack: "alloc",
+              areaStyle: { opacity: dark ? 0.25 : 0.35 },
+              lineStyle: { width: 1, type: "dashed" },
+              symbol: "none",
+              itemStyle: { color: dark ? "#475569" : "#cbd5e1" },
+              data: weightsHistory.map((p) => Number((p.cash_pct ?? 0).toFixed(2))),
+            },
+          ];
 
-    if (otherSyms.length > 0) {
-      series.push({
-        name: "其他标的",
-        type: "line",
-        stack: "alloc",
-        areaStyle: { opacity: 0.6 },
-        lineStyle: { width: 1 },
-        symbol: "none",
-        itemStyle: { color: "#64748b" },
-        data: weightsHistory.map((p) =>
-          Number(otherSyms.reduce((s, sym) => s + (p.weights?.[sym] ?? 0), 0).toFixed(2)),
-        ),
-      });
-    }
-
-    series.push({
-      name: "现金",
-      type: "line",
-      stack: "alloc",
-      areaStyle: { opacity: dark ? 0.25 : 0.35 },
-      lineStyle: { width: 1, type: "dashed" },
-      symbol: "none",
-      itemStyle: { color: dark ? "#475569" : "#cbd5e1" },
-      data: weightsHistory.map((p) => Number((p.cash_pct ?? 0).toFixed(2))),
-    });
+    const symByLabel = new Map(topSyms.map((s) => [s.replace(/\.US$/, ""), s]));
 
     chart.setOption(
       {
@@ -119,7 +156,44 @@ export default function WeightStackChart({
           backgroundColor: dark ? "#111720" : "#ffffff",
           borderColor: dark ? "#33455c" : "#e5e7eb",
           textStyle: { color: textCol, fontSize: 12 },
-          valueFormatter: (val: unknown) => `${Number(val).toFixed(1)}%`,
+          formatter: (params: unknown) => {
+            const list = Array.isArray(params) ? params : [];
+            if (!list.length) return "";
+            const d = String((list[0] as { axisValue?: string }).axisValue ?? "");
+            const pt = pointByDate.get(d);
+            const lines: string[] = [`<div style="font-weight:700;margin-bottom:4px">${d}</div>`];
+            for (const item of list as Array<{ seriesName: string; marker: string; value: number }>) {
+              const name = item.seriesName;
+              if (name === "现金") {
+                const cashAmt = pt?.cash != null ? ` (${fmtMoney(pt.cash)})` : "";
+                lines.push(
+                  `<div style="font-variant-numeric:tabular-nums">${item.marker}${name}：<b>${Number(item.value).toFixed(1)}%</b>${cashAmt}</div>`,
+                );
+                continue;
+              }
+              const fullSym = symByLabel.get(name);
+              const wVal = fullSym ? pt?.weights?.[fullSym] : undefined;
+              const shVal = fullSym ? pt?.shares?.[fullSym] : undefined;
+              if (effectiveStackMode === "shares") {
+                const wTxt = wVal != null && wVal > 0 ? `（占比 ${wVal.toFixed(1)}%）` : "";
+                lines.push(
+                  `<div style="font-variant-numeric:tabular-nums">${item.marker}${name}：<b>${fmtShares(item.value)} 股</b>${wTxt}</div>`,
+                );
+              } else {
+                const shTxt = shVal != null && shVal > 0 ? `（${fmtShares(shVal)} 股）` : "";
+                lines.push(
+                  `<div style="font-variant-numeric:tabular-nums">${item.marker}${name}：<b>${Number(item.value).toFixed(1)}%</b>${shTxt}</div>`,
+                );
+              }
+            }
+            if (effectiveStackMode === "shares" && pt) {
+              const cashAmt = pt.cash != null ? `${fmtMoney(pt.cash)} · ` : "";
+              lines.push(
+                `<div style="margin-top:4px;color:${subCol};font-variant-numeric:tabular-nums">现金：${cashAmt}${Number(pt.cash_pct ?? 0).toFixed(1)}%</div>`,
+              );
+            }
+            return lines.join("");
+          },
         },
         legend: {
           top: 0,
@@ -129,10 +203,11 @@ export default function WeightStackChart({
           itemHeight: 8,
         },
         grid: {
-          left: isMobile ? 38 : 46,
+          left: isMobile ? 10 : 14,
           right: 14,
           top: isMobile ? 44 : 32,
-          bottom: 24,
+          bottom: 12,
+          containLabel: true,
         },
         xAxis: {
           type: "category",
@@ -141,13 +216,21 @@ export default function WeightStackChart({
           axisLabel: { color: subCol, fontSize: 12 },
           axisLine: { lineStyle: { color: gridCol } },
         },
-        yAxis: {
-          type: "value",
-          min: 0,
-          max: 100,
-          axisLabel: { color: subCol, fontSize: 12, formatter: "{value}%" },
-          splitLine: { lineStyle: { color: gridCol } },
-        },
+        yAxis:
+          effectiveStackMode === "shares"
+            ? {
+                type: "value",
+                min: 0,
+                axisLabel: { color: subCol, fontSize: 12, formatter: "{value}股" },
+                splitLine: { lineStyle: { color: gridCol } },
+              }
+            : {
+                type: "value",
+                min: 0,
+                max: 100,
+                axisLabel: { color: subCol, fontSize: 12, formatter: "{value}%" },
+                splitLine: { lineStyle: { color: gridCol } },
+              },
         series,
       },
       true,
@@ -156,7 +239,7 @@ export default function WeightStackChart({
     const onResize = () => chart.resize();
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
-  }, [hasWeights, isMobile, theme, weightsHistory]);
+  }, [effectiveStackMode, hasWeights, isMobile, theme, weightsHistory]);
 
   useEffect(() => {
     if (!hasPlot || !plotRef.current || !plotSeries) return;
@@ -302,9 +385,36 @@ export default function WeightStackChart({
           <div className="bt-card-bar">
             <div className="bt-card-title">
               <Layers size={15} aria-hidden="true" />
-              <h3>每日标的权重与现金占比堆叠</h3>
+              <h3>
+                {effectiveStackMode === "shares"
+                  ? "每日各标的持有股数变化"
+                  : "每日标的权重与现金占比堆叠"}
+              </h3>
             </div>
-            <span className="bt-sub-hint">纯多头零杠杆约束（总仓位 + 现金 = 100%）</span>
+            {hasSharesData ? (
+              <div className="bt-seg-tabs" role="tablist" aria-label="仓位视图切换">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={effectiveStackMode === "weights"}
+                  className={effectiveStackMode === "weights" ? "active" : ""}
+                  onClick={() => setStackMode("weights")}
+                >
+                  权重占比 %
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={effectiveStackMode === "shares"}
+                  className={effectiveStackMode === "shares" ? "active" : ""}
+                  onClick={() => setStackMode("shares")}
+                >
+                  持有股数
+                </button>
+              </div>
+            ) : (
+              <span className="bt-sub-hint">纯多头零杠杆约束（总仓位 + 现金 = 100%）</span>
+            )}
           </div>
           <div ref={stackRef} className="bt-echart-sub" />
         </section>

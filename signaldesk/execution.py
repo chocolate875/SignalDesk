@@ -644,6 +644,7 @@ class PortfolioLedger:
                     "exit_date": d_str,
                     "entry_price": round(self.avg_cost[symbol], 4),
                     "exit_price": round(fill_px, 4),
+                    "shares": round(sell_qty, 4),
                     "return_pct": round(ret_pct, 2),
                     "realized_pnl": round(realized, 2),
                     "exit_reason": reason or "权重调降/清仓",
@@ -1315,11 +1316,18 @@ class PortfolioLedger:
             for s in self.symbols
             if close_equity > 1e-9 and pos_vals[s] > 1e-6
         }
+        sh_snap = {
+            s: round(self.shares[s], 4)
+            for s in self.symbols
+            if self.shares[s] > 1e-9
+        }
         self.weights_history.append(
             {
                 "date": d_str,
                 "cash_pct": round((self.cash / close_equity * 100.0) if close_equity > 1e-9 else 100.0, 2),
+                "cash": round(self.cash, 2),
                 "weights": w_snap,
+                "shares": sh_snap,
             }
         )
 

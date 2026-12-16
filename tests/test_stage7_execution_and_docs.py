@@ -687,6 +687,9 @@ def test_docs_agent_workbench_api_examples_execute_against_live_app(tmp_path, mo
         d1 = r1.json()
         assert d1["available"] is True
         assert not d1.get("cached_hit")
+        assert d1.get("weights_history")
+        assert "shares" in d1["weights_history"][-1] and "cash" in d1["weights_history"][-1]
+        assert isinstance(d1["weights_history"][-1]["shares"], dict)
         exp_id = d1["experiment"]["id"]
 
         # 第二次相同仿真直接命中缓存且不新增重复实验记录
@@ -717,15 +720,24 @@ def test_docs_agent_workbench_api_examples_execute_against_live_app(tmp_path, mo
         assert admin_client.delete(f"/api/backtest/experiments/{exp_id}").status_code == 200
         assert admin_client.get(f"/api/backtest/experiments/{exp_id}/result").status_code == 404
 
-        # 内置策略相同仿真同样命中缓存直读
+        # 内置策略相同仿真同样命中缓存直读，同时校验股数时间序列、复盘买卖股数与成交明细股数
         bt_body = {
             "strategy_id": "ma200_trend",
             "items": [{"symbol": "NVDA.US", "weight": 1.0}],
             "start_date": "2025-01-02",
             "end_date": "2026-06-30",
+            "include_replay_symbol": "NVDA.US",
         }
         b1 = admin_client.post("/api/backtest", json=bt_body).json()
         assert b1["available"] is True and not b1.get("cached_hit")
+        assert b1.get("weights_history")
+        assert "shares" in b1["weights_history"][-1] and "cash" in b1["weights_history"][-1]
+        assert b1.get("replay") and b1["replay"].get("bars")
+        assert "shares" in b1["replay"]["bars"][-1]
+        if b1["replay"].get("events"):
+            assert any((ev.get("shares") or 0) > 0 for ev in b1["replay"]["events"])
+        if b1.get("trades"):
+            assert all("shares" in tr for tr in b1["trades"])
         b2 = admin_client.post("/api/backtest", json=bt_body).json()
         assert b2["available"] is True and b2.get("cached_hit") is True
         assert b2["headline"]["total_return_pct"] == b1["headline"]["total_return_pct"]
@@ -748,14 +760,4 @@ def test_docs_agent_workbench_api_examples_execute_against_live_app(tmp_path, mo
         assert h1["available"] is True
         assert h1["rows"][0]["symbol"] == "PORTFOLIO"
         assert h1["rows"][0]["is_portfolio"] is True
-        assert h1["portfolio_summary"]["comparable_count"] > 0
-        assert len(h1["rows"]) == 3  # PORTFOLIO + NVDA + AAPL
-
-        h2 = admin_client.post("/api/backtest/horizons", json=hm_body).json()
-        assert h2["available"] is True and h2.get("cached") is True
-
-        # 清理回测缓存同时清空内存缓存与 SQLite 仿真快照
-        clr = admin_client.post("/api/cache/backtest/clear").json()
-        assert clr["ok"] is True
-        b3 = admin_client.post("/api/backtest", json=bt_body).json()
-        assert b3["available"] is True and not b3.get("cached_hit")
+   

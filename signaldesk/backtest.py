@@ -1587,6 +1587,7 @@ def _convert_sim_to_port(
                 "exit_date": rt["exit_date"],
                 "entry_price": rt["entry_price"],
                 "exit_price": rt["exit_price"],
+                "shares": rt.get("shares"),
                 "pnl_pct": rt["return_pct"],
                 "hold_days": max(1, i1 - i0),
                 "exit_kind": "S",
@@ -1971,11 +1972,17 @@ def _run_portfolio_pass(
             s: dict(zip(leg_results[s]["dates"], leg_results[s]["positions"]))
             for s in active_syms
         }
+        close_lookup = {
+            s: dict(zip(prepared_map[s].dates, prepared_map[s].frame["close"].to_numpy(dtype=float)))
+            for s in active_syms
+        }
         wh: list[dict[str, Any]] = []
         step_wh = max(1, len(tl) // 260)
         for idx_t in range(0, len(tl), step_wh):
             d_s = tl[idx_t]
+            eq_now = float(nav_arr[idx_t]) * init_cap if idx_t < len(nav_arr) else init_cap
             w_row: dict[str, float] = {}
+            sh_row: dict[str, float] = {}
             tot_w = 0.0
             for s in active_syms:
                 pv = float(pos_lookup[s].get(d_s, 0.0))
@@ -1983,12 +1990,39 @@ def _run_portfolio_pass(
                 if w_pct > 0.0:
                     w_row[s] = w_pct
                     tot_w += w_pct
-            wh.append({"date": d_s, "cash_pct": round(max(0.0, 100.0 - tot_w), 2), "weights": w_row})
+                    px = float(close_lookup[s].get(d_s, 0.0))
+                    if px > 0.0:
+                        sh_row[s] = round((eq_now * (w_pct / 100.0)) / px, 4)
+            cash_pct_now = round(max(0.0, 100.0 - tot_w), 2)
+            wh.append(
+                {
+                    "date": d_s,
+                    "cash_pct": cash_pct_now,
+                    "cash": round(eq_now * cash_pct_now / 100.0, 2),
+                    "weights": w_row,
+                    "shares": sh_row,
+                }
+            )
         if tl and (not wh or wh[-1]["date"] != tl[-1]):
             d_s = tl[-1]
+            eq_now = float(nav_arr[-1]) * init_cap if len(nav_arr) else init_cap
             w_row = {s: round(float(pos_lookup[s].get(d_s, 0.0)) * eq_share * 100.0, 2) for s in active_syms}
             w_row = {k: v for k, v in w_row.items() if v > 0.0}
-            wh.append({"date": d_s, "cash_pct": round(max(0.0, 100.0 - sum(w_row.values())), 2), "weights": w_row})
+            sh_row = {}
+            for s, wp in w_row.items():
+                px = float(close_lookup[s].get(d_s, 0.0))
+                if px > 0.0:
+                    sh_row[s] = round((eq_now * (wp / 100.0)) / px, 4)
+            cash_pct_now = round(max(0.0, 100.0 - sum(w_row.values())), 2)
+            wh.append(
+                {
+                    "date": d_s,
+                    "cash_pct": cash_pct_now,
+                    "cash": round(eq_now * cash_pct_now / 100.0, 2),
+                    "weights": w_row,
+                    "shares": sh_row,
+                }
+            )
         port["weights_history"] = wh
         port["capital_summary"] = {
             "initial_capital": round(init_cap, 2),
@@ -2162,6 +2196,93 @@ def run_backtest(
     )
     if not port.get("available"):
         return {"available": False, "reason": port.get("reason", "回测样本不足")}
+
+    # 将真实组合撮合的每日持股数与单笔成交股数回填到 K 线买卖复盘（replay）与成交明细（trades）
+    fill_trades_all = port.get("fill_trades") or []
+    fill_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for ft in fill_trades_all:
+        fk = (str(ft.get("symbol", "")), str(ft.get("date", "")), str(ft.get("side", "")).upper())
+        if fk in fill_map:
+            prev_f = fill_map[fk]
+            fill_map[fk] = {
+                **prev_f,
+                "shares": round(float(prev_f.get("shares") or 0.0) + float(ft.get("shares") or 0.0), 4),
+                "fee": round(float(prev_f.get("fee") or 0.0) + float(ft.get("fee") or 0.0), 4),
+            }
+        else:
+            fill_map[fk] = dict(ft)
+
+    wh_all = port.get("weights_history") or []
+    if replay and isinstance(replay, dict):
+        r_sym = str(replay.get("symbol") or "")
+        sh_by_date = {
+            str(pt.get("date", "")): float((pt.get("shares") or {}).get(r_sym, 0.0))
+            for pt in wh_all
+        }
+        w_by_date = {
+            str(pt.get("date", "")): float((pt.get("weights") or {}).get(r_sym, 0.0))
+            for pt in wh_all
+        }
+        # 若存在真实逐笔成交（PortfolioLedger 路径），直接按成交流水逐日还原精确持股数（不受 weights_history 抽稀影响）
+        sym_fills_by_date: dict[str, float] = {}
+        has_ledger_fills = False
+        for ft in fill_trades_all:
+            if str(ft.get("symbol", "")) != r_sym:
+                continue
+            has_ledger_fills = True
+            fd = str(ft.get("date", ""))
+            delta = float(ft.get("shares") or 0.0)
+            if str(ft.get("side", "")).upper() != "BUY":
+                delta = -delta
+            sym_fills_by_date[fd] = sym_fills_by_date.get(fd, 0.0) + delta
+
+        cur_sh = 0.0
+        last_w = 0.0
+        bar_shares_by_date: dict[str, float] = {}
+        prev_bar_shares: dict[str, float] = {}
+        prev_sh = 0.0
+        for bar in replay.get("bars") or []:
+            bd = str(bar.get("date", ""))
+            prev_bar_shares[bd] = prev_sh
+            if has_ledger_fills:
+                if bd in sym_fills_by_date:
+                    cur_sh = max(0.0, cur_sh + sym_fills_by_date[bd])
+                bar_sh = round(cur_sh, 4) if cur_sh > 1e-6 else 0.0
+            else:
+                if bd in sh_by_date:
+                    cur_sh = sh_by_date[bd]
+                bar_sh = round(cur_sh, 4) if (cur_sh > 1e-6 and float(bar.get("position") or 0.0) > 1e-6) else 0.0
+            bar["shares"] = bar_sh
+            bar_shares_by_date[bd] = bar_sh
+            prev_sh = bar_sh
+            if bd in w_by_date:
+                last_w = w_by_date[bd]
+            if bar_sh > 1e-6 and last_w > 0.0:
+                bar["weight_pct"] = round(last_w, 2)
+            elif bar_sh <= 1e-6:
+                bar["weight_pct"] = 0.0
+
+        for ev in replay.get("events") or []:
+            ed = str(ev.get("date", ""))
+            side = "BUY" if str(ev.get("kind", "")) == "B" else "SELL"
+            matched_ft = fill_map.get((r_sym, ed, side))
+            if matched_ft is not None:
+                ev["shares"] = round(float(matched_ft.get("shares") or 0.0), 4)
+                ev["fee"] = round(float(matched_ft.get("fee") or 0.0), 4)
+            elif side == "BUY" and bar_shares_by_date.get(ed, 0.0) > 1e-6:
+                ev["shares"] = round(bar_shares_by_date[ed], 4)
+            elif side == "SELL" and prev_bar_shares.get(ed, 0.0) > 1e-6:
+                ev["shares"] = round(prev_bar_shares[ed], 4)
+
+    for tr in port.get("trades") or []:
+        if tr.get("shares") is None:
+            sym_t = str(tr.get("symbol", ""))
+            ft_exit = fill_map.get((sym_t, str(tr.get("exit_date", "")), "SELL"))
+            ft_entry = fill_map.get((sym_t, str(tr.get("entry_date", "")), "BUY"))
+            if ft_exit is not None:
+                tr["shares"] = round(float(ft_exit.get("shares") or 0.0), 4)
+            elif ft_entry is not None:
+                tr["shares"] = round(float(ft_entry.get("shares") or 0.0), 4)
 
     dates: list[str] = port["dates"]
     strat_nav: np.ndarray = port["nav"]

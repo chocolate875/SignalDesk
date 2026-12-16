@@ -988,6 +988,8 @@ export function StrategyLab({
   );
 
   const activeBuiltinHorizonJob = computeJobs?.getRunningByKind("horizon_matrix", "builtin") ?? null;
+  const activeFactorAuditJob = computeJobs?.getRunningByKind("factor_audit") ?? null;
+  const activeCompareJob = computeJobs?.getRunningByKind("strategy_compare") ?? null;
 
   const handlePrefillDraftFromHorizon = (sym: string, effectiveDate: string) => {
     setItems((prev) => {
@@ -2473,8 +2475,15 @@ export function StrategyLab({
                   className={stageTab === "compare" ? "active" : ""}
                   onClick={() => setStageTab("compare")}
                 >
-                  <GitCompareArrows size={14} aria-hidden="true" />
-                  <span>多方案 PK ({pkRuns.length})</span>
+                  {activeCompareJob ? (
+                    <Loader2 size={14} className="spin" aria-hidden="true" />
+                  ) : (
+                    <GitCompareArrows size={14} aria-hidden="true" />
+                  )}
+                  <span>
+                    多方案 PK ({pkRuns.length})
+                    {activeCompareJob ? ` ${activeCompareJob.progress}%` : ""}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -2483,8 +2492,15 @@ export function StrategyLab({
                   className={stageTab === "factors" ? "active" : ""}
                   onClick={() => setStageTab("factors")}
                 >
-                  <BarChart3 size={14} aria-hidden="true" />
-                  <span>因子体检</span>
+                  {activeFactorAuditJob ? (
+                    <Loader2 size={14} className="spin" aria-hidden="true" />
+                  ) : (
+                    <BarChart3 size={14} aria-hidden="true" />
+                  )}
+                  <span>
+                    因子体检
+                    {activeFactorAuditJob ? ` ${activeFactorAuditJob.progress}%` : ""}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -2859,15 +2875,89 @@ export function StrategyLab({
                     <span>
                       <i className="bt-dot x" /> X = 触发止损退出（悬浮 K 线查看每笔依据）
                     </span>
-                    {result.replay.open_position && (
-                      <span className="bt-open-pos-tag tabular">
-                        期末仍在仓：自 {result.replay.open_position.entry_date} @{" "}
-                        {result.replay.open_position.entry_price.toFixed(2)}（
-                        {result.replay.open_position.unrealized_pnl_pct >= 0 ? "浮盈" : "浮亏"}{" "}
-                        {fmtPct(result.replay.open_position.unrealized_pnl_pct, 1)}）
-                      </span>
-                    )}
+                    {result.replay.open_position && (() => {
+                      const matchedOpen = result.open_positions.find(
+                        (op) => op.symbol === result.replay?.symbol,
+                      );
+                      const sh = matchedOpen?.shares;
+                      const shLabel =
+                        sh != null && sh > 1e-6
+                          ? ` · 持有 ${Math.abs(sh - Math.round(sh)) < 1e-4 ? Math.round(sh).toLocaleString("en-US") : Number(sh.toFixed(4))} 股`
+                          : "";
+                      return (
+                        <span className="bt-open-pos-tag tabular">
+                          期末仍在仓：自 {result.replay.open_position.entry_date} @{" "}
+                          {result.replay.open_position.entry_price.toFixed(2)}
+                          {shLabel}（
+                          <b className={toneClass(result.replay.open_position.unrealized_pnl_pct)}>
+                            {result.replay.open_position.unrealized_pnl_pct >= 0 ? "浮盈" : "浮亏"}{" "}
+                            {fmtPct(result.replay.open_position.unrealized_pnl_pct, 1)}
+                          </b>
+                          ）
+                        </span>
+                      );
+                    })()}
                   </div>
+
+                  {result.replay.events.length > 0 && (
+                    <details className="bt-replay-events-box">
+                      <summary className="tabular">
+                        查看 {result.replay.symbol} 买卖复盘记录（{result.replay.events.length} 笔，含成交股数）
+                      </summary>
+                      <div className="bt-table-wrap">
+                        <table className="bt-table tabular">
+                          <thead>
+                            <tr>
+                              <th>日期</th>
+                              <th>方向</th>
+                              <th>成交股数</th>
+                              <th>开盘成交价</th>
+                              <th>费用 / 净盈亏</th>
+                              <th>触发依据</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {result.replay.events
+                              .slice()
+                              .reverse()
+                              .map((ev, idx) => (
+                                <tr key={`${ev.date}-${ev.kind}-${idx}`}>
+                                  <td>{ev.date}</td>
+                                  <td>
+                                    <span
+                                      className={`bt-kind-tag ${
+                                        ev.kind === "B" ? "b" : ev.kind === "X" ? "x" : "s"
+                                      }`}
+                                    >
+                                      {ev.kind === "B" ? "买入 B" : ev.kind === "X" ? "止损 X" : "卖出 S"}
+                                    </span>
+                                  </td>
+                                  <td>
+                                    {ev.shares != null && ev.shares > 1e-6
+                                      ? `${Math.abs(ev.shares - Math.round(ev.shares)) < 1e-4 ? Math.round(ev.shares).toLocaleString("en-US") : Number(ev.shares.toFixed(4))} 股`
+                                      : "—"}
+                                  </td>
+                                  <td>{ev.price.toFixed(2)}</td>
+                                  <td>
+                                    {ev.fee != null && ev.fee > 0 ? `费 ${ev.fee.toFixed(2)}` : ""}
+                                    {ev.pnl_pct != null && (
+                                      <b
+                                        className={toneClass(ev.pnl_pct)}
+                                        style={{ marginLeft: ev.fee ? 6 : 0 }}
+                                      >
+                                        {fmtPct(ev.pnl_pct, 2)}
+                                      </b>
+                                    )}
+                                    {!(ev.fee && ev.fee > 0) && ev.pnl_pct == null ? "—" : null}
+                                  </td>
+                                  <td className="bt-reason-cell">{ev.reason}</td>
+                                </tr>
+                              ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </details>
+                  )}
                 </section>
               )}
 
@@ -3484,6 +3574,7 @@ export function StrategyLab({
                           <thead>
                             <tr>
                               <th>标的</th>
+                              <th>成交股数</th>
                               <th>买入日 / 开盘价</th>
                               <th>退出日 / 开盘价</th>
                               <th>持有</th>
@@ -3499,6 +3590,11 @@ export function StrategyLab({
                                 <tr key={`${tr.symbol}-${tr.entry_date}-${idx}`}>
                                   <td translate="no">
                                     <strong>{tr.symbol}</strong>
+                                  </td>
+                                  <td className="tabular">
+                                    {tr.shares != null && tr.shares > 1e-6
+                                      ? `${Math.abs(tr.shares - Math.round(tr.shares)) < 1e-4 ? Math.round(tr.shares).toLocaleString("en-US") : Number(tr.shares.toFixed(4))} 股`
+                                      : "—"}
                                   </td>
                                   <td className="tabular">
                                     {tr.entry_date} · {tr.entry_price.toFixed(2)}

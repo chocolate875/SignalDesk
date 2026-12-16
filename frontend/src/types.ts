@@ -1217,7 +1217,9 @@ export type CapitalSummary = {
 export type WeightHistoryPoint = {
   date: string;
   cash_pct: number;
+  cash?: number;
   weights: Record<string, number>;
+  shares?: Record<string, number>;
 };
 
 export type CausalityCheckResult = {
@@ -1282,6 +1284,7 @@ export type BacktestTrade = {
   exit_date: string;
   entry_price: number;
   exit_price: number;
+  shares?: number | null;
   hold_days: number;
   pnl_pct: number;
   exit_kind: "S" | "X" | string;
@@ -1307,6 +1310,8 @@ export type BacktestReplayBar = {
   sell_low: number | null;
   stop_loss: number | null;
   position: number;
+  shares?: number;
+  weight_pct?: number;
 };
 
 export type BacktestReplayEvent = {
@@ -1315,6 +1320,8 @@ export type BacktestReplayEvent = {
   kind: "B" | "S" | "X";
   reason: string;
   pnl_pct: number | null;
+  shares?: number | null;
+  fee?: number | null;
 };
 
 export type BacktestResult = {
@@ -1437,11 +1444,13 @@ export type BacktestResult = {
   open_positions: {
     symbol: string;
     entry_date: string;
+    shares?: number;
     entry_price: number;
-    current_price: number;
-    hold_days: number;
+    current_price?: number;
+    last_price?: number;
+    hold_days?: number;
     unrealized_pnl_pct: number;
-    entry_reason: string;
+    entry_reason?: string;
   }[];
   replay: {
     symbol: string;

@@ -285,6 +285,23 @@ export default function FactorAuditView({
 
       {error && <div className="bt-inline-alert danger">{error}</div>}
 
+      {busy && activeFactorJob && (
+        <div className="bt-inline-progress tabular" role="status" aria-live="polite">
+          <div className="bt-inline-progress-row">
+            <span>
+              {activeFactorJob.detail || activeFactorJob.stage || "正在横截面评估 16 项学术因子…"}
+            </span>
+            <b>{activeFactorJob.progress}%</b>
+          </div>
+          <div className="bt-inline-progress-track">
+            <div
+              className="bt-inline-progress-fill"
+              style={{ width: `${Math.max(4, Math.min(100, activeFactorJob.progress))}%` }}
+            />
+          </div>
+        </div>
+      )}
+
       {!result && !busy && (
         <div className="fa-empty">
           <p>点击上方「开始体检」，评估 16 项因子的 IC、衰减与板块集中度。</p>

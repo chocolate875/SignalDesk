@@ -271,20 +271,33 @@ export function SignalReplayChart({
             lines.push(
               `<div style="font-variant-numeric:tabular-nums">开 ${bar.open.toFixed(2)} · 高 ${bar.high.toFixed(2)} · 低 ${bar.low.toFixed(2)} · 收 <strong>${bar.close.toFixed(2)}</strong></div>`,
             );
+            const fmtSh = (v: number) =>
+              Math.abs(v - Math.round(v)) < 1e-4 ? Math.round(v).toLocaleString("en-US") : Number(v.toFixed(4)).toString();
+            const holdLabel =
+              bar.shares != null && bar.shares > 1e-6
+                ? `持有 <strong>${fmtSh(bar.shares)} 股</strong>${bar.weight_pct != null && bar.weight_pct > 0 ? `（组合占比 ${bar.weight_pct.toFixed(1)}%）` : ""}`
+                : bar.position > 0.01
+                  ? `${(bar.position * 100).toFixed(0)}% 在仓`
+                  : "空仓观望";
             lines.push(
-              `<div style="color:${mutedColor};font-size:12px;margin-top:2px">策略持仓状态：${bar.position > 0.01 ? `${(bar.position * 100).toFixed(0)}% 在仓` : "空仓观望"}</div>`,
+              `<div style="color:${mutedColor};font-size:12px;margin-top:2px;font-variant-numeric:tabular-nums">策略持仓状态：${holdLabel}</div>`,
             );
           }
           for (const ev of evs) {
             const tag = ev.kind === "B" ? "买入 (B)" : ev.kind === "X" ? "止损 (X)" : "卖出 (S)";
             const badgeColor = ev.kind === "B" ? "#1e40af" : ev.kind === "X" ? "#dc2626" : "#d97706";
+            const shTxt =
+              ev.shares != null && ev.shares > 1e-6
+                ? ` ${Math.abs(ev.shares - Math.round(ev.shares)) < 1e-4 ? Math.round(ev.shares).toLocaleString("en-US") : Number(ev.shares.toFixed(4))} 股`
+                : "";
+            const feeTxt = ev.fee != null && ev.fee > 0 ? ` · 费用 ${ev.fee.toFixed(2)}` : "";
             const pnlTxt =
               ev.pnl_pct != null
                 ? ` · 净盈亏 ${ev.pnl_pct >= 0 ? "+" : ""}${ev.pnl_pct.toFixed(2)}%`
                 : "";
             lines.push(
               `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:${dark ? "rgba(30,41,59,0.85)" : "#f8fafc"};border-left:3px solid ${badgeColor}">` +
-                `<div style="font-weight:600;color:${badgeColor}">${tag} @ 开盘价 ${ev.price.toFixed(2)}${pnlTxt}</div>` +
+                `<div style="font-weight:600;color:${badgeColor};font-variant-numeric:tabular-nums">${tag}${shTxt} @ 开盘价 ${ev.price.toFixed(2)}${feeTxt}${pnlTxt}</div>` +
                 `<div style="margin-top:2px;white-space:normal;max-width:260px">${ev.reason}</div>` +
                 `</div>`,
             );
