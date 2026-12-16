@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -29,19 +29,13 @@ export function TaskDock({
   onClearFinished,
   onJumpTarget,
 }: Props) {
-  const [collapsed, setCollapsed] = useState(false);
-  const userToggledRef = useRef(false);
-  const prevCountRef = useRef(0);
+  const [collapsed, setCollapsed] = useState(true);
 
-  // 队列清空后重置手动折叠标记，下次新任务出现时默认展开方便看到进度
+  // 队列清空后恢复默认折叠状态
   useEffect(() => {
     if (jobs.length === 0) {
-      userToggledRef.current = false;
-      setCollapsed(false);
-    } else if (jobs.length > prevCountRef.current && !userToggledRef.current) {
-      setCollapsed(false);
+      setCollapsed(true);
     }
-    prevCountRef.current = jobs.length;
   }, [jobs.length]);
 
   if (jobs.length === 0) return null;
@@ -51,10 +45,7 @@ export function TaskDock({
   const hasError = finished.some((j) => j.status === "error");
   const leadRunning = running[0] ?? null;
 
-  const toggleCollapsed = () => {
-    userToggledRef.current = true;
-    setCollapsed((v) => !v);
-  };
+  const toggleCollapsed = () => setCollapsed((v) => !v);
 
   if (collapsed) {
     return (
