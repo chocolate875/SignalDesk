@@ -907,10 +907,9 @@ export function ScriptLab({
                 activeRun ? null : (
                   <div className="bt-chart-card sl-empty-stage">
                     <Code2 size={28} aria-hidden="true" />
-                    <h3>尚未运行当前脚本「{pyFilename || "未命名脚本"}」</h3>
+                    <h3>尚未运行「{pyFilename || "未命名脚本"}」</h3>
                     <p>
-                      脚本回测页与内置策略回测完全隔离，切换本地 <code>.py</code> 脚本或示范模板时不会混入内置策略结果。
-                      点击右上角「运行脚本」（或按 <code>Ctrl+Enter</code>）即可在隔离沙箱中运行当前脚本并自动完成零未来函数体检。
+                      按 <code>Ctrl+Enter</code> 或点击下方按钮，在隔离沙箱中运行并校验未来函数。
                     </p>
                     <div className="sl-empty-actions">
                       <button
@@ -920,7 +919,7 @@ export function ScriptLab({
                         onClick={() => void handleRunScript()}
                       >
                         <Play size={14} aria-hidden="true" />
-                        <span>立即运行当前脚本</span>
+                        <span>立即运行</span>
                       </button>
                       <button
                         type="button"
@@ -928,7 +927,7 @@ export function ScriptLab({
                         onClick={() => setStageTab("experiments")}
                       >
                         <History size={14} aria-hidden="true" />
-                        <span>查看历史实验账本</span>
+                        <span>实验账本</span>
                       </button>
                     </div>
                   </div>
