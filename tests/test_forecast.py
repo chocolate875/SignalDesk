@@ -346,7 +346,6 @@ def test_unprofitable_tiered_valuation_and_growth_switch():
 
 
 def test_cooling_off_guardrail_for_atr_shock_vol_shift_and_liquidity_crunch():
-    from signaldesk.agent_bridge import build_analysis_prompt
     from signaldesk.security import safe_snapshot
 
     now = datetime(2026, 11, 19, 22, 0, tzinfo=timezone.utc)
@@ -452,6 +451,4 @@ def test_cooling_off_guardrail_for_atr_shock_vol_shift_and_liquidity_crunch():
     assert snap["academic_factors"]["vol_accel_ratio"] == 1.85
     assert snap["macro_regime"]["vix_term"]["inverted"] is True
     assert snap["macro_regime"]["cross_asset"]["shock"]["code"] == "liquidity_crunch"
-    prompt = build_analysis_prompt(snap)
-    assert "防接飞刀" in prompt or "范式拐点" in prompt
-    assert "120.5" not in prompt and "broker_quantity" not in prompt
+    assert "120.5" not in str(snap) and "broker_quantity" not in str(snap)

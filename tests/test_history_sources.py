@@ -109,7 +109,6 @@ def test_longport_quota_reuse_soft_limit_and_routing(tmp_path):
     assert mgr.provider_plan("AVGO.US", "backtest-live", cfg, longport_allowed=True, longport_available=True) == [
         "eastmoney",
         "tencent",
-        "longport",
     ]
     assert mgr.provider_plan("00700.HK", "live", cfg, longport_allowed=True, longport_available=True) == [
         "eastmoney",

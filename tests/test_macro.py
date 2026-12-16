@@ -265,16 +265,17 @@ def test_api_macro_bootstrap_privacy_and_no_rating_interference(tmp_path):
         assert res_macro.status_code == 200
         assert res_macro.json()["rule_version"] == macro["rule_version"]
 
-        # 脱敏预览透传 macro_regime 且不泄露持仓金额/股数/成本
-        prev = client.get("/api/analysis/preview/NVDA.US")
-        assert prev.status_code == 200
-        snap = prev.json()
-        assert snap["macro_regime"]["available"] is True
-        assert len(snap["macro_regime"]["pillars"]) == 6
-        assert snap["research"]["real_ten_year"] is not None
-        assert snap["research"]["real_yield_gap_pp"] is not None
+        # 本机 Agent 脱敏会话可读取完整宏观与个股指标，且绝不泄露持仓金额/股数/成本
+        agent_client = TestClient(app)
+        assert agent_client.get("/api/agent/bootstrap").status_code == 200
+        agent_dash = agent_client.get("/api/dashboard").json()
+        assert agent_dash["macro"]["available"] is True
+        assert len(agent_dash["macro"]["pillars"]) == 6
+        nvda_agent = next(s for s in agent_dash["stocks"] if s["symbol"] == "NVDA.US")
+        assert nvda_agent["research"]["real_ten_year"] is not None
+        assert nvda_agent["research"]["real_yield_gap_pp"] is not None
         for private_key in ("cost_price", "broker_quantity", "long_quantity", "net_assets"):
-            assert private_key not in snap
+            assert private_key not in nvda_agent
 
         # 验证第一阶段市场大势变更不影响个股评级
         monitor = app.state.monitor
@@ -359,10 +360,12 @@ def test_sector_heatmap_breadth_narrow_leadership_and_style_rotation(tmp_path):
         for etf_sym in ("XLK.US", "XLP.US", "XLU.US", "SOXX.US"):
             assert etf_sym not in user_syms
         assert boot["macro"]["sectors"]["available"] is True
-        snap = client.get("/api/analysis/preview/NVDA.US").json()
-        assert snap["macro_regime"]["sectors"]["available"] is True
-        assert "breadth" in snap["macro_regime"]["sectors"]
-        assert "style" in snap["macro_regime"]["sectors"]
+        agent_client = TestClient(app)
+        assert agent_client.get("/api/agent/bootstrap").status_code == 200
+        agent_macro = agent_client.get("/api/macro").json()
+        assert agent_macro["sectors"]["available"] is True
+        assert "breadth" in agent_macro["sectors"]
+        assert "style" in agent_macro["sectors"]
 
 
 def test_vix_term_structure_inversion_and_cross_asset_shock_regimes(tmp_path):
@@ -463,8 +466,10 @@ def test_vix_term_structure_inversion_and_cross_asset_shock_regimes(tmp_path):
         assert boot["portfolio_risk"]["available"] is True
         assert boot["portfolio_risk"]["effective_factors"] is not None
 
-        snap = client.get("/api/analysis/preview/NVDA.US").json()
-        assert snap["macro_regime"]["vix_term"]["ratio"] is not None
-        assert snap["macro_regime"]["cross_asset"]["available"] is True
+        agent_client = TestClient(app)
+        assert agent_client.get("/api/agent/bootstrap").status_code == 200
+        agent_dash = agent_client.get("/api/dashboard").json()
+        assert agent_dash["macro"]["vix_term"]["ratio"] is not None
+        assert agent_dash["macro"]["cross_asset"]["available"] is True
         for secret in ("broker_quantity", "cost_price", "net_assets"):
-            assert secret not in str(snap)
+            assert secret not in str(agent_dash)

@@ -832,9 +832,9 @@ class HistoryBudgetManager:
         if resolved == "macro-live-fwd-v3":
             return list(public_chain) if public_chain else ["eastmoney", "tencent"]
 
-        # 2) 回测临时试测标的：优先免代理直连源，零消耗长桥月度名额
-        if resolved == "backtest-live-fwd-v3" and settings.public_backtest_history and public_chain:
-            return [*public_chain, *lp_chain]
+        # 2) 回测临时试测标的：强制只走东财/腾讯免代理公开源，彻底不走长桥（零消耗长桥月度名额）
+        if resolved == "backtest-live-fwd-v3":
+            return list(public_chain) if public_chain else ["eastmoney", "tencent"]
 
         # 3) 港股与沪深 A 股日线：优先免代理直连源
         if venue in (HK, CN) and settings.public_asian_history and public_chain:

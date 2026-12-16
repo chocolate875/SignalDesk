@@ -7,6 +7,7 @@ import math
 import secrets
 import time
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from pathlib import Path
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -25,9 +26,7 @@ from .lan import (
     is_lan_ip,
 )
 from .models import (
-    AgentProviderId,
     Allocation,
-    AnalyzeRequest,
     BacktestCompareRequest,
     BacktestRequest,
     BacktestWorkbenchActionRequest,
@@ -45,7 +44,7 @@ from .models import (
     utcnow,
 )
 from .operators import REGISTRY
-from .security import data_directory, safe_snapshot, session_token
+from .security import data_directory, session_token
 from .service import Monitor
 from .storage import Store
 
@@ -106,6 +105,44 @@ class LanDeviceRenameRequest(BaseModel):
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "testserver"}
 
 
+_AGENT_STOCK_STRIP_FIELDS = (
+    "broker_quantity",
+    "available_quantity",
+    "long_quantity",
+    "short_quantity",
+    "cost_price",
+    "weight_percent",
+    "pnl_percent",
+    "net_assets",
+    "cash",
+    "total_assets",
+    "buying_power",
+    "equity",
+    "account",
+    "account_id",
+    "reconciled",
+    "sleeves",
+    "watch_sleeve",
+    "stop_price",
+    "target_price",
+    "long_stop_price",
+    "long_target_price",
+    "long_plan",
+)
+
+_AGENT_TOP_STRIP_FIELDS = (
+    "net_assets",
+    "cash",
+    "total_assets",
+    "buying_power",
+    "equity",
+    "account",
+    "account_id",
+    "channels",
+    "analyses",
+)
+
+
 def _for_lan(payload: dict) -> dict:
     for key in ("stocks", "stock"):
         stocks = payload.get(key)
@@ -118,10 +155,54 @@ def _for_lan(payload: dict) -> dict:
     if payload.get("live_eval"):
         payload["live_eval"] = {key: value for key, value in payload["live_eval"].items() if key != "verdict"}
     if "stocks" in payload:
-        payload.update(events=[], analyses=[], channels={})
+        payload.update(events=[], channels={})
+        payload.pop("analyses", None)
         payload["summary"].pop("sleeve_weights", None)
     payload.pop("workbench_meta", None)
     return payload
+
+
+def _for_agent(payload: dict) -> dict:
+    """本机 Agent 专用脱敏过滤器：剥离资金量、持仓股数、成本、仓位权重与账户标识，保留全量行情/指标/宏观。"""
+    clean = deepcopy(payload)
+    for field in _AGENT_TOP_STRIP_FIELDS:
+        clean.pop(field, None)
+    for key in ("stocks", "stock"):
+        stocks = clean.get(key)
+        if isinstance(stocks, dict):
+            stocks = [stocks]
+        for stock in stocks or []:
+            if isinstance(stock, dict):
+                for field in _AGENT_STOCK_STRIP_FIELDS:
+                    stock.pop(field, None)
+    if isinstance(clean.get("live_eval"), dict):
+        for field in _AGENT_STOCK_STRIP_FIELDS:
+            clean["live_eval"].pop(field, None)
+    if isinstance(clean.get("summary"), dict):
+        for field in ("sleeve_weights", "net_assets", "cash", "total_assets", "buying_power", "equity", "account", "account_id"):
+            clean["summary"].pop(field, None)
+    return clean
+
+
+def _agent_route_allowed(method: str, path: str) -> bool:
+    """本机 Agent 作用域白名单：仅放行脱敏只读实盘行情/宏观与策略回测工作台，硬性拒绝设置/凭据/局域网/自选修改。"""
+    upper = method.upper()
+    if upper == "GET" and path in {
+        "/api/health",
+        "/api/agent/bootstrap",
+        "/api/dashboard",
+        "/api/macro",
+        "/api/history/status",
+        "/api/cache/backtest",
+    }:
+        return True
+    if upper == "GET" and path.startswith("/api/stock/"):
+        return True
+    if path == "/api/backtest" or path.startswith("/api/backtest/"):
+        return True
+    if path == "/api/strategy-portfolios" or path.startswith("/api/strategy-portfolios/"):
+        return True
+    return False
 
 
 def create_app(
@@ -133,6 +214,7 @@ def create_app(
 ) -> FastAPI:
     monitor = Monitor(Store(directory or data_directory()))
     token = session_token()
+    agent_token = session_token()
     cli_lan = bool(lan)
     lan_runtime_override: bool | None = True if cli_lan else None
     lan_auth = LanAuthManager(
@@ -271,6 +353,7 @@ def create_app(
         path = request.url.path
         request.state.lan = scope == "lan"
         request.state.lan_device_id = None
+        request.state.agent = False
         if request.state.lan and (
             path == CALLBACK
             or (
@@ -292,13 +375,25 @@ def create_app(
                 or request.headers.get("sec-fetch-site") == "cross-site"
             ):
                 return JSONResponse({"detail": "只接受同源请求"}, status_code=403)
+            cookie_val = request.cookies.get("signaldesk_session", "")
+            # 已持有 Agent 作用域会话 Cookie 时，禁止借 /api/bootstrap 提权为浏览器管理会话
+            if (
+                not request.state.lan
+                and path == "/api/bootstrap"
+                and cookie_val
+                and secrets.compare_digest(cookie_val, agent_token)
+            ):
+                return JSONResponse(
+                    {"detail": "Agent 会话无权切换到本机管理会话，请使用 /api/agent/bootstrap"},
+                    status_code=403,
+                    headers={"Cache-Control": "no-store"},
+                )
             public = (
                 {"/api/health", "/api/lan/login", "/api/lan/pair"}
                 if request.state.lan
-                else {"/api/bootstrap", "/api/health"}
+                else {"/api/bootstrap", "/api/agent/bootstrap", "/api/health"}
             )
             if path not in public:
-                cookie_val = request.cookies.get("signaldesk_session", "")
                 if request.state.lan:
                     peer = request.client.host if request.client else ""
                     dev_id = lan_auth.verify_token(cookie_val, client_ip=peer)
@@ -309,9 +404,25 @@ def create_app(
                             headers={"Cache-Control": "no-store"},
                         )
                     request.state.lan_device_id = dev_id
-                elif not secrets.compare_digest(cookie_val, token):
+                elif secrets.compare_digest(cookie_val, token):
+                    request.state.agent = False
+                elif secrets.compare_digest(cookie_val, agent_token):
+                    if not monitor.settings.agent_api.enabled:
+                        return JSONResponse(
+                            {"detail": "本机 Agent 接口已在设置中停用，当前会话已失效"},
+                            status_code=403,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                    request.state.agent = True
+                    if not _agent_route_allowed(request.method, path):
+                        return JSONResponse(
+                            {"detail": "本机 Agent 会话无权访问系统设置、凭据、局域网或自选持仓管理接口"},
+                            status_code=403,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                else:
                     return JSONResponse(
-                        {"detail": "请从本机看板建立会话"},
+                        {"detail": "请从本机看板或 /api/agent/bootstrap 建立会话"},
                         status_code=401,
                         headers={"Cache-Control": "no-store"},
                     )
@@ -425,14 +536,63 @@ def create_app(
             response.set_cookie("signaldesk_session", token, httponly=True, samesite="strict")
         return response
 
+    @app.get("/api/agent/bootstrap")
+    async def agent_bootstrap(request: Request):
+        if request.state.lan:
+            raise HTTPException(403, "本机 Agent 接口仅限 127.0.0.1 访问")
+        if not monitor.settings.agent_api.enabled:
+            raise HTTPException(403, "本机 Agent 接口已在设置中关闭")
+        body = _sanitize_json(
+            {
+                "ok": True,
+                "scope": "agent",
+                "app": "SignalDesk",
+                "version": __version__,
+                "mode": monitor.settings.mode,
+                "status": monitor.status,
+                "permissions": {
+                    "live_market_read": True,
+                    "backtest_full": True,
+                    "account_capital_exposed": False,
+                    "settings_write": False,
+                    "order_execution": False,
+                },
+                "endpoints": {
+                    "dashboard": "/api/dashboard",
+                    "macro": "/api/macro",
+                    "stock": "/api/stock/{symbol}",
+                    "live_eval": "/api/stock/{symbol}/live-eval",
+                    "history_status": "/api/history/status",
+                    "workbench": "/api/backtest/workbench",
+                    "workbench_schema": "/api/backtest/workbench/schema",
+                    "workbench_action": "/api/backtest/workbench/action",
+                    "scripts": "/api/backtest/scripts",
+                    "run_python": "/api/backtest/run-python",
+                    "experiments": "/api/backtest/experiments",
+                    "portfolios": "/api/strategy-portfolios",
+                },
+                "workbench_meta": monitor.workbench_meta(),
+            }
+        )
+        response = JSONResponse(body)
+        response.set_cookie("signaldesk_session", agent_token, httponly=True, samesite="strict")
+        return response
+
     @app.get("/api/dashboard")
     async def dashboard(request: Request):
         payload = await monitor.snapshot()
-        return _sanitize_json(_for_lan(payload) if request.state.lan else payload)
+        if request.state.lan:
+            payload = _for_lan(payload)
+        elif request.state.agent:
+            payload = _for_agent(payload)
+        return _sanitize_json(payload)
 
     @app.get("/api/macro")
-    async def macro_regime():
-        return _sanitize_json(monitor.macro_regime())
+    async def macro_regime(request: Request):
+        payload = monitor.macro_regime()
+        if request.state.agent:
+            payload = _for_agent(payload)
+        return _sanitize_json(payload)
 
     @app.get("/api/stock/{symbol}")
     async def stock(request: Request, symbol: str, timeframe: str = "day", session: str = "regular"):
@@ -440,7 +600,11 @@ def create_app(
             raise HTTPException(400, "不支持的周期或时段")
         normalized = Allocation(symbol=symbol).symbol
         payload = monitor.detail_for(normalized, timeframe, "regular" if timeframe == "day" else session)
-        return _sanitize_json(_for_lan(payload) if request.state.lan else payload)
+        if request.state.lan:
+            payload = _for_lan(payload)
+        elif request.state.agent:
+            payload = _for_agent(payload)
+        return _sanitize_json(payload)
 
     @app.get("/api/stock/{symbol}/live-eval")
     async def stock_live_eval(request: Request, symbol: str):
@@ -448,6 +612,8 @@ def create_app(
         payload = monitor.live_evaluation_for(normalized)
         if request.state.lan:
             payload = {key: value for key, value in payload.items() if key != "verdict"}
+        elif request.state.agent:
+            payload = _for_agent(payload)
         return _sanitize_json(payload)
 
     @app.put("/api/allocations")
@@ -501,7 +667,7 @@ def create_app(
 
     @app.put("/api/settings")
     async def update_settings(value: Settings):
-        nonlocal lan_runtime_override, settings_rebuild_task
+        nonlocal lan_runtime_override, settings_rebuild_task, agent_token
         if value.strategies_dir:
             from .security import resolve_strategies_directory
 
@@ -513,6 +679,7 @@ def create_app(
         prev = monitor.settings
         prev_lan_enabled = prev.lan.enabled
         prev_lan_port = prev.lan.port
+        prev_agent_enabled = prev.agent_api.enabled
         core_rule_fields = (
             "trend_weight",
             "momentum_weight",
@@ -527,6 +694,9 @@ def create_app(
         mode_changed = prev.mode != value.mode
 
         monitor.update_settings(value)
+        if prev_agent_enabled and not value.agent_api.enabled:
+            # 停用本机 Agent 接口时立即轮换会话令牌，让存量 Agent Cookie 永久失效
+            agent_token = session_token()
         if value.lan.enabled != prev_lan_enabled or value.lan.port != prev_lan_port:
             lan_runtime_override = bool(value.lan.enabled)
             await sync_lan_listener()
@@ -663,44 +833,6 @@ def create_app(
     @app.get("/api/deliveries")
     async def deliveries():
         return monitor.store.deliveries()
-
-    @app.get("/api/analysis/preview/{symbol}")
-    async def preview(symbol: str):
-        normalized = Allocation(symbol=symbol).symbol
-        macro = monitor.macro_regime()
-        item = next((s for s in monitor.stocks(macro=macro) if s["symbol"] == normalized), None)
-        if not item:
-            raise HTTPException(404, "未找到股票")
-        return safe_snapshot(item, monitor.settings.mode, macro, monitor.gold_snapshot(macro=macro))
-
-    @app.post("/api/analysis/{symbol}")
-    async def analyze(
-        symbol: str,
-        request: Request,
-        agent: AgentProviderId | None = None,
-    ):
-        normalized = Allocation(symbol=symbol).symbol
-        macro = monitor.macro_regime()
-        item = next((s for s in monitor.stocks(macro=macro) if s["symbol"] == normalized), None)
-        if not item:
-            raise HTTPException(404, "未找到股票")
-        chosen_agent: AgentProviderId | None = agent
-        raw_body = (await request.body()).strip()
-        if raw_body:
-            try:
-                parsed = AnalyzeRequest.model_validate_json(raw_body)
-            except Exception as exc:
-                raise HTTPException(422, f"请求参数不合法：{exc}") from None
-            if parsed.agent is not None:
-                chosen_agent = parsed.agent
-        job_id, resolved_agent = await monitor.agents.request(
-            item,
-            monitor.settings.mode,
-            agent=chosen_agent,
-            macro=macro,
-            gold=monitor.gold_snapshot(macro=macro),
-        )
-        return {"job_id": job_id, "agent": resolved_agent, "status": "queued"}
 
     # ------------------------------------------------------------------
     # 阶段 3：策略与回测独立工作台 API（仅本机可用，LAN 只读自动返回 403）
@@ -912,8 +1044,11 @@ def create_app(
     # 阶段 4：历史 K 线额度治理、查看热度上报与 T2/T3 按需加载（本机专用）
     # ------------------------------------------------------------------
     @app.get("/api/history/status")
-    async def history_status_endpoint():
-        return _sanitize_json(monitor.history_governance_status())
+    async def history_status_endpoint(request: Request):
+        payload = monitor.history_governance_status()
+        if request.state.agent:
+            payload = _for_agent(payload)
+        return _sanitize_json(payload)
 
     @app.post("/api/stock/{symbol}/view")
     async def record_stock_view_endpoint(symbol: str):

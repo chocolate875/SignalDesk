@@ -26,7 +26,6 @@ from signaldesk.indicators import enrich, summarize
 from signaldesk.macro import demo_fred_bundle, rolling_macro_regime
 from signaldesk.markets import US
 from signaldesk.models import (
-    AnalysisResult,
     BacktestOverlayOptions,
     BacktestRequest,
     RuleSettings,
@@ -474,27 +473,8 @@ def test_backtest_api_portfolios_isolation_cache_clear_and_lan_boundary(tmp_path
         assert client.post("/api/cache/backtest/clear", headers=lan_headers).status_code == 403
 
 
-def test_ai_review_position_agnostic_and_strict_schema():
-    """验证 AI 复核去模拟仓位干扰、标准紧凑 Schema 与旧记录向后兼容。"""
-    schema = AnalysisResult.strict_output_schema()
-    assert schema["additionalProperties"] is False
-    for field in ("stance_tag", "conclusion", "action", "key_levels", "evidence", "risks", "confirmation_conditions", "data_as_of"):
-        assert field in schema["required"]
-
-    # 旧版缺少 stance_tag / key_levels 的历史记录依然无损反序列化
-    legacy = AnalysisResult.model_validate(
-        {
-            "conclusion": "趋势偏强，等回踩再评估。",
-            "action": "observe",
-            "evidence": ["[趋势] 站稳 MA200"],
-            "risks": ["波动偏高"],
-            "confirmation_conditions": ["回踩买区企稳"],
-            "data_as_of": "2026-11-19T21:00:00Z",
-        }
-    )
-    assert legacy.stance_tag == ""
-    assert legacy.key_levels == []
-
+def test_safe_snapshot_remains_position_agnostic():
+    """验证 safe_snapshot 剥离持仓股数、权重与成本字段。"""
     snap = safe_snapshot(
         {
             "symbol": "NVDA.US",
@@ -513,9 +493,6 @@ def test_ai_review_position_agnostic_and_strict_schema():
     assert "position_weight_percent" not in snap
     assert "long_position_assigned" not in snap
     assert "watch_only" not in snap["long_plan"]
-    # OpenAI Structured Outputs strict schema 不应残留 "default" 键
-    for prop in schema["properties"].values():
-        assert "default" not in prop
 
 
 def test_audit_regressions_spy_gap_cross_market_rebal_cost_scale_and_sortino():

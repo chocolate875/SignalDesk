@@ -22,13 +22,12 @@ def test_api_local_session_and_cross_origin_boundary(client):
     assert client.get("/api/bootstrap", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
 
 
-def test_detail_and_send_preview_do_not_expose_account_fields(client):
+def test_detail_and_agent_scope_do_not_expose_account_fields(client):
     client.get("/api/bootstrap")
     detail = client.get("/api/stock/NVDA.US?timeframe=15m&session=regular").json()
     assert detail["rows"] and detail["summary"]["score"] is not None
-    preview = client.get("/api/analysis/preview/NVDA.US").json()
-    assert preview["source"] == "demo"
-    assert "broker_quantity" not in str(preview) and "cost_price" not in str(preview)
+    assert client.get("/api/analysis/preview/NVDA.US").status_code == 404
+    assert client.post("/api/analysis/NVDA.US", json={}).status_code in {404, 405}
     assert client.get("/api/stock/NVDA.US?timeframe=1s").status_code == 400
     assert client.post("/api/orders", json={}).status_code in [404, 405]
 
@@ -62,7 +61,7 @@ def test_weights_invalid_and_oversubscribed_allocation_rejected(client):
     assert client.get("/api/settings").json()["credentials"] == {"longport": False, "qq": False}
 
 
-def test_default_daily_view_quote_and_codex_share_the_same_close(client):
+def test_default_daily_view_and_quote_share_the_same_close(client):
     dashboard = client.get("/api/bootstrap").json()
     detail = client.get("/api/stock/NVDA.US").json()
     current, previous = detail["rows"][-1], detail["rows"][-2]
@@ -71,13 +70,7 @@ def test_default_daily_view_quote_and_codex_share_the_same_close(client):
     assert stock["quote"]["last"] == stock["long_plan"]["close"] == current["close"]
     assert stock["quote"]["prev_close"] == previous["close"]
     assert stock["quote"]["timestamp"] == detail["summary"]["as_of"]
-    preview = client.get("/api/analysis/preview/NVDA.US").json()
-    assert preview["investment_horizon"] == "long"
-    assert preview["technical"]["day:regular"]["as_of"] == detail["summary"]["as_of"]
-    assert preview["research"]["curve"]["as_of"] == dashboard["curve"]["as_of"]
     assert dashboard["gold"]["available"] is True and dashboard["gold"]["price"] > 0
-    assert preview["research"]["gold"]["available"] is True
-    assert preview["research"]["gold"]["price"] == dashboard["gold"]["price"]
     assert all(event["sleeve"] == "long" for event in dashboard["events"])
 
 
@@ -153,14 +146,6 @@ def test_forecast_levels_rating_and_safe_snapshot_privacy(client):
         assert wt["available"] is True
         assert wt["trend"]["direction"] in {"uptrend", "downtrend", "sideways"}
         assert wt["trend"]["channel"]["available"] is True
-
-    preview = client.get("/api/analysis/preview/NVDA.US").json()
-    assert "forecast" in preview
-    assert "wave_trend" in preview and preview["wave_trend"]["available"] is True
-    assert preview["forecast"]["rating"]["code"] in {"strong_buy", "buy", "hold", "reduce", "sell"}
-    assert "broker_quantity" not in str(preview)
-    assert "cost_price" not in str(preview)
-    assert "net_assets" not in str(preview)
 
 
 def test_favicon_routes_return_icon_media_types(client):

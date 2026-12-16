@@ -11,7 +11,6 @@ from threading import RLock
 from uuid import uuid4
 
 from . import demo
-from .agent_bridge import AgentHub, AntigravityAcpBridge
 from .backtest import (
     BACKTEST_DISCLAIMER,
     BACKTEST_VERSION,
@@ -26,7 +25,6 @@ from .backtest import (
 )
 from .broker_oauth import BrokerOAuth, OAuthError
 from .calendar import NY, bar_end, calendar, latest_expected_end, session_for
-from .codex_bridge import CodexBridge
 from .events import EventEngine
 from .execution import FEE_MODEL_LABELS, SHARE_ROUNDING_LABELS, SLIPPAGE_MODE_LABELS
 from .extended_hours import summarize_extended_hours
@@ -128,9 +126,6 @@ class Monitor:
         self.notifications = NotificationDispatcher(store, self.vault, self.settings.qq)
         self.notifications.delivery_enabled = self.settings.mode == "live"
         self.notifications.pause_ordinary = self.settings.pause_ordinary
-        self.codex = CodexBridge(store, self.settings.codex)
-        self.antigravity = AntigravityAcpBridge(store, self.settings.antigravity)
-        self.agents = AgentHub(store, self.settings, codex=self.codex, antigravity=self.antigravity)
         self.frames = {}
         self.summaries = {}
         self.wave_trends = {}
@@ -255,7 +250,6 @@ class Monitor:
         self.notifications.qq.configure(value.qq)
         self.notifications.delivery_enabled = value.mode == "live"
         self.notifications.pause_ordinary = value.pause_ordinary
-        self.agents.update_settings(value)
         self.last_probe = 0
         self.watchlist_retry_at = 0
         if value.history != prev_history:
@@ -341,8 +335,6 @@ class Monitor:
             self.tasks = [
                 asyncio.create_task(self.run()),
                 asyncio.create_task(self.notifications.run()),
-                asyncio.create_task(self.codex.run()),
-                asyncio.create_task(self.antigravity.run()),
                 asyncio.create_task(self.refresh_macro()),
             ]
 
@@ -1251,7 +1243,7 @@ class Monitor:
                 action_meaning = "个股触发单日巨震或短波跃升急跌，防接飞刀冷静期暂不提示低吸"
                 c_reason = (cooling.get("reasons") or ["近期波动剧烈"])[0]
                 headline = f"防接飞刀冷静期：{c_reason}（{val_brief}）。"
-                next_step = f"暂缓机械低吸，等待连续 2–3 日不破新低或短波回落，并结合官方 Agent 核对事件归因。{exp_note}"
+                next_step = f"暂缓机械低吸，等待连续 2–3 日不破新低或短波回落，并结合基本面与事件公告核对归因。{exp_note}"
             elif held and (state == "weak" or len(risks) >= 2):
                 action, tone, priority = "转弱警惕", "warning", 4
                 action_meaning = "持仓标的当前日线结构走弱或技术风险提示较多，需关注回撤防守"
@@ -1263,7 +1255,7 @@ class Monitor:
                     else (
                         f"高波动基金建议尽快设置止损防守位并控制杠杆仓位。{exp_note}"
                         if is_leveraged
-                        else f"建议补充计划失效价并观察后续日线能否止跌走强，必要时使用 Codex 手动复核。{exp_note}"
+                        else f"建议补充计划失效价并观察后续日线能否止跌走强，必要时结合基本面复核。{exp_note}"
                     )
                 )
             elif watch_only and state == "strong" and not risks and macro_cooling_only:
@@ -1281,7 +1273,7 @@ class Monitor:
                     else (
                         f"可结合回撤分位与美债利率环境分批关注回踩买点；杠杆类产品须严设止损。{exp_note}"
                         if is_fund
-                        else f"可结合估值水平与参考买点设定观察计划，或点击生成 Codex 总结复核。{exp_note}"
+                        else f"可结合估值水平与参考买点设定观察计划，并按收盘节奏复核。{exp_note}"
                     )
                 )
             elif held and state == "strong" and not risks:
@@ -1322,9 +1314,9 @@ class Monitor:
                     action_meaning = "观察标的走势中性震荡，等待趋势方向或回踩买点更清晰"
                     headline = f"观察标的走势中性震荡{trait_suffix}（{val_brief}）。"
                     next_step = (
-                        "持续跟踪回撤分位、趋势通道与美债利率变化；需要时可手动触发 Codex 总结。"
+                        "持续跟踪回撤分位、趋势通道与美债利率变化。"
                         if is_fund
-                        else "持续跟踪趋势方向演变及估值性价比；需要时可手动触发 Codex 总结。"
+                        else "持续跟踪趋势方向演变及估值性价比。"
                     )
 
         return {
@@ -1450,14 +1442,15 @@ class Monitor:
                 ),
             },
             "events": self.store.events(self.settings.mode, 70, sleeve="long"),
-            "analyses": [
-                {k: v for k, v in a.items() if k != "snapshot"}
-                for a in self.store.analyses(source=self.settings.mode)
-            ],
             "channels": {
-                "codex": self.codex.public_status(),
-                "antigravity": self.antigravity.public_status(),
-                "agents": self.agents.public_status(),
+                "agent_api": {
+                    "status": "ready" if self.settings.agent_api.enabled else "disabled",
+                    "detail": (
+                        "本机脱敏 Agent 接口已启用（/api/agent/bootstrap）"
+                        if self.settings.agent_api.enabled
+                        else "本机 Agent 接口已在设置中停用"
+                    ),
+                },
             },
             "summary": {
                 "count": len(stocks),
@@ -3187,11 +3180,8 @@ class Monitor:
         for src in (active_mode, f"macro-{active_mode}", bt_source):
             bars = self.store.bars(src, sym, "day", count=2000)
             if len(bars) >= 60:
-                # 实盘回测临时分区若末根超过 5 个自然日且任一可用历史源在线，先尝试刷新，失败则优雅回退缓存
-                can_refresh_bt = self.feed is not None or (
-                    self.settings.history.public_fallback_enabled
-                    and self.settings.history.public_backtest_history
-                )
+                # 实盘回测临时分区仅走免代理公开源（东财/腾讯），绝不调用长桥；末根超 5 日时尝试刷新，失败优雅回退缓存
+                can_refresh_bt = bool(self.settings.history.public_fallback_enabled)
                 if src == "backtest-live" and active_mode == "live" and can_refresh_bt:
                     try:
                         last_dt = datetime.fromisoformat(str(bars[-1]["timestamp"]).replace("Z", "+00:00"))

@@ -3,7 +3,6 @@ import {
   Activity,
   ArrowRight,
   Bell,
-  Bot,
   ChevronDown,
   CircleDot,
   ClipboardCheck,
@@ -44,7 +43,6 @@ import {
   pricePrefix,
   isValidDashboard,
   ticker,
-  type AgentProviderId,
   type Dashboard,
   type Detail,
   type EvalMode,
@@ -668,7 +666,6 @@ export default function App() {
       }
     | undefined
   >(undefined);
-  const [preview, setPreview] = useState<any>(null);
   const [deliveries, setDeliveries] = useState<any[] | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("summary");
   const [syncingWatchlist, setSyncingWatchlist] = useState(false);
@@ -1053,38 +1050,6 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [evalMode, data?.mode, selected, activeQuoteSig, refreshLiveEval]);
 
-  const [selectedAgent, setSelectedAgent] = useState<AgentProviderId | null>(
-    null,
-  );
-  const effectiveAgent = useMemo<AgentProviderId>(() => {
-    if (selectedAgent) return selectedAgent;
-    const hub = data?.channels?.agents;
-    const def: AgentProviderId =
-      hub?.default_agent === "antigravity" ? "antigravity" : "codex";
-    const providers = hub?.providers;
-    if (providers) {
-      if (providers[def]?.configured) return def;
-      const alt: AgentProviderId =
-        def === "antigravity" ? "codex" : "antigravity";
-      if (providers[alt]?.configured) return alt;
-    }
-    return def;
-  }, [selectedAgent, data?.channels]);
-
-  const stockAnalyses = useMemo(
-    () =>
-      (data?.analyses ?? []).filter(
-        (a) =>
-          a.symbol === selected &&
-          a.source === data?.mode &&
-          a.scope === "long_value",
-      ),
-    [data?.analyses, selected, data?.mode],
-  );
-  const analysis = useMemo(
-    () => stockAnalyses.find((a) => (a.agent ?? "codex") === effectiveAgent),
-    [stockAnalyses, effectiveAgent],
-  );
   const currentDetail =
     stock && detail?.stock?.symbol === selected && detail.mode === data?.mode
       ? detail
@@ -1186,34 +1151,6 @@ export default function App() {
       await api(`/watchlist/${target.symbol}`, { method: "DELETE" });
       notify(`已移出本地观察 ${ticker(target.symbol)}`);
       await refresh();
-    } catch (e: any) {
-      notify(e.message);
-    }
-  }
-
-  async function analyze(agentOverride?: AgentProviderId) {
-    if (!stock) return;
-    const targetAgent = agentOverride ?? effectiveAgent;
-    setSelectedAgent(targetAgent);
-    setInspectorTab("codex");
-    const agentName =
-      targetAgent === "antigravity" ? "Antigravity CLI (ACP)" : "Codex CLI";
-    try {
-      await api(`/analysis/${stock.symbol}`, {
-        method: "POST",
-        body: JSON.stringify({ agent: targetAgent }),
-      });
-      notify(`已手动提交 ${agentName} 复核任务；行情监控继续运行`);
-      await refresh();
-    } catch (e: any) {
-      notify(e.message);
-    }
-  }
-
-  async function showPreview() {
-    if (!stock) return;
-    try {
-      setPreview(await api(`/analysis/preview/${stock.symbol}`));
     } catch (e: any) {
       notify(e.message);
     }
@@ -1630,15 +1567,6 @@ export default function App() {
                         计划
                       </button>
                     )}
-                    <button
-                      type="button"
-                      className="button primary"
-                      onClick={() => openInspectorTab("codex")}
-                      title="打开本地官方 Agent 长期复核面板（Antigravity ACP / Codex）"
-                    >
-                      <Bot size={14} />
-                      AI 复核
-                    </button>
                     {!lanView && canDeleteSelected && (
                       <button
                         type="button"
@@ -2028,10 +1956,6 @@ export default function App() {
               }
             }}
             onRefreshLiveEval={refreshLiveEval}
-            activeAgent={effectiveAgent}
-            onSelectAgent={setSelectedAgent}
-            analysis={analysis}
-            stockAnalyses={stockAnalyses}
             events={data?.events ?? []}
             channels={data?.channels}
             mode={data?.mode ?? "demo"}
@@ -2046,8 +1970,6 @@ export default function App() {
                 presetTarget: sellLow ?? undefined,
               })
             }
-            onAnalyze={analyze}
-            onPreview={showPreview}
             onSelectSymbol={handleSelectSymbol}
             onOpenDeliveries={async () => {
               try {
@@ -2244,66 +2166,6 @@ export default function App() {
           onSaved={refresh}
           notify={notify}
         />
-      )}
-
-      {preview && (
-        <div
-          className="modal-shade"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setPreview(null);
-          }}
-        >
-          <section
-            className="small-modal preview-modal"
-            role="dialog"
-            aria-label="Agent脱敏发送预览"
-          >
-            <header className="modal-header">
-              <div>
-                <h2>Agent 脱敏发送预览</h2>
-              </div>
-              <button
-                type="button"
-                className="icon-button"
-                onClick={() => setPreview(null)}
-                aria-label="关闭预览"
-              >
-                <X size={20} />
-              </button>
-            </header>
-            <p className="notice preview-notice">
-              以下白名单脱敏内容将通过官方本地协议发送给当前所选 Agent（
-              {effectiveAgent === "antigravity"
-                ? "Antigravity CLI · ACP"
-                : "Codex CLI · exec"}
-              ）；不包含账户标识、股数、金额、成本或成交流水。
-            </p>
-            <pre>{JSON.stringify(preview, null, 2)}</pre>
-            <footer className="modal-footer">
-              <span>当前股票 {ticker(selected)}</span>
-              <button
-                type="button"
-                className="button secondary"
-                onClick={() => setPreview(null)}
-              >
-                关闭
-              </button>
-              <button
-                type="button"
-                className="button primary"
-                onClick={() => {
-                  setPreview(null);
-                  analyze(effectiveAgent);
-                }}
-              >
-                {effectiveAgent === "antigravity"
-                  ? "立即用 Antigravity 复核"
-                  : "立即用 Codex 复核"}
-                <ArrowRight size={15} />
-              </button>
-            </footer>
-          </section>
-        </div>
       )}
 
       {deliveries && (

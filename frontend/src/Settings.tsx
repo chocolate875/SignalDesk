@@ -290,15 +290,8 @@ export default function SettingsPanel({
       }
       const payloadSettings = {
         ...data.settings,
-        default_agent: data.settings.default_agent ?? "codex",
-        codex: {
-          ...data.settings.codex,
-          automatic: false,
-        },
-        antigravity: {
-          enabled: true,
-          timeout_seconds: 600,
-          ...(data.settings.antigravity ?? {}),
+        agent_api: {
+          enabled: data.settings.agent_api?.enabled ?? true,
         },
       };
       const saveRes = await api<{ saved?: boolean; rebuilding?: boolean }>(
@@ -329,7 +322,7 @@ export default function SettingsPanel({
     ["broker", "长桥数据", KeyRound],
     ["history", "历史与额度", Database],
     ["qq", "QQ官方机器人", Send],
-    ["codex", "Agent 复核", Bot],
+    ["agent_api", "Agent 接口", Bot],
     ["rules", "融合规则", SlidersHorizontal],
   ] as const;
   const histStatus: HistoryGovernanceStatus | null = data?.history_status ?? null;
@@ -529,8 +522,7 @@ export default function SettingsPanel({
                       </small>
                     </div>
                     <div className="notice">
-                      演示模式不会自动向 QQ 或 Codex
-                      发送事件。实盘数据与演示数据分开保存。
+                      演示模式不会自动向 QQ 发送事件。实盘数据与演示数据分开保存。
                     </div>
                   </>
                 )}
@@ -1146,17 +1138,12 @@ export default function SettingsPanel({
                         </div>
                         <div className="setting-row">
                           <div>
-                            <b>回测临时标的走公开源</b>
-                            <small>存入独立回测缓存，不占长桥额度。</small>
+                            <b>回测临时标的强制走公开源</b>
+                            <small>
+                              仅走东财/腾讯免代理源并存入独立回测缓存，绝不消耗长桥月度历史额度。
+                            </small>
                           </div>
-                          <input
-                            type="checkbox"
-                            aria-label="回测临时标的走公开源"
-                            checked={Boolean(histCfg.public_backtest_history)}
-                            onChange={(e) =>
-                              patch("history", "public_backtest_history", e.target.checked)
-                            }
-                          />
+                          <span className="pill-badge">已锁定</span>
                         </div>
                         <label className="field">
                           核心美股历史源
@@ -1338,104 +1325,127 @@ export default function SettingsPanel({
                     </button>
                   </>
                 )}
-                {tab === "codex" && (
-                  <>
-                    <h3>本地官方 Agent 长期复核</h3>
-                    <p className="muted">
-                      仅通过官方公开协议连接本机已安装的编码智能体 CLI（Google Antigravity 官方{" "}
-                      <code>agy acp</code> 与 OpenAI 官方 <code>codex exec</code>
-                      ），拒绝任何非官方桥接或包装器。
-                    </p>
-                    <div className="notice">
-                      所有 Agent 均强制为手动触发、只读隔离运行（ACP 关闭客户端文件读写与终端权限），仅发送白名单脱敏快照，绝不传出账户标识、股数、成本与资金流水。
-                    </div>
-                    <label className="field">
-                      默认首选 Agent
-                      <select
-                        value={data.settings.default_agent ?? "codex"}
-                        onChange={(e) =>
-                          patch(null, "default_agent", e.target.value)
-                        }
-                      >
-                        <option value="antigravity">
-                          Google Antigravity CLI（官方 ACP · agy acp）
-                        </option>
-                        <option value="codex">
-                          OpenAI Codex CLI（官方非交互 · codex exec）
-                        </option>
-                      </select>
-                    </label>
+                {tab === "agent_api" && (() => {
+                  const agentEnabled = data.settings.agent_api?.enabled ?? true;
+                  const baseOrigin =
+                    typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8765";
+                  const curlSnippet = `curl -c sd_agent.cookie "${baseOrigin}/api/agent/bootstrap"
+curl -b sd_agent.cookie "${baseOrigin}/api/dashboard"
+curl -b sd_agent.cookie "${baseOrigin}/api/backtest/workbench/schema"`;
+                  const pythonSnippet = `import httpx
 
-                    <div className="setting-row">
-                      <div>
-                        <b>启用 Google Antigravity CLI（官方 ACP）</b>
-                        <small>
-                          使用官方 Agent Client Protocol（<code>agy acp</code> JSON-RPC 2.0 over stdio）；首次登录可执行{" "}
-                          <code>agy acp --login</code> 或配置 <code>GEMINI_API_KEY</code>。
-                        </small>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={data.settings.antigravity?.enabled ?? true}
-                        onChange={(e) =>
-                          patch("antigravity", "enabled", e.target.checked)
-                        }
-                      />
-                    </div>
-                    <label className="field">
-                      Antigravity 单次超时 / 秒
-                      <input
-                        type="number"
-                        min="15"
-                        max="900"
-                        value={data.settings.antigravity?.timeout_seconds ?? 600}
-                        onChange={(e) =>
-                          patch(
-                            "antigravity",
-                            "timeout_seconds",
-                            Number(e.target.value),
-                          )
-                        }
-                      />
-                    </label>
+with httpx.Client(base_url="${baseOrigin}", trust_env=False) as c:
+    c.get("/api/agent/bootstrap").raise_for_status()
+    dash = c.get("/api/dashboard").json()          # 脱敏实盘行情与指标
+    schema = c.get("/api/backtest/workbench/schema").json()
+    res = c.post("/api/backtest/workbench/action", json={
+        "action": "list_scripts",
+        "actor": "Agent",
+    }).json()`;
+                  const copySnippet = async (label: string, text: string) => {
+                    try {
+                      await navigator.clipboard.writeText(text);
+                      notify(`已复制 ${label}`);
+                    } catch {
+                      notify("复制失败，请手动选中复制");
+                    }
+                  };
+                  return (
+                    <>
+                      <h3>本机 Agent 脱敏接口</h3>
+                      <p className="muted">
+                        向本机外部 Agent（Antigravity / Codex / Claude Code 等）开放统一 HTTP 接口：支持读取脱敏实盘行情与操控全套回测工作台，硬性隔离持仓资金量与系统管理权限。
+                      </p>
 
-                    <div className="setting-row">
-                      <div>
-                        <b>启用 OpenAI Codex CLI（官方 codex exec）</b>
-                        <small>
-                          使用官方 <code>codex exec --output-schema</code>{" "}
-                          最小只读目录权限运行；首次登录可执行 <code>codex login</code>。
-                        </small>
+                      <div className="setting-row">
+                        <div>
+                          <b>启用本机 Agent 接口（127.0.0.1）</b>
+                          <small>
+                            关闭保存后 <code>/api/agent/bootstrap</code> 立即拒绝，存量 Agent 会话令牌同步作废；局域网始终返回 <code>403</code>。
+                          </small>
+                        </div>
+                        <input
+                          type="checkbox"
+                          aria-label="启用本机 Agent 接口"
+                          checked={agentEnabled}
+                          onChange={(e) =>
+                            patch("agent_api", "enabled", e.target.checked)
+                          }
+                        />
                       </div>
-                      <input
-                        type="checkbox"
-                        checked={data.settings.codex.enabled}
-                        onChange={(e) =>
-                          patch("codex", "enabled", e.target.checked)
-                        }
-                      />
-                    </div>
-                    <label className="field">
-                      Codex 单次超时 / 秒
-                      <input
-                        type="number"
-                        min="15"
-                        max="900"
-                        value={data.settings.codex.timeout_seconds}
-                        onChange={(e) =>
-                          patch(
-                            "codex",
-                            "timeout_seconds",
-                            Number(e.target.value),
-                          )
-                        }
-                      />
-                    </label>
-                    <div className="notice">
-                      发送脱敏个股估值、美债利率、日线结构、学术因子、风险预算及计划价距离。个股「AI 复核」面板可自由切换引擎或先查看脱敏预览。
-                    </div>
-                  </>
-                )}
+
+                      <div className="agent-api-boundary-grid">
+                        <div className="agent-api-card allow">
+                          <h4>允许操作范围</h4>
+                          <ul>
+                            <li>读取实盘报价、盘前盘后、前复权 K 线、技术指标、筹码、波浪、学术因子与宏观大势</li>
+                            <li>读写模拟策略组合、编写/运行本地 <code>.py</code> 策略脚本与因果体检</li>
+                            <li>执行单次回测、多起点矩阵、因子体检、实验账本与实时驱动页面画布</li>
+                          </ul>
+                        </div>
+                        <div className="agent-api-card deny">
+                          <h4>硬性安全隔离</h4>
+                          <ul>
+                            <li>自动剥离持仓股数、成本价、仓位权重、浮盈、净资产、现金与账户标识</li>
+                            <li>禁止访问设置、券商凭据、OAuth、局域网配对、开机自启与自选/收藏修改（返回 <code>403</code>）</li>
+                            <li>全栈严格只读，绝不提供任何下单或改仓写接口</li>
+                          </ul>
+                        </div>
+                      </div>
+
+                      <div className="agent-api-endpoints">
+                        <h4>核心接口一览</h4>
+                        <div className="agent-api-ep-list">
+                          {[
+                            ["GET", "/api/agent/bootstrap", "签发独立 agent 作用域会话 Cookie"],
+                            ["GET", "/api/dashboard · /api/macro", "脱敏实盘自选行情、评分与宏观四象限"],
+                            ["GET", "/api/stock/{symbol}", "个股前复权 K 线、筹码波浪与学术因子"],
+                            ["GET", "/api/backtest/workbench/schema", "回测工作台动作契约自描述"],
+                            ["POST", "/api/backtest/workbench/action", "实时操控回测页并推送结果至浏览器"],
+                          ].map(([methodTag, path, desc]) => (
+                            <div className="agent-api-ep-row" key={path}>
+                              <span className="agent-api-method">{methodTag}</span>
+                              <code>{path}</code>
+                              <span className="muted">{desc}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="agent-api-snippets">
+                        <div className="agent-api-snippet-block">
+                          <div className="agent-api-snippet-head">
+                            <b>Python (httpx) 最小接入模板</b>
+                            <button
+                              type="button"
+                              className="button secondary compact-btn"
+                              onClick={() => copySnippet("Python 调用模板", pythonSnippet)}
+                            >
+                              <Copy size={13} />
+                              复制 Python
+                            </button>
+                          </div>
+                          <pre className="agent-api-code">{pythonSnippet}</pre>
+                        </div>
+
+                        <div className="agent-api-snippet-block">
+                          <div className="agent-api-snippet-head">
+                            <b>curl 最小验证命令</b>
+                            <button
+                              type="button"
+                              className="button secondary compact-btn"
+                              onClick={() => copySnippet("curl 验证命令", curlSnippet)}
+                            >
+                              <Copy size={13} />
+                              复制 curl
+                            </button>
+                          </div>
+                          <pre className="agent-api-code">{curlSnippet}</pre>
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
                 {tab === "rules" && (
                   <>
                     <h3>可解释的融合规则</h3>

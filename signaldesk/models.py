@@ -14,7 +14,6 @@ def utcnow() -> datetime:
 
 Session = Literal["regular", "pre", "post", "overnight"]
 Sleeve = Literal["long", "short", "unassigned"]
-AgentProviderId = Literal["codex", "antigravity"]
 
 
 class StrictModel(BaseModel):
@@ -105,17 +104,10 @@ class QQSettings(StrictModel):
     target_openid: str = ""
 
 
-class CodexSettings(StrictModel):
-    enabled: bool = True
-    automatic: bool = False
-    daily_limit: int = Field(default=24, ge=0, le=500)
-    cooldown_minutes: int = Field(default=30, ge=1, le=1440)
-    timeout_seconds: int = Field(default=600, ge=15, le=900)
+class AgentApiSettings(StrictModel):
+    """阶段 6（agent-api-1.0.0）本机 Agent 专用脱敏接口开关。"""
 
-
-class AntigravitySettings(StrictModel):
     enabled: bool = True
-    timeout_seconds: int = Field(default=600, ge=15, le=900)
 
 
 HistoryProviderId = Literal["longport", "eastmoney", "tencent"]
@@ -136,23 +128,27 @@ class HistorySettings(StrictModel):
     us_core_provider: HistoryProviderId = "longport"
 
 
-class AnalyzeRequest(StrictModel):
-    agent: AgentProviderId | None = None
-
-
 class Settings(StrictModel):
     mode: Literal["demo", "live"] = "demo"
     desktop_notifications: bool = True
     pause_ordinary: bool = False
     sync_watchlist: bool = True
-    default_agent: AgentProviderId = "codex"
     rules: RuleSettings = Field(default_factory=RuleSettings)
     lan: LanSettings = Field(default_factory=LanSettings)
     qq: QQSettings = Field(default_factory=QQSettings)
-    codex: CodexSettings = Field(default_factory=CodexSettings)
-    antigravity: AntigravitySettings = Field(default_factory=AntigravitySettings)
+    agent_api: AgentApiSettings = Field(default_factory=AgentApiSettings)
     history: HistorySettings = Field(default_factory=HistorySettings)
     strategies_dir: str = Field(default="", max_length=260)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_legacy_ai_review_fields(cls, data: Any) -> Any:
+        """向下兼容旧版 SQLite settings JSON：自动忽略已移除的 codex/antigravity/default_agent 字段。"""
+        if isinstance(data, dict):
+            legacy = {"codex", "antigravity", "default_agent"}
+            if legacy.intersection(data.keys()):
+                return {k: v for k, v in data.items() if k not in legacy}
+        return data
 
     @field_validator("strategies_dir")
     @classmethod
@@ -161,34 +157,6 @@ class Settings(StrictModel):
         if "\x00" in text or "\n" in text or "\r" in text:
             raise ValueError("策略目录路径包含非法字符")
         return text
-
-
-class AnalysisResult(StrictModel):
-    stance_tag: str = Field(default="", max_length=60)
-    conclusion: str = Field(max_length=1500)
-    action: Literal["observe", "wait", "hold", "review_entry", "review_exit", "review_stop", "review_profit"]
-    key_levels: list[str] = Field(default_factory=list, max_length=6)
-    evidence: list[str] = Field(max_length=12)
-    risks: list[str] = Field(max_length=12)
-    confirmation_conditions: list[str] = Field(max_length=12)
-    data_as_of: str
-
-    @classmethod
-    def strict_output_schema(cls) -> dict:
-        """生成满足 OpenAI Structured Outputs / ACP 严格校验的 JSON Schema（全字段必填且无 default 键）。"""
-        schema = cls.model_json_schema()
-        props = schema.get("properties")
-        if isinstance(props, dict):
-            cleaned_props = {}
-            for key, spec in props.items():
-                if isinstance(spec, dict):
-                    cleaned_props[key] = {k: v for k, v in spec.items() if k != "default"}
-                else:
-                    cleaned_props[key] = spec
-            schema["properties"] = cleaned_props
-            schema["required"] = list(cleaned_props.keys())
-        schema["additionalProperties"] = False
-        return schema
 
 
 class Credentials(StrictModel):

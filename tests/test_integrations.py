@@ -4,7 +4,6 @@ from pathlib import Path
 import httpx
 import pytest
 
-from signaldesk.codex_bridge import command
 from signaldesk.models import Allocation, NotificationEnvelope, QQSettings
 from signaldesk.notifications import QQOfficial, qq_text
 from signaldesk.security import Vault, safe_child_environment, safe_snapshot
@@ -151,24 +150,6 @@ def test_vault_encrypted_and_private_snapshot(tmp_path, monkeypatch):
     assert "LONGPORT_ACCESS_TOKEN" not in child and "QQ_APP_SECRET" not in child
     assert "SIGNALDESK_VAULT_KEY" not in child
     assert "position_weight" not in qq_text(envelope())
-
-
-def test_exact_codex_permissions_not_legacy_full_read(tmp_path):
-    args = command("codex", tmp_path, {"model": "test-model"})
-    assert "--ignore-user-config" in args and "--ephemeral" in args
-    assert "--sandbox" not in args
-    joined = " ".join(args)
-    assert 'default_permissions="signaldesk-analysis"' in joined
-    assert str(tmp_path).replace("\\", "\\\\") in joined
-    assert "shell_tool" in args and "plugins" in args and "multi_agent" in args
-    assert ":root" not in joined
-    assert "--output-schema" in args
-    import tomllib
-
-    permissions_arg = next(value for value in args if value.startswith("permissions="))
-    parsed = tomllib.loads(permissions_arg)["permissions"]["signaldesk-analysis"]
-    assert set(parsed["filesystem"]) == {":minimal", str(tmp_path)}
-    assert not parsed["network"]["enabled"]
 
 
 def test_interrupted_delivery_and_dual_sleeve_reconciliation(tmp_path):

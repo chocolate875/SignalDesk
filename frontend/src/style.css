@@ -13359,3 +13359,162 @@ html.theme-switching *::after {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* 阶段 6：设置页「Agent 接口」控制中心 */
+.agent-api-boundary-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.agent-api-card {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--panel-alt);
+}
+
+.agent-api-card.allow {
+  border-color: var(--tone-positive-bd);
+}
+
+.agent-api-card.deny {
+  border-color: var(--tone-danger-bd);
+}
+
+.agent-api-card h4 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.agent-api-card.allow h4 {
+  color: var(--tone-positive-fg);
+}
+
+.agent-api-card.deny h4 {
+  color: var(--tone-danger-fg);
+}
+
+.agent-api-card ul {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--sub);
+}
+
+.agent-api-endpoints {
+  margin-top: 14px;
+}
+
+.agent-api-endpoints h4 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.agent-api-ep-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agent-api-ep-row {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 12.5px;
+}
+
+.agent-api-method {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--soft-blue-bg);
+  color: var(--accent);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.agent-api-ep-row code {
+  font-size: 12px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-api-snippets {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.agent-api-snippet-block {
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--panel-alt);
+  overflow: hidden;
+}
+
+.agent-api-snippet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12.5px;
+}
+
+.agent-api-code {
+  margin: 0;
+  padding: 10px 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text);
+  overflow-x: auto;
+  background: var(--panel);
+}
+
+.pill-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--soft-blue-bg);
+  border: 1px solid var(--soft-blue-bd);
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .agent-api-boundary-grid {
+    grid-template-columns: 1fr;
+  }
+  .agent-api-ep-row {
+    grid-template-columns: 48px minmax(0, 1fr);
+  }
+  .agent-api-ep-row .muted {
+    grid-column: 1 / -1;
+  }
+}
