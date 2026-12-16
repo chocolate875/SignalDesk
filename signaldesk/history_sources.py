@@ -823,9 +823,9 @@ class HistoryBudgetManager:
         public_chain = ["eastmoney", "tencent"] if settings.public_fallback_enabled else []
         lp_chain = ["longport"] if (longport_available and longport_allowed) else []
 
-        # 1) 宏观 22 只基准 ETF：优先免代理直连源（立省 22 个长桥月度名额）
-        if resolved == "macro-live-fwd-v3" and settings.public_macro_benchmarks and public_chain:
-            return [*public_chain, *lp_chain]
+        # 1) 宏观 22 只基准 ETF：强制只走东财/腾讯免代理公开源，绝不调用长桥
+        if resolved == "macro-live-fwd-v3":
+            return list(public_chain) if public_chain else ["eastmoney", "tencent"]
 
         # 2) 回测临时试测标的：优先免代理直连源，零消耗长桥月度名额
         if resolved == "backtest-live-fwd-v3" and settings.public_backtest_history and public_chain:

@@ -101,11 +101,10 @@ def test_longport_quota_reuse_soft_limit_and_routing(tmp_path):
     ok_301, r_301 = mgr.can_use_longport("NEW.US", cfg, {"NEW.US": month}, manual=True, now=now)
     assert ok_301 is False and r_301 == "301607_blocked"
 
-    # 4) 混合职责分流路由校验
+    # 4) 混合职责分流路由校验（宏观 22 只基准 ETF 严禁调用长桥）
     assert mgr.provider_plan("SPY.US", "macro-live", cfg, longport_allowed=True, longport_available=True) == [
         "eastmoney",
         "tencent",
-        "longport",
     ]
     assert mgr.provider_plan("AVGO.US", "backtest-live", cfg, longport_allowed=True, longport_available=True) == [
         "eastmoney",

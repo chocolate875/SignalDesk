@@ -283,10 +283,13 @@ class Monitor:
             return self._benchmark_frame(mode, "SPY.US")
 
     def _benchmark_frame(self, mode: str, symbol: str):
-        frames = (self.frames.get((mode, symbol, "day")), self.macro_frames.get((mode, symbol)))
+        macro_frame = self.macro_frames.get((mode, symbol))
+        if macro_frame is not None and len(macro_frame) >= 200:
+            return macro_frame
+        frames = (macro_frame, self.frames.get((mode, symbol, "day")))
         return max(
             (frame for frame in frames if frame is not None and not frame.empty),
-            key=lambda frame: (frame["timestamp"].iloc[-1], len(frame)),
+            key=lambda frame: (len(frame) >= 200, frame["timestamp"].iloc[-1], len(frame)),
             default=None,
         )
 
@@ -2017,6 +2020,7 @@ class Monitor:
         )
 
         last_err_msg = ""
+        split_tail_fallback: tuple[str, list[dict]] | None = None
         for prov in plan:
             switching = prev_provider is not None and prev_provider != prov
             need_full = (action == "full") or switching or (len(existing) < 60) or bool(existing_split_gaps)
@@ -2070,11 +2074,22 @@ class Monitor:
             if not bars:
                 continue
 
-            # 未复权拆股断点质检：候选源自身若含未复权阶跃断点（如 2:1 拆股未前复权），严禁覆盖本地干净缓存
+            # 未复权拆股断点质检：候选源自身若含未复权阶跃断点（如 2025-12-05 2:1 拆股），优先尝试其他干净复权源；
+            # 若本地缓存残缺（< 20 根），暂存“最后拆股日之后”的干净无断点尾段兜底，避免长期卡在 1 根待补齐
             incoming_split_gaps = detect_unadjusted_split_gaps(bars, market=venue)
             if incoming_split_gaps:
+                last_gap_date = str(incoming_split_gaps[-1].get("date") or "")
+                if last_gap_date and len(existing) < 20:
+                    post_tail = [
+                        b
+                        for b in bars
+                        if str(b.get("timestamp") or "")[:10] >= last_gap_date
+                    ]
+                    if len(post_tail) >= 60 and not detect_unadjusted_split_gaps(post_tail, market=venue):
+                        if split_tail_fallback is None or len(post_tail) > len(split_tail_fallback[1]):
+                            split_tail_fallback = (prov, post_tail)
                 last_err_msg = (
-                    f"候选源 {prov} 检测到未复权拆股断点（{incoming_split_gaps[-1]['date']}），"
+                    f"候选源 {prov} 检测到未复权拆股断点（{last_gap_date}），"
                     "已跳过并尝试其他干净复权源"
                 )
                 continue
@@ -2116,7 +2131,7 @@ class Monitor:
                         except Exception:
                             pass
 
-            full_replace = switching or shifted or bool(existing_split_gaps) or (not existing)
+            full_replace = switching or shifted or bool(existing_split_gaps) or (not existing) or (len(existing) < 20)
             changed = (
                 self.store.replace_bars(source, sym, "day", bars)
                 if full_replace
@@ -2127,9 +2142,19 @@ class Monitor:
             )
             return bool(changed), prov, full_replace
 
+        if split_tail_fallback is not None:
+            fb_prov, fb_bars = split_tail_fallback
+            changed = self.store.replace_bars(source, sym, "day", fb_bars)
+            self.history_budget.record_provider(
+                source, sym, fb_prov, last_bar_date=last_bar_date_str(fb_bars, venue)
+            )
+            return bool(changed), fb_prov, True
+
         if reasons_out is not None:
             if last_err_msg:
                 reasons_out[sym] = last_err_msg
+            elif self.store._bar_source(source) == "macro-live-fwd-v3":
+                reasons_out[sym] = "东方财富与腾讯公开历史源暂未返回数据，将在后台自动重试"
             elif lp_reason == "301607_blocked":
                 reasons_out[sym] = "受长桥月度历史 K 线额度限制（301607）且公开源暂未返回数据，可先选用已缓存标的回测"
             elif lp_reason == "soft_limit_reached":
@@ -2168,9 +2193,7 @@ class Monitor:
             ):
                 targets.append((symbol, "live"))
 
-        monitored = {s for s, _ in targets}
-        targets.extend((symbol, "macro-live") for symbol in MACRO_BENCHMARK_SYMBOLS if symbol not in monitored)
-
+        # 宏观 22 只基准 ETF 由 refresh_macro() 独立经东财/腾讯拉取，严禁走长桥历史链路
         for symbol, source in targets:
             await asyncio.sleep(0)
             if self.feed is not feed or self.settings.mode != "live":
@@ -2279,13 +2302,61 @@ class Monitor:
         self.next_history_check = time.monotonic() + SYNC_INTERVAL
         self.history_backfill_task = asyncio.create_task(self._backfill_missing_history(symbols))
 
+    async def _refresh_macro_benchmarks_public(self) -> None:
+        """独立于 LongPort 刷新 22 只市场大势基准与行业 ETF（仅走东财/腾讯免代理公开源）。"""
+        now_utc = utcnow()
+        end = latest_expected_end(now_utc - timedelta(minutes=2), "day", "regular", US)
+        if end is None:
+            return
+        for symbol in MACRO_BENCHMARK_SYMBOLS:
+            await asyncio.sleep(0)
+            if self.settings.mode != "live":
+                return
+            if time.monotonic() < self.history_retry_at.get(f"macro:{symbol}", 0):
+                continue
+            with self.frame_lock:
+                frame = self.macro_frames.get(("live", symbol))
+            action = self._history_action(frame, end, US, min_bars=250)
+            if action is None:
+                continue
+            changed, prov_used, _ = await self._fetch_and_persist_daily(
+                symbol, "macro-live", action=action, manual=False
+            )
+            if prov_used is None:
+                self.history_retry_at[f"macro:{symbol}"] = time.monotonic() + 600
+                continue
+            if changed:
+                all_bars = self.store.bars("macro-live", symbol, "day")
+                if all_bars:
+                    enriched = await asyncio.to_thread(enrich, all_bars, "day", utcnow(), self.settings.rules)
+                    with self.frame_lock:
+                        self.macro_frames[("live", symbol)] = enriched
+                        self.macro_cache = None
+                        if symbol == "SPY.US":
+                            self.academic_factors.clear()
+                            self.forecast_cache.clear()
+                            self.live_eval_cache.clear()
+            with self.frame_lock:
+                updated = self.macro_frames.get(("live", symbol))
+            if self._history_action(updated, end, US, min_bars=250) is not None:
+                self.history_retry_at[f"macro:{symbol}"] = time.monotonic() + 900
+
     async def refresh_macro(self):
         curve_retry = 0.0
         fred_retry = 0.0
         gold_retry = 0.0
+        bench_retry = 0.0
         while True:
             if self.settings.mode == "live":
                 now_mono = time.monotonic()
+                if now_mono >= bench_retry:
+                    try:
+                        await self._refresh_macro_benchmarks_public()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+                    bench_retry = time.monotonic() + 300
                 if now_mono >= curve_retry:
                     try:
                         now_utc = utcnow()

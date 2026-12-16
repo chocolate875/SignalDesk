@@ -23,7 +23,6 @@ import {
 
 type ModalTab = "overview" | "sectors" | "cross_asset" | "methodology";
 type SectorPeriod = "1d" | "5d" | "20d" | "60d";
-type HeatmapScope = "market" | "watchlist";
 
 function heatTierClass(val: number | null): string {
   if (val == null || !Number.isFinite(val)) return "heat-muted";
@@ -43,16 +42,13 @@ function periodReturn(item: MacroSectorItem, period: SectorPeriod): number | nul
   return item.ret_20d_pct;
 }
 
-/** 板块热力与风格轮动分页：全市场 11 大 GICS 行业 + 自选聚合对照 */
+/** 板块热力与风格轮动分页：全市场 11 大 GICS 行业与半导体前瞻 */
 function SectorHeatmapView({
   macro,
-  stocks,
 }: {
   macro: MacroRegime | undefined;
-  stocks: Stock[];
 }) {
   const [period, setPeriod] = useState<SectorPeriod>("20d");
-  const [scope, setScope] = useState<HeatmapScope>("market");
   const sectors = macro?.sectors;
   const breadth = sectors?.breadth;
   const style = sectors?.style;
@@ -66,13 +62,6 @@ function SectorHeatmapView({
     });
     return list;
   }, [sectors, period]);
-
-  const watchlistTiles = useMemo(() => {
-    return [...stocks]
-      .filter((s) => s.change_percent != null)
-      .sort((a, b) => (b.change_percent ?? -999) - (a.change_percent ?? -999))
-      .slice(0, 24);
-  }, [stocks]);
 
   return (
     <div className="sector-tab-wrap">
@@ -189,111 +178,58 @@ function SectorHeatmapView({
       </div>
 
       <div className="sector-controls">
-        <div className="sector-seg" role="group" aria-label="热力图范围">
-          <button
-            type="button"
-            className={scope === "market" ? "active" : ""}
-            onClick={() => setScope("market")}
-          >
-            全市场 11 大板块
-          </button>
-          <button
-            type="button"
-            className={scope === "watchlist" ? "active" : ""}
-            onClick={() => setScope("watchlist")}
-          >
-            我的自选聚合（当日）
-          </button>
+        <span className="muted-tag">美股 11 大行业 ETF + 半导体</span>
+        <div className="sector-seg" role="group" aria-label="板块统计周期">
+          {(
+            [
+              ["1d", "1日"],
+              ["5d", "5日"],
+              ["20d", "20日"],
+              ["60d", "60日"],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              className={period === id ? "active" : ""}
+              onClick={() => setPeriod(id)}
+            >
+              {label}
+            </button>
+          ))}
         </div>
-
-        {scope === "market" && (
-          <div className="sector-seg" role="group" aria-label="板块统计周期">
-            {(
-              [
-                ["1d", "1日"],
-                ["5d", "5日"],
-                ["20d", "20日"],
-                ["60d", "60日"],
-              ] as const
-            ).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                className={period === id ? "active" : ""}
-                onClick={() => setPeriod(id)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        )}
       </div>
 
-      {scope === "market" ? (
-        <>
-          <div className="sector-heat-grid" role="list" aria-label="美股全市场板块热力图">
-            {sortedMarketItems.map((item) => {
-              const ret = periodReturn(item, period);
-              const rs = period === "60d" ? item.rs_60d_pct : item.rs_20d_pct;
-              return (
-                <article
-                  key={item.symbol}
-                  role="listitem"
-                  className={`heat-tile ${heatTierClass(ret)} ${!item.core ? "heat-tile-aux" : ""}`}
-                  title={`${item.name}（${item.ticker}）· ${item.group_label} · ${item.trend_state}${item.as_of ? ` · 截至 ${item.as_of}` : ""}`}
-                >
-                  <div className="heat-tile-top">
-                    <span className="heat-tile-name">{item.name}</span>
-                    <span className="heat-tile-group">{item.group_label}</span>
-                  </div>
-                  <strong className="heat-tile-val">
-                    {ret != null ? `${ret >= 0 ? "+" : ""}${fmt(ret, 2)}%` : "待补齐"}
-                  </strong>
-                  <div className="heat-tile-foot">
-                    <span>{item.ticker}</span>
-                    <span>
-                      {rs != null
-                        ? `RS ${rs >= 0 ? "+" : ""}${fmt(rs, 1)}%`
-                        : item.trend_state}
-                    </span>
-                  </div>
-                </article>
-              );
-            })}
-          </div>
-        </>
-      ) : (
-        <>
-          {watchlistTiles.length > 0 ? (
-            <div className="sector-heat-grid" role="list" aria-label="我的自选股当日热力图">
-              {watchlistTiles.map((s) => (
-                <article
-                  key={s.symbol}
-                  role="listitem"
-                  className={`heat-tile ${heatTierClass(s.change_percent)}`}
-                  title={`${s.name || ticker(s.symbol)}（${s.symbol}）· ${s.market.name}`}
-                >
-                  <div className="heat-tile-top">
-                    <span className="heat-tile-name">{ticker(s.symbol)}</span>
-                    <span className="heat-tile-group">{s.market.name}</span>
-                  </div>
-                  <strong className="heat-tile-val">
-                    {s.change_percent != null
-                      ? `${s.change_percent >= 0 ? "+" : ""}${fmt(s.change_percent, 2)}%`
-                      : "—"}
-                  </strong>
-                  <div className="heat-tile-foot">
-                    <span className="heat-tile-subname">{s.name || "观察标的"}</span>
-                    <span>{s.verdict?.action ?? ""}</span>
-                  </div>
-                </article>
-              ))}
-            </div>
-          ) : (
-            <p className="muted">当前自选列表尚无有效当日涨跌幅数据。</p>
-          )}
-        </>
-      )}
+      <div className="sector-heat-grid" role="list" aria-label="美股全市场板块热力图">
+        {sortedMarketItems.map((item) => {
+          const ret = periodReturn(item, period);
+          const rs = period === "60d" ? item.rs_60d_pct : item.rs_20d_pct;
+          return (
+            <article
+              key={item.symbol}
+              role="listitem"
+              className={`heat-tile ${heatTierClass(ret)} ${!item.core ? "heat-tile-aux" : ""}`}
+              title={`${item.name}（${item.ticker}）· ${item.group_label} · ${item.trend_state}${item.as_of ? ` · 截至 ${item.as_of}` : ""}`}
+            >
+              <div className="heat-tile-top">
+                <span className="heat-tile-name">{item.name}</span>
+                <span className="heat-tile-group">{item.group_label}</span>
+              </div>
+              <strong className="heat-tile-val">
+                {ret != null ? `${ret >= 0 ? "+" : ""}${fmt(ret, 2)}%` : "待补齐"}
+              </strong>
+              <div className="heat-tile-foot">
+                <span>{item.ticker}</span>
+                <span>
+                  {rs != null
+                    ? `RS ${rs >= 0 ? "+" : ""}${fmt(rs, 1)}%`
+                    : item.trend_state}
+                </span>
+              </div>
+            </article>
+          );
+        })}
+      </div>
     </div>
   );
 }
@@ -950,7 +886,7 @@ function PillarCard({ pillar }: { pillar: MacroPillar }) {
 /** 居中全屏门户弹窗：市场大势四象限 + 下行风险水位 + 六分项指示灯 + 板块热力 + 跨资产黑天鹅诊断 */
 export function MacroRegimeModal({
   macro,
-  stocks = [],
+  stocks: _stocks = [],
   portfolioRisk,
   onSelectSymbol,
   onClose,
@@ -1056,7 +992,7 @@ export function MacroRegimeModal({
         </div>
 
         <div className="macro-modal-body">
-          {tab === "sectors" && <SectorHeatmapView macro={macro} stocks={stocks} />}
+          {tab === "sectors" && <SectorHeatmapView macro={macro} />}
           {tab === "cross_asset" && (
             <CrossAssetView
               macro={macro}

@@ -987,7 +987,7 @@ def compute_macro_regime(
     """严格因果合成六分项指示灯、四象限大势环境与红灯下行风险水位。"""
     series_raw = (fred_bundle or {}).get("series") or {}
     errors = (fred_bundle or {}).get("errors") or {}
-    source_label = "合成宏观数据" if demo else "FRED + 美国财政部 + LongPort"
+    source_label = "合成宏观数据" if demo else "东方财富/腾讯 + FRED"
 
     def get_pub(sid: str) -> list[tuple[str, float, datetime]]:
         return published_series(sid, series_raw.get(sid), now)
@@ -1339,7 +1339,7 @@ def compute_macro_regime(
             ),
             "as_of": rates_as_of,
             "released_at": dfii10[-1][2].isoformat() if dfii10 else None,
-            "source": "合成数据" if demo else "美国财政部 + FRED DFII10",
+            "source": "合成数据" if demo else f"{str((curve or {}).get('source') or '东方财富 (美债)')} + FRED DFII10",
             "fresh": rates_fresh,
             "caveat": "10Y−3M 衰退概率采用纽约联储 Probit 基准公式 Φ(-0.5333 - 0.6330×利差)，仅作周期警示不做择时。",
             "summary": rt_summary,
@@ -1364,9 +1364,9 @@ def compute_macro_regime(
             "change_13w_text": "等待同步",
             "as_of": None,
             "released_at": None,
-            "source": "美国财政部 + FRED",
+            "source": "东方财富 (美债) + FRED",
             "fresh": False,
-            "caveat": "美国财政部日度平价曲线与 FRED 10Y TIPS 实际利率。",
+            "caveat": "东方财富美债收益率与 FRED 10Y TIPS 实际利率。",
             "summary": "尚未获取到有效美债曲线与实际利率数据。",
             "details": [],
         }
@@ -1509,7 +1509,7 @@ def compute_macro_regime(
             "change_13w_text": f"SPY 13周 {spy_chg_63d:+.1f}%" if spy_chg_63d is not None else "13周待补",
             "as_of": tb_as_of,
             "released_at": None,
-            "source": "合成基准日线" if demo else "LongPort 基准与板块 ETF",
+            "source": "合成基准日线" if demo else "东方财富/腾讯 基准与板块 ETF",
             "fresh": tb_fresh,
             "caveat": caveat_bm,
             "summary": tb_summary,
@@ -1538,7 +1538,7 @@ def compute_macro_regime(
             "change_13w_text": "等待同步",
             "as_of": None,
             "released_at": None,
-            "source": "LongPort 基准 ETF",
+            "source": "东方财富/腾讯 基准 ETF",
             "fresh": False,
             "caveat": "使用全市场基准 ETF（SPY/QQQ/RSP/IWM/HYG/IEF）已确认日线。",
             "summary": "正在补齐 SPY 等全市场基准 ETF 的 200 日历史日线。",
