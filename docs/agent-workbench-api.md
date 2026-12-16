@@ -31,7 +31,7 @@
 | `GET / POST / DELETE /api/backtest/scripts/{filename}` | 读取、保存（`POST /api/backtest/scripts`）或删除本地 `.py` 策略脚本（LAN `403`） |
 | `POST /api/backtest/run-python` | 在三层隔离沙箱中直接运行本地 `.py` 脚本或内联代码并落盘实验账本（LAN `403`） |
 | `POST /api/backtest/check-causality` | 对 Python 策略脚本执行尾部截断/暴涨/暴跌零未来函数体检（LAN `403`） |
-| `POST /api/backtest/factor-audit` | 执行 20 因子横截面因果体检与分板块 RankIC / Top-20% 板块集中度（HHI）归因（LAN `403`） |
+| `POST /api/backtest/factor-audit` | 执行 16 项现役/经典因子横截面因果体检与分板块 RankIC / Top-20% 板块集中度（HHI）归因（LAN `403`） |
 | `GET / DELETE /api/backtest/experiments` & `POST /api/backtest/experiments/compare` | 查询、删除本地研究实验账本或一键拉取 2–4 条实验进行同屏 PK 对比（LAN `403`） |
 
 ---
@@ -109,7 +109,7 @@ curl -s --noproxy 127.0.0.1 -b sd.cookie \
 | `list_scripts` | 列出本机 `strategies/*.py` 策略脚本与内置模板 | 返回脚本清单并更新顶部状态条 |
 | `run_python_script` | 在子进程沙箱中运行 `script_file` 或 `script_code`（支持自动因果体检与实验账本记录） | 左侧切至 Python 脚本模式，右侧刷新收益/资金/堆叠权重与自定义 `plot_series` 曲线 |
 | `check_causality` | 对指定 Python 脚本执行尾部截断/暴涨 10 倍/暴跌 90% 未来函数体检 | 返回 `passed` / 首次偏移日期与标的，并在前端展示绿/红灯徽章 |
-| `run_factor_audit` | 对标的池运行 20 因子横截面体检与分板块 RankIC / HHI 集中度诊断 | 自动切至「因子体检（`factors`）」页签并实时渲染表格与图表 |
+| `run_factor_audit` | 对标的池运行 16 因子横截面体检与分板块 RankIC / HHI 集中度诊断 | 自动切至「因子体检（`factors`）」页签并实时渲染表格与图表 |
 | `compare_experiments` | 传入 `experiment_ids`（2–4 条）从实验账本拉起多轮迭代同屏 PK | 自动切至「多方案 PK（`compare`）」或刷新实验账本对比视图 |
 
 ---
@@ -295,7 +295,7 @@ with httpx.Client(base_url="http://127.0.0.1:8765", timeout=90, trust_env=False)
     }).json()
     print("实验摘要:", run["action_record"]["summary"])
 
-    # 4. 顺手跑 20 因子板块集中度体检并同步切至「因子体检」页签
+    # 4. 顺手跑 16 因子板块集中度体检并同步切至「因子体检」页签
     fa = c.post("/api/backtest/workbench/action", json={
         "action": "run_factor_audit",
         "actor": "Antigravity",

@@ -1572,6 +1572,7 @@ export type FactorAuditResult = {
   skipped_leveraged_count?: number;
   panel_observations?: number;
   min_cross_section?: number;
+  elapsed_ms?: number;
   universe_sectors?: { code: string; label: string; count: number; share_pct: number }[];
   factor_ic?: Record<string, FactorAuditItem>;
   top_collinear_pairs?: { pair: string; labels: string; avg_spearman: number; n_dates: number }[];

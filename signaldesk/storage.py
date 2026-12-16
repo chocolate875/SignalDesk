@@ -144,6 +144,36 @@ class Store:
             ).fetchall()
         return [json.loads(r[0]) for r in reversed(rows)]
 
+    def bars_batch(
+        self,
+        source: str,
+        symbols: list[str],
+        timeframe: str = "day",
+        max_per_symbol: int = 2000,
+    ) -> dict[str, list[dict]]:
+        """单次批量读取多只标的的本地 K 线（锁外反序列化 JSON），显著减少因子体检 SQLite 往返开销。"""
+        clean_syms = list(dict.fromkeys(s for s in symbols if s))
+        if not clean_syms:
+            return {}
+        resolved = self._bar_source(source)
+        raw_by_sym: dict[str, list[str]] = {}
+        chunk_size = 200
+        with self.lock:
+            for offset in range(0, len(clean_syms), chunk_size):
+                chunk = clean_syms[offset : offset + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self.db.execute(
+                    f"SELECT symbol, payload FROM bars WHERE source=? AND timeframe=? AND symbol IN ({placeholders}) ORDER BY symbol, timestamp",
+                    (resolved, timeframe, *chunk),
+                ).fetchall()
+                for sym, payload in rows:
+                    raw_by_sym.setdefault(str(sym), []).append(payload)
+        out: dict[str, list[dict]] = {}
+        for sym, payloads in raw_by_sym.items():
+            sliced = payloads[-max_per_symbol:] if len(payloads) > max_per_symbol else payloads
+            out[sym] = [json.loads(p) for p in sliced]
+        return out
+
     def bar_source_stats(self, source: str | None = None) -> dict:
         """统计指定或全部 K 线分区的记录数、标的数量与近似磁盘占用（字节）。"""
         with self.lock:

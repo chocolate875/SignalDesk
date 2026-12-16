@@ -175,7 +175,12 @@ def test_extended_factor_audit_with_traditional_and_sector_attribution():
     res = evaluate_factor_panel(bars_map, spy_bars=spy_bars, step=10)
     assert res["available"] is True
     assert res["included_symbols_count"] == len(syms)
+    assert res["elapsed_ms"] >= 0
     assert set(res["factor_ic"].keys()) == set(FACTOR_LABELS.keys())
+    assert len(FACTOR_LABELS) == 16
+    for obsolete in ("zscore20", "rank20", "corr20", "volume_v1_1d"):
+        assert obsolete not in res["factor_ic"]
+    assert all(lbl.startswith(("技术:", "学术:", "经典:")) for lbl in FACTOR_LABELS.values())
     for trad in ("mom_12_1", "rev_1m", "neg_low_vol_60d", "neg_beta_126d", "ma200_dist_pct"):
         item = res["factor_ic"][trad]
         assert len(item["ic_decay"]) == 5

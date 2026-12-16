@@ -32,7 +32,7 @@
   - 彻底独立于看盘页、支持 `[ 内置 (10) | Python 脚本 ]` 双模式与 7 大主分析分页（`收益与回撤` | `K 线买卖复盘` | `多起点回测` | `多方案 PK` | `因子体检` | `实验账本` | `专业量化报告`）：内置 **10 套策略**（6 套精选实战策略 + `cross_section_rotation` 多股横截面轮动 + 基线买入持有 + 2 套经典对照）、**7 项学术/宏观增强层**与自定义起止区间；
   - **开放式本地 `.py` 自由策略引擎与三层安全沙箱**：用户与本机 Agent 可直接在 `%LOCALAPPDATA%\SignalDesk\strategies\*.py` 编写或通过 HTTP 提交 Python 策略脚本（内置 3 套模板，自由选标的、调用/新建指标、输出连续目标权重与自定义绘图线）；在剥离凭据/密钥环境变量 + AST 白名单 + 不可撤销 CPython `sys.addaudithook` 的独立短生命周期子进程沙箱中执行，配套**自动尾部篡改零未来函数体检门禁（`causality_check`）**与「**实验账本（`backtest_experiments`）**」（自动记录假设、多重检验试错次数防过拟合提醒、一键 PK 与回滚）；
   - **真实资金量、多市场精细费率与堆叠仓位图（`execution.py` / `WeightStackChart.tsx`）**：通用 `simulate_target_weights` 撮合器支持真实 `initial_capital`、美/港/A 股真实阶梯费率模板（`us_tiered` / `hk_tiered` / `cn_a_share` / `auto` / `fixed_bps` / `custom`）、碎股/整股/整手取整、`Amihud` 动态流动性冲击滑点、FRED `DTB3` 实际无风险利率与可选闲置现金生息，并直观呈现每日标的权重/现金堆叠面积图与费用明细；
-  - **「多起点回测」与「因子体检（20 因子分板块集中度）」**：多起点矩阵同时支持内置与 Python 策略，每格从 100% 现金独立起算、7 状态色块透明呈现；「因子体检」扩展 `factor_eval.py` 至 20 项因子（含 12-1 动量、1 月反转、低波动、低 Beta、MA200 距离），输出 RankIC / ICIR / 5 点 IC 衰减 / Q1–Q5 五分位与多空价差 / 20 日秩换手，并按 GICS 板块拆解 RankIC 与 Top-20% 板块集中度（HHI / 超配倍数）；
+  - **「多起点回测」与「因子体检（16 因子分板块集中度）」**：多起点矩阵同时支持内置与 Python 策略，每格从 100% 现金独立起算、7 状态色块透明呈现；「因子体检」采用纯 NumPy 矩阵化加速，覆盖现役 11 项技术/学术因子与 5 项经典因子（12-1 动量、1 月反转、低波动、低 Beta、MA200 距离），输出 RankIC / ICIR / 5 点 IC 衰减 / Q1–Q5 五分位与多空价差 / 20 日秩换手，并按 GICS 板块拆解 RankIC 与 Top-20% 板块集中度（HHI / 超配倍数）；
   - 全部回测、脚本、因子体检与 13 类 Agent 操控动作严格限 `127.0.0.1` 本机（局域网一律 `403`），严格执行 **`T` 日收盘信号 → `T+1` 开盘成交**、破坏性尾部篡改不变量门禁与实盘零污染。
 - **长桥历史 K 线额度治理与免代理直连多源底座（`hist-1.0.0`，`history_sources.py`）**：
   - 针对长桥 `301607` 月度去重历史 K 线名额，实现 **T0 必保 / T1 常看 Top-N / T2 普通自选懒加载 / T3 跨月冷标的冻结** 四级分层预算（14 天半衰期查看热度、本月已用名额复用 0 额外消耗、自动拉新软上限、自选分组白名单）；
@@ -66,7 +66,7 @@ SignalDesk/
 │   ├── _script_worker.py    # bt-2.0.0 隔离短生命周期子进程沙箱（sys.addaudithook + 物理切片 BarContext）
 │   ├── indicators.py        # fusion-2.0.0 技术指标与三维平滑结构评分
 │   ├── factors.py           # 严格因果学术因子引擎（残差动量 / FIP / Yang-Zhang / MAX5 等）
-│   ├── factor_eval.py       # 20 因子横截面因果体检与分板块 RankIC / HHI 集中度归因（CLI: signaldesk-eval）
+│   ├── factor_eval.py       # 16 因子纯 NumPy 矩阵化因果体检与分板块 RankIC / HHI 集中度归因（CLI: signaldesk-eval）
 │   ├── forecast.py          # 去重锚点买卖区间、正交四维 5 级评级与 risk_budget
 │   ├── wave_trend.py        # 因果 ZigZag 拐点、平行趋势通道与波浪校验
 │   ├── instruments.py       # 个股 vs ETF/杠杆基金分类与基金特征计算
@@ -82,7 +82,7 @@ SignalDesk/
 │   ├── public/              # 多尺寸品牌图标（favicon.svg / .ico / apple-touch-icon.png）
 │   ├── src/                 # 前端组件、模块化右栏配置与企业简洁风样式
 │   └── package.json         # 前端依赖声明（由 package-lock.json 锁定）
-├── tests/                   # 197 项后端因果性、bt-2.0.0 多市场费率/横截面轮动/20因子板块体检/Python子进程沙箱与零未来函数门禁、本机 Agent 工作台操控接口、历史多源治理、筹码分布、局域网配对、板块轮动、跨资产黑天鹅防御、安全隔离、API 与多 Agent 协议单元测试
+├── tests/                   # 197 项后端因果性、bt-2.0.0 多市场费率/横截面轮动/16因子板块体检/Python子进程沙箱与零未来函数门禁、本机 Agent 工作台操控接口、历史多源治理、筹码分布、局域网配对、板块轮动、跨资产黑天鹅防御、安全隔离、API 与多 Agent 协议单元测试
 ├── scripts/
 │   └── setup.ps1            # 一键初始化 uv 锁定环境并构建前端静态资源
 ├── docs/

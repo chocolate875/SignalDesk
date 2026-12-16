@@ -198,9 +198,9 @@ RVOL日线基准为此前20个已完成交易日的成交量均值；分时基�
 - **多市场费率与滑点**：支持 `fixed_bps`（固定单边基点）、`us_tiered`（美股按股佣金 + 平台费 + 最低单笔 + 卖出 SEC/TAF）、`hk_tiered`（港股佣金/最低费 + 平台费 + 印花税 + 征费/结算费）、`cn_a_share`（A 股佣金最低 ¥5 + 卖出印花税 + 过户费）、`auto`（按市场自动匹配）与 `custom`（自定义费率）；滑点支持 `none` / `fixed_bps` / `amihud`（基于 20 日 Amihud 流动性冲击与下单金额占比的动态冲击滑点）；
 - **FRED `DTB3` 无风险利率**：启用 `use_dtb3_rf` 后，Sharpe / Sortino / CAPM Alpha 使用按官方发布时间严格因果对齐的 `DTB3` 3 个月美债日化利率作为无风险基准；启用 `cash_interest_dtb3` 后闲置现金按 `DTB3` 计息（默认关闭以保持纯价格对比）。
 
-### 3. 20 因子横截面体检与板块集中度归因（`factor_eval.py`）
+### 3. 16 因子横截面体检与板块集中度归因（`factor_eval.py`）
 
-- 在 15 项既有技术/学术因子基础上补齐 5 项经典传统因子（`mom_12_1`、`rev_1m`、`neg_low_vol_60d`、`neg_beta_126d`、`ma200_dist_pct`），对每项因子输出 5/10/20/40/60 日 RankIC 衰减曲线、20 日 ICIR / t 统计量 / 胜率、Q1–Q5 五分位年化收益与 Q5−Q1 多空价差、20 日秩自相关与换手率；
+- 剔除早期 `fusion-1.1.0` 已淘汰的 4 项冗余指标（`zscore20`、`rank20`、`corr20`、`volume_v1_1d`），统一归类为 `技术:`（3 项）、`学术:`（8 项）与 `经典:`（5 项：`mom_12_1`、`rev_1m`、`neg_low_vol_60d`、`neg_beta_126d`、`ma200_dist_pct`）共 16 项因子，采用纯 NumPy 矩阵化与 SQLite 批量读取加速计算，对每项因子输出 5/10/20/40/60 日 RankIC 衰减曲线、20 日 ICIR / t 统计量 / 胜率、Q1–Q5 五分位年化收益与 Q5−Q1 多空价差、20 日秩自相关与换手率；
 - 结合 `instruments.py` 的 GICS 板块映射（`SYMBOL_SECTOR_MAP` / `sector_for_symbol`）输出**按板块拆解的板块内 RankIC** 及 **Top-20% 高分池板块集中度（HHI、主导板块占比、相对全池超配倍数 `overweight_ratio` 与扎堆告警）**。
 
 ### 4. 开放式本地 Python 策略引擎、三层安全沙箱与零未来函数体检（`script_runner.py` / `_script_worker.py`）

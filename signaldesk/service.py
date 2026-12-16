@@ -3448,14 +3448,19 @@ class Monitor:
         target_syms = [normalize_symbol(s) for s in req.symbols if normalize_symbol(s)]
 
         if target_syms:
-            for sym in list(dict.fromkeys(target_syms))[:100]:
-                if not sym.endswith(".US"):
-                    continue
-                bars = self.store.bars(mode, sym, "day", count=2000)
+            us_targets = [sym for sym in list(dict.fromkeys(target_syms))[:150] if sym.endswith(".US")]
+            live_map = self.store.bars_batch(mode, us_targets, "day", max_per_symbol=2000)
+            missing_macro = [s for s in us_targets if len(live_map.get(s, [])) < 265]
+            macro_map = self.store.bars_batch(f"macro-{mode}", missing_macro, "day", max_per_symbol=2000) if missing_macro else {}
+            missing_bt = [s for s in missing_macro if len(macro_map.get(s, [])) < 265]
+            bt_map = self.store.bars_batch(f"backtest-{mode}", missing_bt, "day", max_per_symbol=2000) if missing_bt else {}
+
+            for sym in us_targets:
+                bars = live_map.get(sym) or []
                 if len(bars) < 265:
-                    bars = self.store.bars(f"macro-{mode}", sym, "day", count=2000)
+                    bars = macro_map.get(sym) or []
                 if len(bars) < 265:
-                    bars = self.store.bars(f"backtest-{mode}", sym, "day", count=2000)
+                    bars = bt_map.get(sym) or []
                 if len(bars) < 265:
                     fr = await self.ensure_backtest_frame(sym, mode=mode)
                     if fr is not None and not fr.empty:
@@ -3465,7 +3470,7 @@ class Monitor:
                 if len(bars) >= 265:
                     bars_by_symbol[sym] = bars
         else:
-            # 默认扫描当前模式本地已缓存美股（实盘缓存 + 演示合成兜底），不触发额外券商额度消耗
+            # 默认批量扫描当前模式本地已缓存美股（实盘缓存 + 演示合成兜底），不触发额外券商额度消耗
             cached_syms = [s for s in self.store.list_bar_symbols(mode) if s.endswith(".US")]
             if mode == "demo" and len(cached_syms) < 12:
                 now = utcnow()
@@ -3476,8 +3481,8 @@ class Monitor:
                     if extra not in bars_by_symbol:
                         bars_by_symbol[extra] = demo.make_bars(extra, "day", now)
             else:
-                for sym in cached_syms[:80]:
-                    bars = self.store.bars(mode, sym, "day", count=2000)
+                batch = self.store.bars_batch(mode, cached_syms[:200], "day", max_per_symbol=2000)
+                for sym, bars in batch.items():
                     if len(bars) >= 265:
                         bars_by_symbol[sym] = bars
 
@@ -3937,7 +3942,7 @@ class Monitor:
                 {"action": "list_scripts", "desc": "列出本机 strategies/*.py 自由策略脚本与内置示范模板"},
                 {"action": "run_python_script", "desc": "在安全子进程沙箱中运行本地 .py 或内联 Python 策略（含真实资金/费率/自动零未来函数体检与实验入账）并实时推送前端展示"},
                 {"action": "check_causality", "desc": "对指定 Python 策略脚本执行自动尾部截断零未来函数体检"},
-                {"action": "run_factor_audit", "desc": "执行 20 因子横截面 RankIC/ICIR/衰减/五分位/换手与分板块集中度归因并切至「因子体检」页"},
+                {"action": "run_factor_audit", "desc": "执行 16 项现役/经典因子横截面 RankIC/ICIR/衰减/五分位/换手与分板块集中度归因并切至「因子体检」页"},
                 {"action": "compare_experiments", "desc": "将实验账本中的 2–4 轮实验直接拉入「多方案 PK」同屏对比"},
             ],
             "strategies": [s["id"] for s in STRATEGY_CATALOG],

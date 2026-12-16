@@ -57,7 +57,7 @@ export default function FactorAuditView({
           symbols: useAllCached ? [] : symbols,
           step,
         }),
-        timeoutMs: 60000,
+        timeoutMs: 120000,
       });
       setResult(res);
       onResultChange?.(res);
@@ -218,7 +218,7 @@ export default function FactorAuditView({
       <div className="bt-card-bar">
         <div className="bt-card-title">
           <BarChart3 size={16} aria-hidden="true" />
-          <h3>因子体检与分板块集中度归因（20 因子 · 零未来函数）</h3>
+          <h3>因子体检与分板块集中度归因（16 因子 · 零未来函数）</h3>
         </div>
         <div className="fa-controls">
           <label className="fa-inline-ctl">
@@ -251,7 +251,7 @@ export default function FactorAuditView({
       {!result && !loading && (
         <div className="fa-empty">
           <p>
-            点击「开始因子体检」，对 15 项既有指标 + 5 项传统因子（12-1 动量、1 月反转、60 日低波、126 日低 Beta、MA200 偏离）执行严格因果横截面检验，输出 RankIC / ICIR / 衰减 / 五分位收益 / 换手率，并核查因子是否只在科技等单一板块集中有效。
+            点击「开始因子体检」，对现役 11 项技术/学术指标与 5 项经典基准因子（12-1 动量、1 月反转、60 日低波、126 日低 Beta、MA200 偏离）执行严格因果横截面检验，输出 RankIC / ICIR / 衰减 / 五分位收益 / 换手率，并核查因子是否只在单一板块集中有效。
           </p>
         </div>
       )}
@@ -262,6 +262,9 @@ export default function FactorAuditView({
             <span>纳入美股 <b>{result.included_symbols_count}</b> 只</span>
             <span>横截面样本 <b>{result.panel_observations?.toLocaleString()}</b> 条</span>
             <span>最小截面 <b>{result.min_cross_section}</b> 只</span>
+            {result.elapsed_ms != null && (
+              <span>耗时 <b>{(result.elapsed_ms / 1000).toFixed(2)}s</b></span>
+            )}
             <div className="fa-sort-pills">
               <span>排序：</span>
               {(
