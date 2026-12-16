@@ -462,13 +462,15 @@ export function ScriptLab({
             <Code2 size={14} aria-hidden="true" />
             <span>Python 自由脚本</span>
           </span>
-          <div className="bt-preset-group" role="group" aria-label="快捷回测时间区间">
-            <Calendar size={14} className="bt-preset-icon" aria-hidden="true" />
+        </div>
+        <div className="bt-cmd-dates" aria-label="脚本回测时间区间">
+          <div className="bt-date-presets" role="group" aria-label="快捷回测时间区间">
             {DATE_PRESETS.map((p) => (
               <button
                 key={p.id}
                 type="button"
-                className={datePreset === p.id ? "active" : ""}
+                className={`bt-date-pill ${datePreset === p.id ? "active" : ""}`}
+                disabled={running}
                 onClick={() => applyDatePreset(p.id)}
               >
                 {p.label}
@@ -476,6 +478,7 @@ export function ScriptLab({
             ))}
           </div>
           <div className={`bt-date-inputs ${dateInvalid ? "invalid" : ""}`}>
+            <Calendar size={14} className="bt-date-icon" aria-hidden="true" />
             <input
               type="date"
               aria-label="脚本回测开始日期"
@@ -485,7 +488,7 @@ export function ScriptLab({
                 setDatePreset("custom");
               }}
             />
-            <span className="bt-date-sep">~</span>
+            <span className="bt-date-sep">至</span>
             <input
               type="date"
               aria-label="脚本回测结束日期"

@@ -1256,15 +1256,40 @@ export default function App() {
               >
                 看盘与指标
               </button>
-              <button
-                type="button"
-                className={workspaceView === "backtest" ? "active" : ""}
-                aria-current={workspaceView === "backtest" ? "page" : undefined}
-                onClick={() => switchWorkspaceView("backtest")}
-              >
-                <FlaskConical size={13} aria-hidden="true" />
-                <span>策略与回测</span>
-              </button>
+              {workspaceView === "backtest" ? (
+                <div className="workspace-sub-switch" role="tablist" aria-label="策略与回测子工作台">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={backtestSubView === "builtin"}
+                    className={backtestSubView === "builtin" ? "active" : ""}
+                    title="策略回测：10 套内置策略 · 组合 · 因子体检"
+                    onClick={() => switchBacktestSubView("builtin")}
+                  >
+                    <FlaskConical size={13} aria-hidden="true" />
+                    <span>策略</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={backtestSubView === "scripts"}
+                    className={backtestSubView === "scripts" ? "active" : ""}
+                    title="脚本回测：本地 .py 自由策略 · 沙箱 · 实验账本"
+                    onClick={() => switchBacktestSubView("scripts")}
+                  >
+                    <Code2 size={13} aria-hidden="true" />
+                    <span>脚本</span>
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => switchWorkspaceView("backtest")}
+                >
+                  <FlaskConical size={13} aria-hidden="true" />
+                  <span>策略与回测</span>
+                </button>
+              )}
             </nav>
           )}
           {stock && workspaceView === "monitor" && (
@@ -1976,7 +2001,7 @@ export default function App() {
           className={`bt-page-host ${workspaceView === "backtest" ? "" : "workspace-hidden"}`}
           aria-label="策略与回测独立工作台"
         >
-          <div className="bt-subview-bar" role="tablist" aria-label="回测工作台模式切换">
+          <div className="bt-mobile-subview-bar" role="tablist" aria-label="移动端回测模式切换">
             <button
               type="button"
               role="tab"
@@ -1984,9 +2009,8 @@ export default function App() {
               className={`bt-subview-tab ${backtestSubView === "builtin" ? "active" : ""}`}
               onClick={() => switchBacktestSubView("builtin")}
             >
-              <FlaskConical size={15} aria-hidden="true" />
+              <FlaskConical size={14} aria-hidden="true" />
               <strong>策略回测</strong>
-              <span className="bt-subview-desc">10 套内置策略 · 组合 · 因子体检</span>
             </button>
             <button
               type="button"
@@ -1995,14 +2019,13 @@ export default function App() {
               className={`bt-subview-tab ${backtestSubView === "scripts" ? "active" : ""}`}
               onClick={() => switchBacktestSubView("scripts")}
             >
-              <Code2 size={15} aria-hidden="true" />
+              <Code2 size={14} aria-hidden="true" />
               <strong>脚本回测</strong>
-              <span className="bt-subview-desc">本地 .py 沙箱 · 零未来函数 · 实验账本</span>
             </button>
           </div>
 
           {builtinMounted && (
-            <div className={backtestSubView === "builtin" ? "" : "workspace-hidden"}>
+            <div className={`bt-subpage-pane ${backtestSubView === "builtin" ? "" : "workspace-hidden"}`}>
               <ErrorBoundary title="策略回测工作台暂时异常">
                 <StrategyLab
                   active={workspaceView === "backtest" && backtestSubView === "builtin"}
@@ -2025,7 +2048,7 @@ export default function App() {
           )}
 
           {scriptLabMounted && (
-            <div className={backtestSubView === "scripts" ? "" : "workspace-hidden"}>
+            <div className={`bt-subpage-pane ${backtestSubView === "scripts" ? "" : "workspace-hidden"}`}>
               <ErrorBoundary title="脚本回测工作台暂时异常">
                 <ScriptLab
                   active={workspaceView === "backtest" && backtestSubView === "scripts"}

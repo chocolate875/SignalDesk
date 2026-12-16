@@ -11993,24 +11993,56 @@ html.theme-switching *::after {
 }
 
 /* ==========================================================================
-   方案 B：回测工作台一级独立双页切换（策略回测 | 脚本回测）与 ScriptLab 样式
+   顶栏内嵌「策略 | 脚本」二级胶囊切换 + 移动端切换条 + ScriptLab 样式
    ========================================================================== */
-.bt-subview-bar {
-  display: flex;
+.workspace-sub-switch {
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 10px 18px 0;
-  max-width: 1680px;
-  margin: 0 auto;
-  width: 100%;
-  box-sizing: border-box;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--panel);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1);
+}
+
+.workspace-sub-switch button {
+  height: 24px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--sub);
+  border-radius: 999px;
+  box-shadow: none;
+}
+
+.workspace-sub-switch button.active {
+  background: var(--accent);
+  color: #ffffff;
+  box-shadow: none;
+}
+
+.workspace-sub-switch button:hover:not(.active) {
+  color: var(--text);
+  background: var(--panel-alt);
+}
+
+.bt-subpage-pane {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.bt-mobile-subview-bar {
+  display: none;
 }
 
 .bt-subview-tab {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 9px 16px;
+  gap: 6px;
+  padding: 7px 12px;
   border-radius: 10px;
   border: 1px solid var(--line);
   background: var(--card);
@@ -12025,25 +12057,10 @@ html.theme-switching *::after {
   color: inherit;
 }
 
-.bt-subview-desc {
-  font-size: 12px;
-  color: var(--sub);
-  opacity: 0.85;
-}
-
-.bt-subview-tab:hover {
-  border-color: var(--accent);
-  color: var(--text);
-}
-
 .bt-subview-tab.active {
   background: var(--accent);
   border-color: var(--accent);
   color: #ffffff;
-}
-
-.bt-subview-tab.active .bt-subview-desc {
-  color: rgba(255, 255, 255, 0.88);
 }
 
 .sl-command-bar .bt-cmd-left {
@@ -12226,18 +12243,21 @@ html.theme-switching *::after {
 }
 
 @media (max-width: 768px) {
-  .bt-subview-bar {
+  .bt-mobile-subview-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     padding: 8px 12px 0;
+  }
+
+  .bt-subpage-pane {
+    overflow: visible;
   }
 
   .bt-subview-tab {
     flex: 1 1 0;
     justify-content: center;
     padding: 8px 10px;
-  }
-
-  .bt-subview-desc {
-    display: none;
   }
 
   .bt-cap-grid {
