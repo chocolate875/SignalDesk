@@ -1,4 +1,4 @@
-"""阶段 2.5（hist-1.0.0）：长桥月度历史 K 线额度治理与免代理直连多源历史底座。
+"""阶段 4（hist-1.0.0）：长桥月度历史 K 线额度治理与免代理直连多源历史底座。
 
 核心设计：
 1. 统一只读历史源协议（`ReadOnlyHistorySource`）：
@@ -739,7 +739,7 @@ class HistoryBudgetManager:
                 and not self.viewed_in_month(sym, month)
             ):
                 return False
-            # 若已知本地末根日期且已属本月（如刚升级至 v1.2.5 当日），不误冻为跨月冷标的
+            # 若已知本地末根日期且已属本月（如刚升级至 v1.4.0 当日），不误冻为跨月冷标的
             if sym in last_dates_map:
                 ld = str(last_dates_map.get(sym) or "")
                 if len(ld) >= 7 and ld[:7] >= month:

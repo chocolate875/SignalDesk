@@ -146,7 +146,7 @@ RVOL日线基准为此前20个已完成交易日的成交量均值；分时基�
    - 仅采用**官方公开支持的本地调用协议**，严禁使用任何非官方包装器、屏幕抓取或未公开接口：
      - **Google Antigravity CLI（`antigravity`）**：通过官方 `agy acp` 子命令启动 **Agent Client Protocol (ACP)** JSON-RPC 2.0 over stdio 会话（`initialize` → `session/new` → `session/prompt`），握手时显式声明 `clientCapabilities.fs = {readTextFile: false, writeTextFile: false}` 与 `terminal: false`，并对任何 `session/request_permission` 请求自动返回 `reject_once` / `cancelled`，确保 100% 零副作用只读运行。
      - **OpenAI Codex CLI（`codex`）**：通过官方非交互 `codex exec` 子命令配合 `--ignore-user-config --ephemeral --output-schema` 与最小隔离只读目录权限运行（不使用第三方社区 `codex-acp` 适配器）。
-   - 所有 Agent 复核均强制为**纯手动触发**（`automatic = False`），仅在用户主动点击「生成复核」时发送经 `safe_snapshot()` 白名单过滤的脱敏快照。自阶段 2 起 AI 复核严格采用**持仓无关（`position_agnostic: true`）精简标准化输出**（`stance_tag` 立场标签 + `<= 95` 字精炼结论 + 2–3 条关键价格锚位 `key_levels` + 3 条量化证据 + 2–3 条核心风险 + 2–3 条可验证确认条件），不再向模型传入或讨论持仓仓位比例与模拟账户持仓状态，且通过 `AnalysisResult.strict_output_schema()` 兼容 OpenAI Structured Outputs 严格模式。
+   - 所有 Agent 复核均强制为**纯手动触发**（`automatic = False`），仅在用户主动点击「生成复核」时发送经 `safe_snapshot()` 白名单过滤的脱敏快照。自阶段 3 起 AI 复核严格采用**持仓无关（`position_agnostic: true`）精简标准化输出**（`stance_tag` 立场标签 + `<= 95` 字精炼结论 + 2–3 条关键价格锚位 `key_levels` + 3 条量化证据 + 2–3 条核心风险 + 2–3 条可验证确认条件），不再向模型传入或讨论持仓仓位比例与模拟账户持仓状态，且通过 `AnalysisResult.strict_output_schema()` 兼容 OpenAI Structured Outputs 严格模式。
 
 ## 波浪理论与趋势交易结构（wave_trend）
 

@@ -122,7 +122,7 @@ HistoryProviderId = Literal["longport", "eastmoney", "tencent"]
 
 
 class HistorySettings(StrictModel):
-    """阶段 2.5（hist-1.0.0）长桥月度历史 K 线额度治理与免代理多源分流设置（向后兼容旧库）。"""
+    """阶段 4（hist-1.0.0）长桥月度历史 K 线额度治理与免代理多源分流设置（向后兼容旧库）。"""
 
     tiered_budget_enabled: bool = True
     hot_top_n: int = Field(default=25, ge=5, le=100)

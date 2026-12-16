@@ -703,7 +703,7 @@ def create_app(
         return {"job_id": job_id, "agent": resolved_agent, "status": "queued"}
 
     # ------------------------------------------------------------------
-    # 阶段 2：策略与回测独立工作台 API（仅本机可用，LAN 只读自动返回 403）
+    # 阶段 3：策略与回测独立工作台 API（仅本机可用，LAN 只读自动返回 403）
     # ------------------------------------------------------------------
     @app.get("/api/backtest/strategies")
     async def backtest_strategies():
@@ -909,7 +909,7 @@ def create_app(
         return _sanitize_json(monitor.clear_backtest_cache())
 
     # ------------------------------------------------------------------
-    # 阶段 2.5：历史 K 线额度治理、查看热度上报与 T2/T3 按需加载（本机专用）
+    # 阶段 4：历史 K 线额度治理、查看热度上报与 T2/T3 按需加载（本机专用）
     # ------------------------------------------------------------------
     @app.get("/api/history/status")
     async def history_status_endpoint():

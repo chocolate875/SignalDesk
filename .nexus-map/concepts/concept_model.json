@@ -70,7 +70,7 @@
       "evidence_path": null,
       "evidence_gap": null,
       "tech_stack": ["python", "json-rpc", "stdio", "httpx"],
-      "related_reqs": ["v1.0.0", "v1.2.0"],
+      "related_reqs": ["v1.0.0", "v1.3.0"],
       "complexity": "medium",
       "hotspot": false
     },
@@ -84,7 +84,7 @@
       "evidence_path": null,
       "evidence_gap": null,
       "tech_stack": ["react-19", "typescript", "vite-6", "echarts-6"],
-      "related_reqs": ["v1.1.0", "v1.2.8"],
+      "related_reqs": ["v1.1.0", "v1.5.0"],
       "complexity": "high",
       "hotspot": true
     },
@@ -96,7 +96,7 @@
       "implementation_status": "planned",
       "code_path": null,
       "evidence_path": "TODO.md",
-      "evidence_gap": "阶段 3（v1.3.0 / screen-1.0.0）仅存在于 TODO.md 路线图，仓库中尚未创建选股引擎或前端页面",
+      "evidence_gap": "阶段 7（v1.7.0 / screen-1.0.0）仅存在于 TODO.md 路线图，仓库中尚未创建选股引擎或前端页面",
       "tech_stack": ["python", "react-19", "typescript"],
       "related_reqs": ["screen-1.0.0"],
       "complexity": "medium",

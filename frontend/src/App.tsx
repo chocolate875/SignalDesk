@@ -761,7 +761,7 @@ export default function App() {
     [backtestSubView, workspaceView],
   );
 
-  // 阶段 2.5：仅实盘可见页下、单标的停留 >= 2 秒才上报一次有效查看热度（60 秒前端节流防刷分）
+  // 阶段 4：仅实盘可见页下、单标的停留 >= 2 秒才上报一次有效查看热度（60 秒前端节流防刷分）
   useEffect(() => {
     if (
       !selected ||

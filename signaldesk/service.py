@@ -2004,7 +2004,7 @@ class Monitor:
         prev_last_date = last_bar_date_str(existing, venue) if existing else None
         existing_split_gaps = detect_unadjusted_split_gaps(existing, market=venue) if existing else []
         if prev_provider is None and existing:
-            # 历史旧缓存（阶段 2.5 升级前）默认视作 longport 来源
+            # 历史旧缓存（阶段 4 升级前）默认视作 longport 来源
             prev_provider = "longport"
 
         with self.frame_lock:
@@ -2929,7 +2929,7 @@ class Monitor:
         self.store.close()
 
     # ------------------------------------------------------------------
-    # 阶段 2：策略组合模拟管理、回测按需只读补数与独立回测缓存清理
+    # 阶段 3：策略组合模拟管理、回测按需只读补数与独立回测缓存清理
     # ------------------------------------------------------------------
     def _strategy_portfolios_key(self, mode: str | None = None) -> str:
         return f"strategy_portfolios:{mode or self.settings.mode}"
