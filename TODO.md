@@ -56,6 +56,7 @@
 | **阶段 2（已完成 · `v1.2.0`）** | **`v1.2.0` / `bt-1.2.0` 独立页面：策略与回测工作台** | 彻底独立于看盘指标页；集成 10 套内置策略（含 `cross_section_rotation` 多股横截面轮动）、7 项学术/宏观增强层、多方案 PK 配方卡、「多起点回测」矩阵、「因子体检」16 因子分板块集中度诊断与本机 Agent 实时操控接口 | 一期、二期、三期及多起点/Agent 联动已全部落地验收（含 Amihud 冲击滑点与 FRED `DTB3` 无风险利率） |
 | **阶段 2.5（已完成 · `v1.2.5`）** | **`v1.2.5` / `hist-1.0.0` 长桥历史 K 线额度治理与免代理直连多源底座** | ① 按持仓/收藏/常看热度四级分层调度与懒加载，冻结跨月冷标的；② 接入大陆免代理直连公开前复权日线源（东方财富主 + 腾讯热备），分流宏观 22 只 ETF、A/港股、回测临时标的及 `301607` 满额降级 | 已全部落地验收；彻底缓解长桥月度去重历史 K 线额度瓶颈，严守单标的不跨源混拼与收盘因果门禁，为开放式脚本与选股扫描铺平数据底座 |
 | **阶段 2.8（已完成 · `v1.2.8`）** | **`v1.2.8` / `bt-2.0.0` 开放式 Python 策略引擎、真实资金费率与 Agent 迭代研究平台** | 程序只提供统一只读数据源与严格因果回测撮合引擎；允许直接编写本地 `.py` 策略脚本自由选标的、调用/新建任意指标、连续动态控仓与跨标的轮动，并引入真实资金量与多市场精细手续费/滑点模型，专为本机 Agent 多轮迭代研究服务 | 已全部落地验收；默认纯多头无杠杆，三层隔离短生命周期子进程沙箱 + 自动尾部篡改零未来函数体检门禁 + 本地实验账本 + 13 类 Agent 操控动作 |
+| **阶段 2.9（规划中 · `v1.2.9`）** | **`v1.2.9` / `agent-api-1.0.0` 移除内置 AI 复核、全面转向本机 Agent 脱敏接口与回测零长桥补数** | 删繁就简：彻底移除重量级内置「AI 复核」CLI 桥接，全面转向统一的本机 Agent 接口（支持读实盘行情/指标/宏观与操作全套回测，同时强制隔离资金量与设置写权限），在设置页原「Agent 复核」位置落地「Agent 接口」控制中心；回测临时历史补数彻底不走长桥 | 向下兼容旧 SQLite `settings` 无损加载；将本机 Agent 权限收口至最小权限模型，为后续任意外部 Agent 接入与阶段 3 选股协同提供统一规范入口 |
 | **阶段 3（选股闭环）** | **`v1.3.0` / `screen-1.0.0` 独立页面：可解释选股发现工作台** | 独立选股页，提供外行一键场景预设 + 正交因子筛选 + **指标板块集中度诊断与行业中性防扎堆模式**，透明展示命中证据与风险项 | 复用阶段 1 板块分类与热力底座及阶段 2.5 多源历史底座，与看盘页、回测页形成 `选股 → 板块集中度核查 → 回测检验 → 收藏跟踪` 闭环 |
 | **持续项** | **技术债清零与长周期实盘核验** | 管理回测缓存分区磁盘占用、跨月核验长桥 OAuth 续期与双官方 Agent 实盘体验 | 穿插在各版本收尾验证执行 |
 
@@ -360,6 +361,32 @@
 - [x] **自由 Python 脚本工作台视图**：
   - 左侧策略区新增 `[ 内置 (10) | Python 脚本 ]` 切换、真实资金量/市场费率模板/取整/滑点/`DTB3` 开关与 `PythonScriptPanel.tsx`（本地 `.py` 管理、3 套模板、代码编辑器、研究假设、独立「未来函数体检」与绿/红灯徽章）；
   - 右侧主画布新增 `WeightStackChart.tsx`（真实资金费用条 + 每日标的权重与现金堆叠面积图 + 脚本自建 `plot_series` 副图）、`FactorAuditView.tsx`（16 因子表 + IC 衰减图 + 五分位图 + 板块集中度归因）与 `ExperimentLedgerView.tsx`（实验台账、防过拟合提示、多选 PK 与一键回滚）。
+
+---
+
+### 阶段 2.9（规划中）：移除内置 AI 复核、全面转向本机 Agent 脱敏接口与回测零长桥补数（`v1.2.9` / `agent-api-1.0.0`）
+
+> **核心定位：架构减法 + 权限收口。** 放弃在 SignalDesk 内部维护重量级外部 CLI 复核桥接（Antigravity ACP / Codex exec），全面转向开放标准化的**本机 Agent 接口**——让外部 Agent 畅用全套实盘看盘与策略回测工具，但从接口层硬性隔离资金量/持仓隐私与系统管理写权限；同时将回测临时数据彻底脱离长桥额度。
+
+- [ ] **彻底移除旧「AI 复核」子系统（含平滑兼容旧库）**
+  - 删除 `signaldesk/agent_bridge.py`、`signaldesk/codex_bridge.py`（一并消除遗留的 `if automatic:` 自动触发配额分支）及旧单测 `tests/test_agent_bridge.py`；
+  - `app.py` 移除 `POST /api/analysis/{symbol}` 与 `GET /api/analysis/preview/{symbol}`；`service.py` 移除 `codex` / `antigravity` / `agents` 后台任务与研判文案中的「用 Codex 手动复核」提示；
+  - `models.py` 移除 `CodexSettings`、`AntigravitySettings`、`AnalysisResult`，新增 `AgentApiSettings(enabled=True)`，并在 `Settings` 增加 `@model_validator(mode="before")` 自动忽略既有 SQLite 中残留的 `codex / antigravity / default_agent` 字段，确保零删库无损升级；
+  - 前端 `App.tsx` 移除个股顶部的「AI 复核」按钮与脱敏预览弹窗；`StockInspector.tsx` 右栏精简为「综合研判」+「提醒动态」双页签。
+- [ ] **本机 Agent 专用脱敏作用域（实盘可读、零资金泄露、禁改设置）**
+  - 新增 `GET /api/agent/bootstrap`（仅本机同源可用，LAN `403`，受设置页总开关控制），签发独立 **`agent` 作用域会话 Cookie**（浏览器仍沿用 `/api/bootstrap`，互不影响）；
+  - **允许读取全量脱敏实盘数据**：开放 `GET /api/dashboard`、`GET /api/macro`、`GET /api/stock/{symbol}`、`GET /api/stock/{symbol}/live-eval`、`GET /api/history/status`，经 `_for_agent()` 自动剥离 `broker_quantity`、`available_quantity`、`long_quantity`、`short_quantity`、`cost_price`、`weight_percent`、`pnl_percent`、`net_assets`、`cash`、`summary.sleeve_weights`、`channels` 及账户标识；完整保留实时报价、盘前盘后、前复权 K 线、技术指标、筹码分布、波浪通道、学术因子、宏观大势与板块热力；
+  - **允许全量操控策略与回测**：放行全部 `/api/backtest/*` 与 `/api/strategy-portfolios`（读写模拟组合、编写/运行本地 `.py` 策略脚本、因果体检、因子体检、多起点矩阵、实验账本与实时推送前端画布）；
+  - **硬性禁止（统一返回 `403`）**：`/api/settings`、`/api/credentials`、`/api/broker/oauth/*`、`/api/startup`、`/api/lan/*`、`/api/allocations`、`/api/watchlist/*`、`/api/favorites/*`、`/api/channels/*`。
+- [ ] **设置页重构：原「Agent 复核」位置替换为「Agent 接口」**
+  - `Settings.tsx` 左侧原「Agent 复核」页签更名为 **`Agent 接口`**，内置：
+    1. 本机 Agent 接口一键启停开关（关闭后 `/api/agent/bootstrap` 与现有 Agent 会话即时失效）；
+    2. 核心端点一览（鉴权、脱敏实盘行情、工作台动作、Schema）与 Python / `curl` 最小调用模板一键复制；
+    3. 权限边界速览卡（清晰区分「允许实盘行情与回测」vs「屏蔽资金量与禁止改设置/自选/下单」）。
+- [ ] **回测临时数据彻底不走长桥（仅走东财/腾讯）**
+  - `history_sources.py` 的 `provider_plan()` 将 `backtest-live-fwd-v3` 路由锁死为 `["eastmoney", "tencent"]`（彻底去掉长桥回退，与 `macro-live-fwd-v3` 保持一致）；本地已缓存日线仍优先零网络复用，永不因回测冷门标的消耗长桥月度历史 K 线额度。
+- [ ] **测试与文档同步**
+  - 补充单测覆盖 `agent` 作用域实盘脱敏（零资金/股数/成本字段）、越权端点 `403`、`backtest-live` 禁用长桥及旧库 `settings` 无损兼容；同步更新 [docs/agent-workbench-api.md](docs/agent-workbench-api.md)、[README.md](README.md) 与 [docs/verification.md](docs/verification.md)。
 
 ---
 
