@@ -2090,7 +2090,6 @@ export default function App() {
                 <ScriptLab
                   active={workspaceView === "backtest" && backtestSubView === "scripts"}
                   api={api}
-                  stocks={data?.stocks ?? []}
                   theme={resolvedTheme}
                   reverse={reverse}
                   isMobile={isMobile}

@@ -10,12 +10,10 @@ import {
   History,
   Loader2,
   Play,
-  Plus,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Terminal,
-  X,
 } from "lucide-react";
 import { BacktestChart } from "./BacktestChart";
 import ExperimentLedgerView from "./ExperimentLedgerView";
@@ -35,7 +33,6 @@ import type {
   HorizonWindowMode,
   ShareRoundingMode,
   SlippageMode,
-  Stock,
   WorkbenchMeta,
 } from "./types";
 
@@ -50,12 +47,13 @@ type ScriptStageTab = "curve" | "horizons" | "experiments" | "compare" | "report
 type Props = {
   active: boolean;
   api: ApiFn;
-  stocks: Stock[];
   theme: "light" | "dark";
   reverse: boolean;
   isMobile?: boolean;
   workbenchMeta?: WorkbenchMeta | null;
 };
+
+const EMPTY_SYMBOLS: string[] = [];
 
 const EMPTY_OVERLAYS: BacktestOverlayOptions = {
   residual_mom_positive: false,
@@ -111,19 +109,9 @@ function pctToneClass(v: number | null | undefined, reverse: boolean): string {
   return up ? (reverse ? "down" : "up") : reverse ? "up" : "down";
 }
 
-function normalizeTickerInput(raw: string): string {
-  const s = raw.trim().toUpperCase();
-  if (!s) return "";
-  if (s.includes(".")) return s;
-  if (/^\d{1,5}$/.test(s)) return `${s.padStart(5, "0")}.HK`;
-  if (/^\d{6}$/.test(s)) return s.startsWith("6") ? `${s}.SH` : `${s}.SZ`;
-  return `${s}.US`;
-}
-
 export function ScriptLab({
   active,
   api,
-  stocks,
   theme,
   reverse,
   isMobile = false,
@@ -138,10 +126,6 @@ export function ScriptLab({
   const [resultsByScript, setResultsByScript] = useState<Record<string, BacktestResult>>({});
   const [causalityByScript, setCausalityByScript] = useState<Record<string, CausalityCheckResult>>({});
   const [lastRunCodeByScript, setLastRunCodeByScript] = useState<Record<string, string>>({});
-
-  // 可选标的池覆盖（留空时自动沿用脚本中声明的 UNIVERSE = [...]）
-  const [overrideSymbols, setOverrideSymbols] = useState<string[]>([]);
-  const [symbolInput, setSymbolInput] = useState("");
 
   // 真实资金、多市场费率、滑点、DTB3 与时间区间
   const [datePreset, setDatePreset] = useState<DatePreset>("all");
@@ -189,21 +173,6 @@ export function ScriptLab({
     setError("");
   }, []);
 
-  const resolveEffectiveSymbols = useCallback(
-    (codeText: string): string[] => {
-      if (overrideSymbols.length > 0) return overrideSymbols;
-      // 若脚本内声明了 UNIVERSE = [...]，直接交由后端按脚本声明解析
-      if (/\bUNIVERSE\s*=/.test(codeText)) return [];
-      // 若用户自写脚本未声明 UNIVERSE 且未手填覆盖标的，自动兜底取当前看板前 4 只美股避免 400
-      const usDefaults = stocks
-        .map((s) => s.symbol)
-        .filter((s) => s.endsWith(".US"))
-        .slice(0, 4);
-      return usDefaults.length > 0 ? usDefaults : ["SPY.US", "QQQ.US"];
-    },
-    [overrideSymbols, stocks],
-  );
-
   const handleRunScript = useCallback(
     async (overrides?: { start_date?: string | null; end_date?: string | null; code?: string; filename?: string }) => {
       const effCode = overrides?.code ?? pyCode;
@@ -219,7 +188,6 @@ export function ScriptLab({
         return;
       }
       const key = effFile.trim() || "__inline__";
-      const effSyms = resolveEffectiveSymbols(effCode);
       setRunning(true);
       setError("");
       setNotice("");
@@ -232,7 +200,7 @@ export function ScriptLab({
             name: "",
             hypothesis: pyHypothesis.trim(),
             actor: "用户",
-            symbols: effSyms,
+            symbols: [],
             benchmark,
             start_date: effStart || null,
             end_date: effEnd || null,
@@ -279,11 +247,9 @@ export function ScriptLab({
       endDate,
       feeModel,
       initialCapital,
-      overrideSymbols,
       pyCode,
       pyFilename,
       pyHypothesis,
-      resolveEffectiveSymbols,
       shareRounding,
       slippageBps,
       slippageMode,
@@ -298,7 +264,6 @@ export function ScriptLab({
       return;
     }
     const key = pyFilename.trim() || "__inline__";
-    const effSyms = resolveEffectiveSymbols(pyCode);
     setCheckingCausality(true);
     setError("");
     try {
@@ -307,7 +272,7 @@ export function ScriptLab({
         body: JSON.stringify({
           script_file: pyFilename.trim() || null,
           script_code: pyCode,
-          symbols: effSyms,
+          symbols: [],
           start_date: startDate || null,
           end_date: endDate || null,
         }),
@@ -320,7 +285,7 @@ export function ScriptLab({
     } finally {
       setCheckingCausality(false);
     }
-  }, [api, endDate, pyCode, pyFilename, resolveEffectiveSymbols, startDate]);
+  }, [api, endDate, pyCode, pyFilename, startDate]);
 
   // 仅当脚本回测页处于激活状态时响应 Ctrl+Enter / Cmd+Enter
   useEffect(() => {
@@ -404,27 +369,6 @@ export function ScriptLab({
     if (result && pyCode.trim() && !running) {
       void handleRunScript({ start_date: start || null, end_date: end || null });
     }
-  };
-
-  const handleAddOverrideSymbols = () => {
-    const parts = symbolInput
-      .split(/[\s,，;；]+/)
-      .map(normalizeTickerInput)
-      .filter(Boolean);
-    if (!parts.length) return;
-    setOverrideSymbols((prev) => Array.from(new Set([...prev, ...parts])).slice(0, 30));
-    setSymbolInput("");
-  };
-
-  const handleImportWatchlistOverrides = () => {
-    const picked = stocks
-      .filter((s) => s.favorite || (s.broker_quantity ?? 0) > 0 || (s.long_quantity ?? 0) > 0)
-      .map((s) => s.symbol)
-      .slice(0, 12);
-    const fallback = picked.length ? picked : stocks.slice(0, 6).map((s) => s.symbol);
-    if (!fallback.length) return;
-    setOverrideSymbols(Array.from(new Set(fallback)));
-    setNotice(`已填入 ${fallback.length} 只标的覆盖脚本默认 UNIVERSE`);
   };
 
   const handleRollbackExperiment = useCallback((exp: ExperimentRecord) => {
@@ -586,80 +530,6 @@ export function ScriptLab({
           <section className="bt-step-card">
             <div className="bt-step-head">
               <span className="bt-step-num">2</span>
-              <h2>标的池覆盖（可选）</h2>
-              <div className="sl-mini-actions">
-                <button
-                  type="button"
-                  className="bt-chip-btn"
-                  onClick={handleImportWatchlistOverrides}
-                  title="载入当前持仓/收藏作为覆盖标的池"
-                >
-                  载入持仓/收藏
-                </button>
-                {overrideSymbols.length > 0 && (
-                  <button
-                    type="button"
-                    className="bt-chip-btn"
-                    onClick={() => setOverrideSymbols([])}
-                    title="清空覆盖，恢复自动读取脚本内 UNIVERSE"
-                  >
-                    清空
-                  </button>
-                )}
-              </div>
-            </div>
-            <div className="sl-override-row">
-              <input
-                type="text"
-                className="py-input"
-                value={symbolInput}
-                placeholder="输入代码如 NVDA, AAPL, QQQ（逗号分隔）"
-                onChange={(e) => setSymbolInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    handleAddOverrideSymbols();
-                  }
-                }}
-              />
-              <button
-                type="button"
-                className="bt-mini-btn sl-add-btn"
-                onClick={handleAddOverrideSymbols}
-                aria-label="添加覆盖标的"
-              >
-                <Plus size={14} aria-hidden="true" />
-                <span>添加</span>
-              </button>
-            </div>
-            {overrideSymbols.length === 0 ? (
-              <p className="sl-hint-text">
-                当前留空：运行与体检时自动使用脚本里声明的 <code>UNIVERSE = [...]</code>（若未声明则自动使用看板美股）。
-              </p>
-            ) : (
-              <div className="py-chip-list">
-                {overrideSymbols.map((sym) => (
-                  <span key={sym} className="py-file-pill">
-                    <button type="button" className="active" onClick={() => undefined}>
-                      {sym.replace(/\.US$/, "")}
-                    </button>
-                    <button
-                      type="button"
-                      className="py-del-x"
-                      aria-label={`移除 ${sym}`}
-                      onClick={() => setOverrideSymbols((prev) => prev.filter((s) => s !== sym))}
-                    >
-                      <X size={11} aria-hidden="true" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-          </section>
-
-          <section className="bt-step-card">
-            <div className="bt-step-head">
-              <span className="bt-step-num">3</span>
               <h2>资金、费率与基准</h2>
             </div>
             <div className="bt-cap-grid">
@@ -979,7 +849,7 @@ export function ScriptLab({
           {stageTab === "horizons" && (
             <HorizonMatrixView
               api={api}
-              symbols={overrideSymbols}
+              symbols={EMPTY_SYMBOLS}
               strategyId="buy_and_hold"
               strategyName={pyFilename || "Python 脚本策略"}
               strategyParams={{}}

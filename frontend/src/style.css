@@ -12250,42 +12250,6 @@ html.theme-switching *::after {
   min-height: 240px;
 }
 
-.sl-mini-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin-left: auto;
-}
-
-.sl-override-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.sl-override-row .py-input {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.sl-add-btn {
-  flex: 0 0 auto;
-  white-space: nowrap;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0 10px;
-  height: 32px;
-  font-size: 12px;
-}
-
-.sl-hint-text {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--sub);
-}
-
 .bt-cap-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
