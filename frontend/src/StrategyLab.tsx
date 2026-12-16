@@ -57,6 +57,7 @@ import type {
   WorkbenchMeta,
   WorkbenchTabId,
 } from "./types";
+import type { ComputeJobsController } from "./useComputeJobs";
 
 type ApiFn = <T = Record<string, unknown>>(
   path: string,
@@ -73,6 +74,9 @@ type Props = {
   theme: string;
   reverse: boolean;
   isMobile: boolean;
+  computeJobs?: ComputeJobsController;
+  notify?: (msg: string) => void;
+  jumpSignal?: { seq: number; stageTab?: string } | null;
   onJumpMonitor?: (symbol: string) => void;
 };
 
@@ -336,6 +340,9 @@ export function StrategyLab({
   theme,
   reverse,
   isMobile,
+  computeJobs,
+  notify,
+  jumpSignal = null,
   onJumpMonitor,
 }: Props) {
   const [catalog, setCatalog] = useState<BacktestCatalog | null>(null);
@@ -682,6 +689,21 @@ export function StrategyLab({
   const currentConfigSig = useMemo(() => serializeConfigSig(), [serializeConfigSig]);
   const configDirty = Boolean(result && lastRunSig && lastRunSig !== currentConfigSig);
 
+  // 响应右下角任务浮层「查看」跳转至指定子页签
+  useEffect(() => {
+    const tab = jumpSignal?.stageTab;
+    if (
+      tab === "curve" ||
+      tab === "replay" ||
+      tab === "horizons" ||
+      tab === "factors" ||
+      tab === "compare" ||
+      tab === "report"
+    ) {
+      setStageTab(tab);
+    }
+  }, [jumpSignal?.seq, jumpSignal?.stageTab]);
+
   const executeBacktest = useCallback(
     async (customPayload?: BacktestRequestPayload, sigOverride?: string) => {
       const payload = customPayload ?? buildPayload();
@@ -698,13 +720,8 @@ export function StrategyLab({
       setRunning(true);
       setError("");
       setNotice("");
-      try {
-        const res = await api<BacktestResult>("/backtest", {
-          method: "POST",
-          body: JSON.stringify(payload),
-          timeoutMs: 45000,
-        });
-        if (myReqId !== reqIdRef.current) return;
+
+      const applyResult = (res: BacktestResult) => {
         if (!res.available) {
           setError(res.reason || "历史日线数据不足，暂无法完成回测");
           return;
@@ -717,6 +734,42 @@ export function StrategyLab({
         if (stageTab === "compare") {
           setStageTab("curve");
         }
+      };
+
+      if (computeJobs) {
+        const symSummary =
+          payload.items.length === 1
+            ? payload.items[0].symbol.replace(".US", "")
+            : `${payload.items.length} 只标的`;
+        const title = payload.name?.trim() || `${payload.strategy_id} · ${symSummary}`;
+        const startedId = await computeJobs.startJob<BacktestResult>({
+          kind: "strategy_backtest",
+          title,
+          payload: payload as unknown as Record<string, unknown>,
+          target: { subView: "builtin", stageTab: "curve" },
+          onDone: (res) => {
+            if (myReqId === reqIdRef.current) setRunning(false);
+            applyResult(res);
+          },
+          onError: (reason) => {
+            if (myReqId === reqIdRef.current) setRunning(false);
+            setError(reason || "回测请求失败，请重试");
+          },
+        });
+        if (!startedId && myReqId === reqIdRef.current) {
+          setRunning(false);
+        }
+        return;
+      }
+
+      try {
+        const res = await api<BacktestResult>("/backtest", {
+          method: "POST",
+          body: JSON.stringify(payload),
+          timeoutMs: 45000,
+        });
+        if (myReqId !== reqIdRef.current) return;
+        applyResult(res);
       } catch (err) {
         if (myReqId !== reqIdRef.current) return;
         setError(err instanceof Error ? err.message : "回测请求失败，请重试");
@@ -726,7 +779,7 @@ export function StrategyLab({
         }
       }
     },
-    [api, buildPayload, currentConfigSig, stageTab],
+    [api, buildPayload, computeJobs, currentConfigSig, stageTab],
   );
 
   // 监听本机 Agent 通过 /api/backtest/workbench/action 推送的状态变更，实时同步到页面
@@ -1167,13 +1220,33 @@ export function StrategyLab({
         : `${activeStrategy?.style ?? payload.strategy_id} · ${symTag}${ovTag}`;
     const nextList = [...pkRuns.slice(-3), { label, payload: { ...payload, name: label } }];
     setPkRuns(nextList);
-    setNotice(`已加入同屏 PK 队列（共 ${nextList.length} 套方案）`);
+    notify?.(`已加入同屏 PK 队列（共 ${nextList.length} 套方案）`);
     if (nextList.length >= 2) {
       setComparing(true);
+      const cmpPayload = { runs: nextList.map((r) => r.payload) };
+      if (computeJobs) {
+        const startedId = await computeJobs.startJob<BacktestCompareResult>({
+          kind: "strategy_compare",
+          title: `多方案 PK（${nextList.length} 套）`,
+          payload: cmpPayload as unknown as Record<string, unknown>,
+          target: { subView: "builtin", stageTab: "compare" },
+          onDone: (cmp) => {
+            setComparing(false);
+            setCompareResult(cmp);
+            if (cmp.available) setStageTab("compare");
+          },
+          onError: (reason) => {
+            setComparing(false);
+            setError(reason || "多方案对比失败");
+          },
+        });
+        if (!startedId) setComparing(false);
+        return;
+      }
       try {
         const cmp = await api<BacktestCompareResult>("/backtest/compare", {
           method: "POST",
-          body: JSON.stringify({ runs: nextList.map((r) => r.payload) }),
+          body: JSON.stringify(cmpPayload),
           timeoutMs: 45000,
         });
         setCompareResult(cmp);
@@ -1195,10 +1268,29 @@ export function StrategyLab({
       return;
     }
     setComparing(true);
+    const cmpPayload = { runs: nextList.map((r) => r.payload) };
+    if (computeJobs) {
+      const startedId = await computeJobs.startJob<BacktestCompareResult>({
+        kind: "strategy_compare",
+        title: `多方案 PK（${nextList.length} 套）`,
+        payload: cmpPayload as unknown as Record<string, unknown>,
+        target: { subView: "builtin", stageTab: "compare" },
+        onDone: (cmp) => {
+          setComparing(false);
+          setCompareResult(cmp);
+        },
+        onError: (reason) => {
+          setComparing(false);
+          setError(reason || "刷新多方案对比失败");
+        },
+      });
+      if (!startedId) setComparing(false);
+      return;
+    }
     try {
       const cmp = await api<BacktestCompareResult>("/backtest/compare", {
         method: "POST",
-        body: JSON.stringify({ runs: nextList.map((r) => r.payload) }),
+        body: JSON.stringify(cmpPayload),
         timeoutMs: 45000,
       });
       setCompareResult(cmp);
@@ -2377,8 +2469,8 @@ export function StrategyLab({
           ) ? (
             <div className="bt-empty-stage">
               <TrendingUp size={32} aria-hidden="true" />
-              <h2>{running ? "正在按 T+1 开盘价执行零未来函数回测…" : "选择标的、策略与时间区间，一键检验历史收益"}</h2>
-              <p>所有指标、波浪拐点与点位锚点均严格单向滚动计算，绝不篡改实盘自选。</p>
+              <h2>{running ? "正在回测…" : "选择标的与策略，开始历史回测"}</h2>
+              <p>点击右上角「运行回测」或按 <code>Ctrl+Enter</code>。</p>
             </div>
           ) : (
             <>
@@ -2818,6 +2910,8 @@ export function StrategyLab({
                   externalWindowMode={externalHorizonSync.mode}
                   onJumpReplay={handleJumpFromHorizon}
                   onPrefillDraft={handlePrefillDraftFromHorizon}
+                  computeJobs={computeJobs}
+                  subView="builtin"
                 />
               )}
 
@@ -2831,6 +2925,7 @@ export function StrategyLab({
                   onResultChange={setFactorAuditCache}
                   externalResult={externalFactorSync.result}
                   externalRevision={externalFactorSync.revision}
+                  computeJobs={computeJobs}
                 />
               )}
 
@@ -2872,11 +2967,11 @@ export function StrategyLab({
                   {!compareResult?.available || !compareResult.series ? (
                     <div className="bt-pk-empty">
                       <p>
-                        点击顶栏「PK」按钮，将至少 <strong>2 套</strong>不同策略、标的或增强开关组合加入队列，即可在同一起止区间下对比净值曲线与核心指标。
+                        点击顶栏「PK」加入至少 <strong>2 套</strong>方案即可同屏对比。
                       </p>
                       {pkRuns.length === 1 && (
                         <p className="bt-muted-note">
-                          当前队列已有 1 套方案（{pkRuns[0].label}），切换一个策略或标的后再点一次「PK」即可生成对照图。
+                          已有 1 套（{pkRuns[0].label}），切换配置后再点一次「PK」即可对比。
                         </p>
                       )}
                     </div>
@@ -3376,9 +3471,7 @@ export function StrategyLab({
                   {proTab === "trades" && (
                     <div className="bt-table-wrap">
                       {result.trades.length === 0 ? (
-                        <p className="bt-muted-note">
-                          当前区间内暂无已平仓交易记录（可能全程持仓未触发退出，或策略未触发入场条件）。
-                        </p>
+                        <p className="bt-muted-note">当前区间内暂无已平仓交易。</p>
                       ) : (
                         <table className="bt-table">
                           <thead>

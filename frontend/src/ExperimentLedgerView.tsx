@@ -133,10 +133,7 @@ export default function ExperimentLedgerView({
 
       {rows.length === 0 ? (
         <div className="fa-empty">
-          <p>
-            暂无持久化实验记录。在左侧切换至「Python 脚本」运行自由策略（或由本机 Agent 调用{" "}
-            <code>run_python_script</code>）后，每轮实验的代码哈希、研究假设、因果体检状态、真实费率与绩效均会自动归档于此，支持多轮同屏 PK 与一键回滚代码。
-          </p>
+          <p>暂无实验记录。运行脚本策略后将自动归档，支持多轮 PK 与代码回滚。</p>
         </div>
       ) : (
         <div className="exp-list">

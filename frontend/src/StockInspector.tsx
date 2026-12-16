@@ -225,9 +225,7 @@ function PlanRangeBar({
         </>
       ) : (
         <div className="plan-empty-box">
-          <p>
-            尚未设置长期失效价与目标价。设定后可在K线图直观显示价位线，并在盘中触价与收盘时自动复核。
-          </p>
+          <p>尚未设置防守价与目标价，设定后将在 K 线图标注。</p>
           <button
             type="button"
             className="button secondary"
@@ -2030,7 +2028,7 @@ export default function StockInspector({
                 </b>
                 <p>
                   {analysis?.error ??
-                    `点击上方「生成 ${activeAgentLabel} 复核」按钮即可基于官方协议针对当前股票生成独立复核意见。`}
+                    `点击上方按钮生成 ${activeAgentLabel} 独立复核。`}
                 </p>
                 {altCompleted && (
                   <button
@@ -2114,10 +2112,7 @@ export default function StockInspector({
                 <div className="events-empty">
                   <Bell size={24} />
                   <b>暂无符合条件的提醒</b>
-                  <p>
-                    只有日线结构变化或触及预设关键价时才会生成记录，同类提醒冷却{" "}
-                    {cooldownMinutes} 分钟。
-                  </p>
+                  <p>结构变化或触及关键价时触发（冷却 {cooldownMinutes} 分钟）。</p>
                 </div>
               )}
             </div>

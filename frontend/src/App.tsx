@@ -34,6 +34,8 @@ import { ScriptLab } from "./ScriptLab";
 import SettingsPanel from "./Settings";
 import StockInspector, { type InspectorTab } from "./StockInspector";
 import { StrategyLab } from "./StrategyLab";
+import { TaskDock } from "./TaskDock";
+import { type ComputeJobTarget, useComputeJobs } from "./useComputeJobs";
 import WatchlistRail from "./WatchlistRail";
 import {
   api,
@@ -645,12 +647,19 @@ export default function App() {
   const [settings, setSettings] = useState(false);
   const [first, setFirst] = useState(!localStorage.getItem("sd-onboarded"));
   const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
-  const [scriptRunStatus, setScriptRunStatus] = useState<{
-    running: boolean;
-    progress: number;
-    stage: string;
-    scriptFile: string;
+  const [dockJumpSignal, setDockJumpSignal] = useState<{
+    seq: number;
+    subView: "builtin" | "scripts";
+    stageTab?: string;
   } | null>(null);
+  const computeJobs = useComputeJobs(api, !lanView);
+  const runningBuiltinJob = computeJobs.runningJobs.find(
+    (j) => (j.target?.subView ?? "builtin") === "builtin",
+  );
+  const runningScriptJob = computeJobs.runningJobs.find(
+    (j) => j.target?.subView === "scripts",
+  );
+  const leadRunningJob = computeJobs.runningJobs[0] ?? null;
   const [editor, setEditor] = useState<
     | {
         stock: Stock | null;
@@ -1285,10 +1294,18 @@ export default function App() {
                     role="tab"
                     aria-selected={backtestSubView === "builtin"}
                     className={backtestSubView === "builtin" ? "active" : ""}
-                    title="策略回测：10 套内置策略 · 组合 · 因子体检"
+                    title={
+                      runningBuiltinJob
+                        ? `后台计算中：${runningBuiltinJob.title} (${runningBuiltinJob.progress}%)`
+                        : "策略回测：10 套内置策略 · 组合 · 因子体检"
+                    }
                     onClick={() => switchBacktestSubView("builtin")}
                   >
-                    <FlaskConical size={13} aria-hidden="true" />
+                    {runningBuiltinJob ? (
+                      <Loader2 size={13} className="spin" aria-hidden="true" />
+                    ) : (
+                      <FlaskConical size={13} aria-hidden="true" />
+                    )}
                     <span>策略</span>
                   </button>
                   <button
@@ -1297,13 +1314,13 @@ export default function App() {
                     aria-selected={backtestSubView === "scripts"}
                     className={backtestSubView === "scripts" ? "active" : ""}
                     title={
-                      scriptRunStatus?.running
-                        ? `脚本「${scriptRunStatus.scriptFile}」后台运行中：${scriptRunStatus.stage} (${scriptRunStatus.progress}%)`
+                      runningScriptJob
+                        ? `后台计算中：${runningScriptJob.title} (${runningScriptJob.progress}%)`
                         : "脚本回测：本地 .py 自由策略 · 沙箱 · 实验账本"
                     }
                     onClick={() => switchBacktestSubView("scripts")}
                   >
-                    {scriptRunStatus?.running ? (
+                    {runningScriptJob ? (
                       <Loader2 size={13} className="spin" aria-hidden="true" />
                     ) : (
                       <Code2 size={13} aria-hidden="true" />
@@ -1315,25 +1332,25 @@ export default function App() {
                 <button
                   type="button"
                   title={
-                    scriptRunStatus?.running
-                      ? `脚本「${scriptRunStatus.scriptFile}」后台运行中：${scriptRunStatus.stage} (${scriptRunStatus.progress}%)`
+                    leadRunningJob
+                      ? `后台计算中（${computeJobs.runningJobs.length} 项）：${leadRunningJob.title} (${leadRunningJob.progress}%)`
                       : "进入策略与回测工作台"
                   }
                   onClick={() =>
                     switchWorkspaceView(
                       "backtest",
-                      scriptRunStatus?.running ? "scripts" : undefined,
+                      leadRunningJob?.target?.subView ?? undefined,
                     )
                   }
                 >
-                  {scriptRunStatus?.running ? (
+                  {leadRunningJob ? (
                     <Loader2 size={13} className="spin" aria-hidden="true" />
                   ) : (
                     <FlaskConical size={13} aria-hidden="true" />
                   )}
                   <span>
-                    {scriptRunStatus?.running
-                      ? `脚本 ${scriptRunStatus.progress}%`
+                    {leadRunningJob
+                      ? `计算中 ${leadRunningJob.progress}%`
                       : "策略与回测"}
                   </span>
                 </button>
@@ -2107,6 +2124,11 @@ export default function App() {
                   theme={resolvedTheme}
                   reverse={reverse}
                   isMobile={isMobile}
+                  computeJobs={computeJobs}
+                  notify={notify}
+                  jumpSignal={
+                    dockJumpSignal?.subView === "builtin" ? dockJumpSignal : null
+                  }
                   onJumpMonitor={(sym) => {
                     setSelected(sym);
                     switchWorkspaceView("monitor");
@@ -2131,8 +2153,11 @@ export default function App() {
                   reverse={reverse}
                   isMobile={isMobile}
                   workbenchMeta={data?.workbench_meta ?? null}
+                  computeJobs={computeJobs}
                   notify={notify}
-                  onRunStatusChange={setScriptRunStatus}
+                  jumpSignal={
+                    dockJumpSignal?.subView === "scripts" ? dockJumpSignal : null
+                  }
                 />
               </ErrorBoundary>
             </div>
@@ -2344,6 +2369,24 @@ export default function App() {
             setMacroOpen(false);
           }}
           onClose={() => setMacroOpen(false)}
+        />
+      )}
+
+      {!lanView && (
+        <TaskDock
+          jobs={computeJobs.jobs}
+          onCancelOrDismiss={(jobId) => void computeJobs.cancelOrDismiss(jobId)}
+          onClearFinished={() => void computeJobs.clearFinished()}
+          onJumpTarget={(target: ComputeJobTarget) => {
+            switchWorkspaceView("backtest", target.subView);
+            if (target.stageTab) {
+              setDockJumpSignal({
+                seq: Date.now() + Math.random(),
+                subView: target.subView,
+                stageTab: target.stageTab,
+              });
+            }
+          }}
         />
       )}
 

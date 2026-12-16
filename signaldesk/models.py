@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -541,3 +541,21 @@ class BacktestWorkbenchActionRequest(StrictModel):
         if self.horizon_months is not None and self.horizon_months not in {0, 3, 6, 12, 24, 36, 60, 120}:
             raise ValueError("评价期限仅支持 0（完整样本）或 3 / 6 / 12 / 24 / 36 / 60 / 120 个月")
         return self
+
+
+ComputeJobKind = Literal[
+    "strategy_backtest",
+    "strategy_compare",
+    "python_script",
+    "causality_check",
+    "horizon_matrix",
+    "factor_audit",
+]
+
+
+class ComputeJobStartRequest(StrictModel):
+    """统一后台异步计算任务启动请求（覆盖策略回测、多方案 PK、脚本回测、因果体检、多起点与因子体检）。"""
+
+    kind: ComputeJobKind
+    title: str = Field(default="", max_length=120)
+    payload: dict[str, Any] = Field(default_factory=dict)

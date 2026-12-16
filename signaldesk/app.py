@@ -31,6 +31,7 @@ from .models import (
     BacktestCompareRequest,
     BacktestRequest,
     BacktestWorkbenchActionRequest,
+    ComputeJobStartRequest,
     Credentials,
     ExperimentCompareRequest,
     FactorAuditRequest,
@@ -806,6 +807,30 @@ def create_app(
         except ValueError as error:
             raise HTTPException(400, str(error)) from None
         return _sanitize_json(result)
+
+    @app.post("/api/backtest/jobs/start")
+    async def start_compute_job_endpoint(payload: ComputeJobStartRequest):
+        try:
+            job = monitor.start_compute_job(payload)
+        except (ValueError, FileNotFoundError) as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json(job)
+
+    @app.get("/api/backtest/jobs")
+    async def list_compute_jobs_endpoint(kind: str | None = None):
+        return _sanitize_json({"jobs": monitor.list_compute_jobs(kind=kind)})
+
+    @app.get("/api/backtest/jobs/{job_id}")
+    async def get_compute_job_endpoint(job_id: str):
+        job = monitor.get_compute_job(job_id)
+        if job is None:
+            raise HTTPException(404, "未找到对应的计算任务")
+        return _sanitize_json(job)
+
+    @app.delete("/api/backtest/jobs/{job_id}")
+    async def delete_compute_job_endpoint(job_id: str):
+        monitor.delete_compute_job(job_id)
+        return _sanitize_json({"ok": True})
 
     @app.post("/api/backtest/run-python/start")
     async def start_python_strategy_job_endpoint(payload: PythonStrategyRunRequest):

@@ -20,6 +20,7 @@ import type {
   SlippageMode,
   StrategyId,
 } from "./types";
+import type { ComputeJobsController } from "./useComputeJobs";
 
 type ApiFn = <T = Record<string, unknown>>(
   path: string,
@@ -51,6 +52,8 @@ type Props = {
   externalWindowMode?: HorizonWindowMode;
   onJumpReplay?: (symbol: string, startDate: string, endDate: string) => void;
   onPrefillDraft?: (symbol: string, effectiveDate: string) => void;
+  computeJobs?: ComputeJobsController;
+  subView?: "builtin" | "scripts";
 };
 
 const HORIZON_OPTIONS: { months: number; label: string }[] = [
@@ -120,6 +123,8 @@ export function HorizonMatrixView({
   externalWindowMode,
   onJumpReplay,
   onPrefillDraft,
+  computeJobs,
+  subView,
 }: Props) {
   const [horizonMonths, setHorizonMonths] = useState<number>(
     () => externalHorizonMonths ?? externalMatrix?.horizon_months ?? 12,
@@ -192,6 +197,12 @@ export function HorizonMatrixView({
 
   const isDirty = Boolean(matrix && lastRunSig && lastRunSig !== configSig);
 
+  const activeHorizonJob = computeJobs?.getRunningByKind(
+    "horizon_matrix",
+    subView ?? (isScriptMode ? "scripts" : "builtin"),
+  );
+  const busy = loading || Boolean(activeHorizonJob);
+
   const runMatrix = useCallback(async () => {
     if (!isScriptMode && !symbols.length) {
       setError("请先在左侧至少选择 1 只标的");
@@ -203,7 +214,6 @@ export function HorizonMatrixView({
     }
     const myId = ++reqIdRef.current;
     const runSig = configSig;
-    setLoading(true);
     setError("");
     const payload: HorizonMatrixRequestPayload = {
       symbols,
@@ -230,13 +240,8 @@ export function HorizonMatrixView({
           }
         : {}),
     };
-    try {
-      const res = await api<HorizonMatrixResult>("/backtest/horizons", {
-        method: "POST",
-        body: JSON.stringify(payload),
-        timeoutMs: 60000,
-      });
-      if (myId !== reqIdRef.current) return;
+
+    const applyResult = (res: HorizonMatrixResult) => {
       if (!res.available) {
         setMatrix(null);
         setSelectedCell(null);
@@ -245,11 +250,49 @@ export function HorizonMatrixView({
       }
       setMatrix(res);
       setLastRunSig(runSig);
-      // 默认选中首个非缺失格，若全缺失则选首格
       const allCells = (res.rows ?? []).flatMap((r) => r.cells);
       const firstValid =
         allCells.find((c) => c.status !== "missing") ?? allCells[0] ?? null;
       setSelectedCell(firstValid);
+    };
+
+    if (computeJobs) {
+      setLoading(true);
+      const title = isScriptMode
+        ? `${scriptFile?.trim() || "脚本"} · ${horizonMonths ? `${horizonMonths}月` : "全样本"}`
+        : `${strategyName} · ${horizonMonths ? `${horizonMonths}月` : "全样本"}`;
+      const startedId = await computeJobs.startJob<HorizonMatrixResult>({
+        kind: "horizon_matrix",
+        title,
+        payload: payload as unknown as Record<string, unknown>,
+        target: {
+          subView: subView ?? (isScriptMode ? "scripts" : "builtin"),
+          stageTab: "horizons",
+        },
+        onDone: (res) => {
+          if (myId === reqIdRef.current) setLoading(false);
+          applyResult(res);
+        },
+        onError: (reason) => {
+          if (myId === reqIdRef.current) setLoading(false);
+          setError(reason || "多起点回测未完成");
+        },
+      });
+      if (!startedId && myId === reqIdRef.current) {
+        setLoading(false);
+      }
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const res = await api<HorizonMatrixResult>("/backtest/horizons", {
+        method: "POST",
+        body: JSON.stringify(payload),
+        timeoutMs: 60000,
+      });
+      if (myId !== reqIdRef.current) return;
+      applyResult(res);
     } catch (err) {
       if (myId !== reqIdRef.current) return;
       setError(err instanceof Error ? err.message : "多起点回测请求失败");
@@ -262,6 +305,7 @@ export function HorizonMatrixView({
     activeCostBps,
     api,
     cashInterest,
+    computeJobs,
     configSig,
     endDate,
     feeModel,
@@ -276,7 +320,9 @@ export function HorizonMatrixView({
     slippageMode,
     startDate,
     strategyId,
+    strategyName,
     strategyParams,
+    subView,
     symbols,
     useDtb3Rf,
     windowMode,
@@ -334,7 +380,7 @@ export function HorizonMatrixView({
             <select
               aria-label="选择评价期限"
               value={horizonMonths}
-              disabled={loading}
+              disabled={busy}
               onChange={(e) => setHorizonMonths(Number(e.target.value))}
             >
               {HORIZON_OPTIONS.map((opt) => (
@@ -349,7 +395,7 @@ export function HorizonMatrixView({
             <button
               type="button"
               className={windowMode === "rolling" ? "active" : ""}
-              disabled={loading || horizonMonths === 0}
+              disabled={busy || horizonMonths === 0}
               onClick={() => setWindowMode("rolling")}
             >
               逐月滚动
@@ -357,7 +403,7 @@ export function HorizonMatrixView({
             <button
               type="button"
               className={windowMode === "disjoint" ? "active" : ""}
-              disabled={loading || horizonMonths === 0}
+              disabled={busy || horizonMonths === 0}
               onClick={() => setWindowMode("disjoint")}
             >
               不重叠
@@ -369,7 +415,7 @@ export function HorizonMatrixView({
             <select
               aria-label="选择单边交易成本"
               value={costChoice}
-              disabled={loading}
+              disabled={busy}
               onChange={(e) => setCostChoice(e.target.value as "sync" | "10" | "25")}
             >
               <option value="sync">跟随配置 ({defaultCostBps} bp)</option>
@@ -381,24 +427,32 @@ export function HorizonMatrixView({
           <button
             type="button"
             className={`button ${!matrix || isDirty ? "primary" : "secondary"} hm-refresh-btn`}
-            disabled={loading}
+            disabled={busy}
             onClick={() => void runMatrix()}
           >
-            {loading ? (
+            {busy ? (
               <Loader2 size={14} className="spin" aria-hidden="true" />
             ) : !matrix ? (
               <Play size={14} aria-hidden="true" />
             ) : (
               <RefreshCw size={14} aria-hidden="true" />
             )}
-            <span>{loading ? "计算中…" : !matrix ? "开始计算" : isDirty ? "重新计算" : "重算"}</span>
+            <span className="tabular">
+              {busy
+                ? `计算中${activeHorizonJob ? ` ${activeHorizonJob.progress}%` : "…"}`
+                : !matrix
+                  ? "开始计算"
+                  : isDirty
+                    ? "重新计算"
+                    : "重算"}
+            </span>
           </button>
         </div>
       </div>
 
-      {isDirty && !loading && (
+      {isDirty && !busy && (
         <div className="bt-dirty-banner" role="status">
-          <span>策略、标的或窗口参数已变更，当前仍显示上次计算的多起点矩阵（不再自动重算以避免卡顿）。</span>
+          <span>参数已变更，点击重新计算以刷新矩阵。</span>
           <button
             type="button"
             className="bt-link-btn"
@@ -422,10 +476,14 @@ export function HorizonMatrixView({
         </div>
       )}
 
-      {loading && !matrix ? (
+      {busy && !matrix ? (
         <div className="hm-loading-box">
           <Loader2 size={22} className="spin" aria-hidden="true" />
-          <span>正在按月切分完整窗口并逐格独立模拟…</span>
+          <span className="tabular">
+            {activeHorizonJob
+              ? `${activeHorizonJob.stage}（${activeHorizonJob.progress}%）· ${activeHorizonJob.detail}`
+              : "正在计算多起点矩阵…"}
+          </span>
         </div>
       ) : summary ? (
         <>
@@ -667,19 +725,25 @@ export function HorizonMatrixView({
       ) : (
         <div className="bt-chart-card sl-empty-stage">
           <Grid2x2 size={28} aria-hidden="true" />
-          <h3>按需运行多起点回测矩阵</h3>
-          <p>
-            为避免切换页签或修改参数时造成卡顿，多起点回测改为手动触发。选好上方评价期限、切分方式与单边成本后，点击按钮开始逐月独立模拟。
-          </p>
+          <h3>多起点回测</h3>
+          <p>选好上方评价期限与成本后，点击按钮开始模拟。</p>
           <div className="sl-empty-actions">
             <button
               type="button"
               className="button primary"
-              disabled={loading}
+              disabled={busy}
               onClick={() => void runMatrix()}
             >
-              <Play size={14} aria-hidden="true" />
-              <span>开始计算多起点矩阵</span>
+              {busy ? (
+                <Loader2 size={14} className="spin" aria-hidden="true" />
+              ) : (
+                <Play size={14} aria-hidden="true" />
+              )}
+              <span className="tabular">
+                {busy
+                  ? `计算中${activeHorizonJob ? ` ${activeHorizonJob.progress}%` : "…"}`
+                  : "开始计算"}
+              </span>
             </button>
           </div>
         </div>

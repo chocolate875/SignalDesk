@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as echarts from "echarts";
 import { AlertTriangle, BarChart3, PieChart, RefreshCw } from "lucide-react";
 import type { FactorAuditItem, FactorAuditResult } from "./types";
+import type { ComputeJobsController } from "./useComputeJobs";
 
 type ApiFn = <T = unknown>(path: string, init?: RequestInit & { timeoutMs?: number }) => Promise<T>;
 
@@ -13,6 +14,7 @@ type Props = {
   onResultChange?: (res: FactorAuditResult | null) => void;
   externalResult?: FactorAuditResult | null;
   externalRevision?: number;
+  computeJobs?: ComputeJobsController;
 };
 
 export default function FactorAuditView({
@@ -23,6 +25,7 @@ export default function FactorAuditView({
   onResultChange,
   externalResult,
   externalRevision = 0,
+  computeJobs,
 }: Props) {
   const [result, setResult] = useState<FactorAuditResult | null>(cachedResult ?? externalResult ?? null);
   const [loading, setLoading] = useState(false);
@@ -47,16 +50,44 @@ export default function FactorAuditView({
     }
   }, [externalResult, externalRevision, onResultChange]);
 
+  const activeFactorJob = computeJobs?.getRunningByKind("factor_audit");
+  const busy = loading || Boolean(activeFactorJob);
+
   const runAudit = useCallback(async () => {
-    setLoading(true);
     setError("");
+    const payload = {
+      symbols: useAllCached ? [] : symbols,
+      step,
+    };
+    if (computeJobs) {
+      setLoading(true);
+      const startedId = await computeJobs.startJob<FactorAuditResult>({
+        kind: "factor_audit",
+        title: `因子体检（每 ${step} 日）`,
+        payload,
+        target: { subView: "builtin", stageTab: "factors" },
+        onDone: (res) => {
+          setLoading(false);
+          setResult(res);
+          onResultChange?.(res);
+          if (!res.available) {
+            setError(res.reason || "横截面因子体检样本不足");
+          }
+        },
+        onError: (reason) => {
+          setLoading(false);
+          setError(reason || "因子体检运行失败");
+        },
+      });
+      if (!startedId) setLoading(false);
+      return;
+    }
+
+    setLoading(true);
     try {
       const res = await api<FactorAuditResult>("/backtest/factor-audit", {
         method: "POST",
-        body: JSON.stringify({
-          symbols: useAllCached ? [] : symbols,
-          step,
-        }),
+        body: JSON.stringify(payload),
         timeoutMs: 120000,
       });
       setResult(res);
@@ -69,7 +100,7 @@ export default function FactorAuditView({
     } finally {
       setLoading(false);
     }
-  }, [api, onResultChange, step, symbols, useAllCached]);
+  }, [api, computeJobs, onResultChange, step, symbols, useAllCached]);
 
   const factorRows = useMemo(() => {
     const map = result?.factor_ic ?? {};
@@ -239,20 +270,24 @@ export default function FactorAuditView({
             <option value={10}>每 10 交易日采样</option>
             <option value={20}>每 20 交易日采样</option>
           </select>
-          <button type="button" className="bt-primary-btn compact" onClick={runAudit} disabled={loading}>
-            <RefreshCw size={13} className={loading ? "spin" : ""} aria-hidden="true" />
-            <span>{loading ? "体检中…" : result ? "重新体检" : "开始因子体检"}</span>
+          <button type="button" className="bt-primary-btn compact" onClick={runAudit} disabled={busy}>
+            <RefreshCw size={13} className={busy ? "spin" : ""} aria-hidden="true" />
+            <span className="tabular">
+              {busy
+                ? `体检中${activeFactorJob ? ` ${activeFactorJob.progress}%` : "…"}`
+                : result
+                  ? "重新体检"
+                  : "开始体检"}
+            </span>
           </button>
         </div>
       </div>
 
       {error && <div className="bt-inline-alert danger">{error}</div>}
 
-      {!result && !loading && (
+      {!result && !busy && (
         <div className="fa-empty">
-          <p>
-            点击「开始因子体检」，对现役 11 项技术/学术指标与 5 项经典基准因子（12-1 动量、1 月反转、60 日低波、126 日低 Beta、MA200 偏离）执行严格因果横截面检验，输出 RankIC / ICIR / 衰减 / 五分位收益 / 换手率，并核查因子是否只在单一板块集中有效。
-          </p>
+          <p>点击上方「开始体检」，评估 16 项因子的 IC、衰减与板块集中度。</p>
         </div>
       )}
 
