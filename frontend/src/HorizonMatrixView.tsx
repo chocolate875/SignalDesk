@@ -159,7 +159,7 @@ export function HorizonMatrixView({
         overlays,
         horizonMonths,
         windowMode,
-        activeCostBps,
+        activeCostBps: isScriptMode ? undefined : activeCostBps,
         startDate,
         endDate,
         scriptFile: isScriptMode ? scriptFile : null,
@@ -215,6 +215,19 @@ export function HorizonMatrixView({
     const myId = ++reqIdRef.current;
     const runSig = configSig;
     setError("");
+    const scriptOverrideFields: Partial<HorizonMatrixRequestPayload> = {};
+    if (isScriptMode) {
+      scriptOverrideFields.script_file = scriptFile?.trim() || null;
+      scriptOverrideFields.script_code = scriptCode?.trim() || null;
+      if (initialCapital !== undefined) scriptOverrideFields.initial_capital = initialCapital;
+      if (feeModel !== undefined) scriptOverrideFields.fee_model = feeModel;
+      if (feeModel === "fixed_bps" && activeCostBps !== undefined) scriptOverrideFields.cost_bps = activeCostBps;
+      if (shareRounding !== undefined) scriptOverrideFields.share_rounding = shareRounding;
+      if (slippageMode !== undefined) scriptOverrideFields.slippage_mode = slippageMode;
+      if (slippageBps !== undefined) scriptOverrideFields.slippage_bps = slippageBps;
+      if (useDtb3Rf !== undefined) scriptOverrideFields.use_dtb3_rf = useDtb3Rf;
+      if (cashInterest !== undefined) scriptOverrideFields.cash_interest = cashInterest;
+    }
     const payload: HorizonMatrixRequestPayload = {
       symbols,
       strategy_id: strategyId,
@@ -222,23 +235,11 @@ export function HorizonMatrixView({
       overlays,
       horizon_months: horizonMonths,
       window_mode: windowMode,
-      cost_bps: activeCostBps,
+      ...(isScriptMode ? {} : { cost_bps: activeCostBps }),
       start_date: startDate || null,
       end_date: endDate || null,
       min_warmup_bars: 252,
-      ...(isScriptMode
-        ? {
-            script_file: scriptFile?.trim() || null,
-            script_code: scriptCode?.trim() || null,
-            initial_capital: initialCapital ?? 100000,
-            fee_model: feeModel ?? "fixed_bps",
-            share_rounding: shareRounding ?? "fractional",
-            slippage_mode: slippageMode ?? "none",
-            slippage_bps: slippageBps ?? 0,
-            use_dtb3_rf: Boolean(useDtb3Rf),
-            cash_interest: Boolean(cashInterest),
-          }
-        : {}),
+      ...scriptOverrideFields,
     };
 
     const applyResult = (res: HorizonMatrixResult) => {

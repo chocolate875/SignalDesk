@@ -191,12 +191,12 @@ RVOL日线基准为此前20个已完成交易日的成交量均值；分时基�
 
 - 内置 6 套精选实战策略（`wave_pullback`、`level_band`、`wave_breakout`、`fusion_score`、`ma200_trend`、`rsi_bb_pullback`）+ **进阶横截面轮动策略 `cross_section_rotation`**（按月/季/周期以 `mom_12_1` 12-1 动量 / `low_vol_60d` 60 日低波动 / `residual_mom` 残差动量对标的池横截面排名持有前 `top_n` 只，可选 Antonacci 双动量绝对趋势过滤）+ 基线 `buy_and_hold` + 2 套经典对照（`macd_cross`、`donchian_20_10`），配套 7 项默认关闭的学术/宏观增强层。
 
-### 2. 通用目标权重撮合、真实资金与多市场费率/滑点（`execution.py`）
+### 2. 逐日成交反馈账本、真实资金与长桥官方费率/滑点（`execution.py`）
 
-- **撮合规则**：`simulate_target_weights()` 接收 `T` 日收盘目标权重字典 `{symbol: weight}`（纯多头零杠杆：`0 <= w <= 1`、`sum(w) <= 1.0`，剩余自动留现金；非调仓日传 `None` 保持自然仓位漂移绝不产生幽灵换手），统一在 **`T+1` 开盘价**撮合并同步处理跨市场节假日休市顺延；
-- **真实资金与股数取整**：支持配置 `initial_capital`（默认 `\$100,000`）与 `share_rounding`（`fractional` 碎股 / `whole` 整股 / `lot` 按市场整手如 A 股 100 股或港股 `lot_size` 向下取整）；
-- **多市场费率与滑点**：支持 `fixed_bps`（固定单边基点）、`us_tiered`（美股按股佣金 + 平台费 + 最低单笔 + 卖出 SEC/TAF）、`hk_tiered`（港股佣金/最低费 + 平台费 + 印花税 + 征费/结算费）、`cn_a_share`（A 股佣金最低 ¥5 + 卖出印花税 + 过户费）、`auto`（按市场自动匹配）与 `custom`（自定义费率）；滑点支持 `none` / `fixed_bps` / `amihud`（基于 20 日 Amihud 流动性冲击与下单金额占比的动态冲击滑点）；
-- **FRED `DTB3` 无风险利率**：启用 `use_dtb3_rf` 后，Sharpe / Sortino / CAPM Alpha 使用按官方发布时间严格因果对齐的 `DTB3` 3 个月美债日化利率作为无风险基准；启用 `cash_interest_dtb3` 后闲置现金按 `DTB3` 计息（默认关闭以保持纯价格对比）。
+- **撮合与逐日反馈规则（`PortfolioLedger`）**：支持全组合目标权重 `{symbol: weight}`（纯多头零杠杆：`0 <= w <= 1`、`sum(w) <= 1.0`，非调仓日传 `None` 保持自然漂移）与显式单标的分批建仓/退出指令 `{"orders": [...]}`（未提及标的保持原有股数不动）；统一在 **`T` 日开盘**撮合 `T-1` 日收盘指令（先卖后买），收盘后向脚本 `BarContext` 暴露截至当日的模拟现金、持仓、均价、实际权重、`last_fills`、`unfilled_orders` 与 `tranches`；
+- **默认资金与股数取整**：新回测统一默认 **`initial_capital = 5,000` 美元** 与 **`share_rounding = "lot"`**（美股 1 股、港/A 股整手，**默认不买碎股**；扣费后不足 1 股/1 手保留现金并记录未成交原因，绝不自动切换碎股）；显式启用 `fractional` 时支持 `Decimal` 精确 `qty_step` 向下量化；常规盘日线为默认且唯一支持的 `session_mode = "regular_daily"`（免代理免费源缺少历史 23h 分时数据，`extended_24h` 诚实返回不可用）；
+- **长桥香港官方费率与自定义费率**：默认采用 `longbridge`（长桥香港官方标准费率 `lb-hk-2026.1`：美股 `$0.0049/股` 最低 `$0.99` + 平台 `$0.005/股` 最低 `$1.00` + 交收 `$0.003/股` + 卖出 SEC/TAF；港股 0.03% 最低 `HK$3` + 平台 `HK$15` + 双边 0.10% 向上取整印花税 + 结算/监管费；A 股 0.03% + 平台 `¥15` + 卖出 0.05% 印花税 + 过户/经手证管费）与 `longbridge_promo`（终生免佣档，佣金 `0`、平台费与第三方规费照常），同时保留 `fixed_bps` / `us_tiered` / `hk_tiered` / `cn_a_share` / `auto` 及脚本/面板非对称 `custom_fee`；滑点支持 `none` / `fixed_bps` / `amihud`；
+- **FRED `DTB3` 无风险利率**：启用 `use_dtb3_rf` 后，Sharpe / Sortino / CAPM Alpha 使用按官方发布时间严格因果对齐的 `DTB3` 3 个月美债日化利率作为无风险基准；启用 `cash_interest` 后闲置现金按 `DTB3` 计息（默认关闭以保持纯价格对比）。
 
 ### 3. 16 因子横截面体检与板块集中度归因（`factor_eval.py`）
 
@@ -205,7 +205,7 @@ RVOL日线基准为此前20个已完成交易日的成交量均值；分时基�
 
 ### 4. 开放式本地 Python 策略引擎、三层安全沙箱与零未来函数体检（`script_runner.py` / `_script_worker.py`）
 
-- **脚本目录与协议**：默认位于**项目根目录 `strategies/*.py`**（已被 `.gitignore` 忽略，不入 Git），支持在「设置 → 运行方式」或 `SIGNALDESK_STRATEGIES_DIR` 自定义本地目录（使用 `SIGNALDESK_DATA_DIR` 或测试临时目录隔离运行时自动落在 `<data_dir>/strategies/`），亦支持通过 HTTP 提交内联代码；内置 3 套模板（`dual_momentum_rotation.py`、`vol_managed_trend.py`、`macro_barbell_adaptive.py`）；两段式接口包含 `UNIVERSE` / `WARMUP_BARS`、可选 `compute_indicators(data)` 与 `on_bar(ctx)`（物理闭包切片 `BarContext` 仅暴露 `<= T` 数据，支持返回权重字典或含 `weights` / `reasons` / `plot_series` 的对象）；
+- **脚本目录与协议**：默认位于**项目根目录 `strategies/*.py`**（已被 `.gitignore` 忽略，不入 Git），支持在「设置 → 运行方式」或 `SIGNALDESK_STRATEGIES_DIR` 自定义本地目录（使用 `SIGNALDESK_DATA_DIR` 或测试临时目录隔离运行时自动落在 `<data_dir>/strategies/`），亦支持通过 HTTP 提交内联代码；内置 4 套模板（含 `staged_tranche_entry.py` 分批建仓/退出模板）与编辑器离线[开发手册](python-strategy-guide.md)；配置遵循逐字段优先级 `手动覆盖 > 脚本 CONFIG > 系统默认`，面板默认「根据脚本」并完整保留嵌套 `custom_fee`；两段式接口包含 `UNIVERSE` / `WARMUP_BARS` / `CONFIG`、可选 `compute_indicators(data)` 与 `on_bar(ctx)`（物理闭包切片 `BarContext` 仅暴露 `<= T` 数据与当日模拟账本，支持权重字典与显式 `orders` 分批指令）；
 - **三层隔离沙箱**：① 独立短生命周期子进程（超时强杀单次 `15s` / 多起点 `45s`），环境变量经 `strategy_worker_environment()` 彻底剥离券商/QQ/Vault、全部 LLM API Key 及 `APPDATA`/`LOCALAPPDATA`/`USERPROFILE`；② AST 白名单校验拦截所有双下划线属性、帧逃逸、`pd.io`/`np.ctypeslib`/IO 调用与非白名单导入；③ 子进程在 `exec()` 前安装不可撤销的 CPython `sys.addaudithook`，运行时阻断 `subprocess.*`/`socket.*`/`ctypes.*`/`os.system`、文件写入与非标准库文件读取；
 - **自动尾部篡改因果体检（`run_causality_check`）**：自动选取预热后截断点 `K`，将 `K` 之后未来 K 线截断/暴涨 10 倍/暴跌 90% 后重跑脚本，同时校验 `[0 : K]` 内每日 `target_weights` 与 `compute_indicators` 摘要比特级一致（`diff <= 1e-12`），精准捕获 `.shift(-N)` 等未来函数并阻断合并/标注红灯；
 - **实验台账（`backtest_experiments`）**：自动落盘脚本代码哈希、假设说明、资金费率配置、因果体检状态、全区间/样本外绩效与同标的池试错轮次（Trial Count 多重检验过拟合预警）。
@@ -234,7 +234,7 @@ RVOL日线基准为此前20个已完成交易日的成交量均值；分时基�
 3. **大陆免代理直连前复权源与混合分流**：
    - **主公共源**：东方财富 `push2his.eastmoney.com`（`fqt=1` 原生前复权，`trust_env=False` 直连，搜索解析 `em-secid-map` 兼容 `BRK.B`/`BF.B` 与补零港股，A 股手数 `×100` 转股，`0.9s` 串行节流）；
    - **热备公共源**：腾讯证券 `web.ifzq.gtimg.cn`（`qfq` 原生前复权，长周期带重叠 2 年分段拼接且强制近期窗口成功才有效，A 股 `×100` 转股）；
-   - **混合职责**：默认将 **22 只宏观基准 ETF**、**沪深 A 股与港股日线**、**回测临时试测标的（`backtest-live-fwd-v3`）** 及长桥 `301607` 满额降级分流至公开直连源；长桥专精实时报价、夜盘/盘外、持仓/自选、估值与 T0/T1 核心美股（长桥偶发 `301606` 临时限流对已有同源缓存等待冷却不震荡切源）。
+   - **混合职责**：默认将 **22 只宏观基准 ETF**、**沪深 A 股与港股日线** 及长桥 `301607` 满额降级分流至公开直连源；**回测临时试测标的（`backtest-live-fwd-v3`）强制锁定仅走东财/腾讯免代理源（绝不回退长桥）**；长桥专精实时报价、夜盘/盘外、持仓/自选、估值与 T0/T1 核心美股（长桥偶发 `301606` 临时限流对已有同源缓存等待冷却不震荡切源）。
 4. **两条数据一致性红线与未复权拆股断点检测**：
    - **严禁单标跨源混拼**：按 `(resolved_source, symbol)` 持久化记录 `history_provider`（`history-providers:live`）；同源增量仅拉取增量；一旦切源强制全量拉取、校验最小有效样本数与末日不显著倒退后原子 `replace_bars()` 整段替换；
    - **严格因果收盘门禁**：所有公开直连源日线均经 `calendar.py` 校验 `ts in cal.sessions` 与 `bar_end(open_utc, "day", market) <= now`，当日盘中未收盘 K 线与日历越界日期绝不落盘；
@@ -253,10 +253,10 @@ RVOL日线基准为此前20个已完成交易日的成交量均值；分时基�
    - 同时支持内置策略与自由 Python 脚本；一次固定同一套策略与参数（切换评价期限 `3/6/12/24/36/60/120` 个月或完整样本绝不重选参），支持逐月滚动（`rolling`）与首月锚定不重叠（`disjoint`）；
    - 每格以该月首个交易日收盘为首次决策点、次日开盘执行（同标的/同池基准次日开盘买入），仅使用窗口前历史预热指标，绝不继承前序持仓、成本、峰值或待执行指令，期末按收盘净值结算；
    - 只展示完整窗口，预热不足（默认 `< 252` 根）、未复权拆股断点或超 18 天数据断档标记为 `missing` 排除分母并注明原因；未入场（`no_entry`）计入可比窗口分母且不算双达标；按 7 状态区分 `dual_pass`（跑赢收益且回撤不加深）、`beat_return_only`、`lower_dd_only`、`flat`、`worse`、`no_entry`、`missing`，禁止将各格最优策略拼接成单一收益曲线。
-3. **本机 Agent 策略工作台操控接口（严格本机模拟隔离与页面实时同步）**：
-   - 提供 `GET /api/backtest/workbench/schema`（自描述能力清单与调用示例）、`GET /api/backtest/workbench`（读取当前完整工作台状态与操作日志）、`POST /api/backtest/workbench/action`（执行 **13 类动作**：`configure` / `run_backtest` / `run_horizons` / `add_to_compare` / `clear_compare` / `switch_tab` / `save_portfolio` / `load_portfolio` / `list_scripts` / `run_python_script` / `check_causality` / `run_factor_audit` / `compare_experiments`）与 `POST /api/backtest/workbench/clear-log`，以及本地 `.py` 脚本管理、未来函数体检、因子体检与实验台账共 10 个本机专用 REST 端点；
-   - 安全边界：仅允许 `127.0.0.1` 本机同源携带 `GET /api/bootstrap` 签发的 `signaldesk_session` Cookie 调用；局域网访问全部返回 `403`，且 `_for_lan` 从 `/api/dashboard` 与 `/api/stream` 彻底剥离 `workbench_meta`；所有动作仅作用于模拟策略工作台、`strategy_portfolios`、`strategies/*.py` 与 `backtest_experiments`，绝不读写实盘持仓/自选或任何券商接口；
-   - 界面联动：每次动作递增 `workbench_meta.revision` 并即时唤醒 `/api/stream`，浏览器收到递增版本号后自动切至 `#/backtest`（若 `navigate_to_backtest=true`）、拉取完整状态回填全部控件与结果，并在工作台顶部渲染实时状态条与操作时间线。
+3. **本机 Agent 脱敏接口与策略工作台操控（`agent-api-1.0.0`）**：
+   - 旧版内置「AI 复核」CLI 子系统已在阶段 6 彻底移除，全面转向统一本机 Agent 接口：通过 `GET /api/agent/bootstrap`（仅 `127.0.0.1` 同源，受「设置 → Agent 接口」开关控制，关闭即时轮换令牌作废旧会话）签发独立 `agent` 作用域 Cookie（禁止逆向访问 `/api/bootstrap` 提权）；
+   - 允许读取脱敏实盘只读端点（`/api/dashboard`、`/api/macro`、`/api/stock/{symbol}`、`/api/stock/{symbol}/live-eval`、`/api/history/status`，自动剥离持仓股数、成本、资产、现金与账户标识）并全量操控 `/api/backtest/*` 与 `/api/strategy-portfolios`（13 类动作 + 脚本管理 + 因果/因子体检 + 离线手册 `GET /api/backtest/docs/python-guide`）；设置、凭据、OAuth、局域网管理、自选/收藏写接口对 Agent 统一返回 `403`；
+   - 界面联动：每次工作台动作递增 `workbench_meta.revision` 并即时唤醒 `/api/stream`，浏览器收到递增版本号后自动切至对应策略/脚本工作台并实时刷新状态条与操作时间线。
 
 ## 回放
 

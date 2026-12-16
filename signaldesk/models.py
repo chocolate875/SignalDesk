@@ -197,9 +197,19 @@ StrategyId = Literal[
 RebalanceFreq = Literal["none", "monthly", "quarterly"]
 WeightMode = Literal["equal", "custom", "inv_vol"]
 BenchmarkId = Literal["SPY.US", "QQQ.US", "60_40"]
-FeeModelId = Literal["fixed_bps", "us_tiered", "hk_tiered", "cn_a_share", "auto", "custom"]
+FeeModelId = Literal[
+    "longbridge",
+    "longbridge_promo",
+    "fixed_bps",
+    "us_tiered",
+    "hk_tiered",
+    "cn_a_share",
+    "auto",
+    "custom",
+]
 ShareRoundingMode = Literal["fractional", "whole", "lot"]
 SlippageMode = Literal["none", "fixed_bps", "amihud"]
+SessionMode = Literal["regular_daily", "extended_24h"]
 
 
 HorizonWindowMode = Literal["rolling", "disjoint"]
@@ -300,17 +310,20 @@ class BacktestRequest(StrictModel):
     include_replay_symbol: str | None = None
     compute_marginal_overlays: bool = True
     compute_robustness: bool = False
-    initial_capital: float = Field(default=100_000.0, ge=100.0, le=100_000_000.0)
-    fee_model: FeeModelId = "fixed_bps"
-    share_rounding: ShareRoundingMode = "fractional"
+    initial_capital: float = Field(default=5_000.0, ge=100.0, le=100_000_000.0)
+    fee_model: FeeModelId = "longbridge"
+    share_rounding: ShareRoundingMode = "lot"
     slippage_mode: SlippageMode = "none"
     slippage_bps: float = Field(default=0.0, ge=0.0, le=50.0)
     use_dtb3_rf: bool = False
     cash_interest: bool = False
-    custom_commission_bps: float = Field(default=5.0, ge=0.0, le=100.0)
-    custom_min_fee: float = Field(default=0.0, ge=0.0, le=100.0)
-    custom_sell_stamp_bps: float = Field(default=0.0, ge=0.0, le=100.0)
+    qty_step: float = Field(default=0.0, ge=0.0, le=1.0)
+    custom_commission_bps: float = Field(default=5.0, ge=0.0, le=200.0)
+    custom_min_fee: float = Field(default=0.0, ge=0.0, le=200.0)
+    custom_sell_stamp_bps: float = Field(default=0.0, ge=0.0, le=200.0)
     custom_per_share_fee: float = Field(default=0.0, ge=0.0, le=5.0)
+    custom_fee: dict[str, float] | None = None
+    session_mode: SessionMode = "regular_daily"
 
     @model_validator(mode="after")
     def _validate_date_range(self):
@@ -341,13 +354,20 @@ class HorizonMatrixRequest(StrictModel):
     min_warmup_bars: int = Field(default=252, ge=60, le=504)
     script_file: str | None = Field(default=None, max_length=80)
     script_code: str | None = Field(default=None, max_length=60_000)
-    initial_capital: float = Field(default=100_000.0, ge=100.0, le=100_000_000.0)
-    fee_model: FeeModelId = "fixed_bps"
-    share_rounding: ShareRoundingMode = "fractional"
+    initial_capital: float = Field(default=5_000.0, ge=100.0, le=100_000_000.0)
+    fee_model: FeeModelId = "longbridge"
+    share_rounding: ShareRoundingMode = "lot"
     slippage_mode: SlippageMode = "none"
     slippage_bps: float = Field(default=0.0, ge=0.0, le=50.0)
     use_dtb3_rf: bool = False
     cash_interest: bool = False
+    qty_step: float = Field(default=0.0, ge=0.0, le=1.0)
+    custom_commission_bps: float = Field(default=5.0, ge=0.0, le=200.0)
+    custom_min_fee: float = Field(default=0.0, ge=0.0, le=200.0)
+    custom_sell_stamp_bps: float = Field(default=0.0, ge=0.0, le=200.0)
+    custom_per_share_fee: float = Field(default=0.0, ge=0.0, le=5.0)
+    custom_fee: dict[str, float] | None = None
+    session_mode: SessionMode = "regular_daily"
 
     @model_validator(mode="after")
     def _validate_horizon_request(self):
@@ -388,18 +408,21 @@ class PythonStrategyRunRequest(StrictModel):
     benchmark: BenchmarkId = "SPY.US"
     start_date: str | None = None
     end_date: str | None = None
-    initial_capital: float = Field(default=100_000.0, ge=100.0, le=100_000_000.0)
-    fee_model: FeeModelId = "fixed_bps"
+    initial_capital: float = Field(default=5_000.0, ge=100.0, le=100_000_000.0)
+    fee_model: FeeModelId = "longbridge"
     cost_bps: float = Field(default=10.0, ge=0.0, le=100.0)
-    share_rounding: ShareRoundingMode = "fractional"
+    share_rounding: ShareRoundingMode = "lot"
     slippage_mode: SlippageMode = "none"
     slippage_bps: float = Field(default=0.0, ge=0.0, le=50.0)
     use_dtb3_rf: bool = False
     cash_interest: bool = False
-    custom_commission_bps: float = Field(default=5.0, ge=0.0, le=100.0)
-    custom_min_fee: float = Field(default=0.0, ge=0.0, le=100.0)
-    custom_sell_stamp_bps: float = Field(default=0.0, ge=0.0, le=100.0)
+    qty_step: float = Field(default=0.0, ge=0.0, le=1.0)
+    custom_commission_bps: float = Field(default=5.0, ge=0.0, le=200.0)
+    custom_min_fee: float = Field(default=0.0, ge=0.0, le=200.0)
+    custom_sell_stamp_bps: float = Field(default=0.0, ge=0.0, le=200.0)
     custom_per_share_fee: float = Field(default=0.0, ge=0.0, le=5.0)
+    custom_fee: dict[str, float] | None = None
+    session_mode: SessionMode = "regular_daily"
     check_causality: bool = True
     save_experiment: bool = True
     include_replay_symbol: str | None = None
@@ -484,7 +507,7 @@ class BacktestWorkbenchActionRequest(StrictModel):
     horizon_months: int | None = Field(default=None, ge=0, le=120)
     horizon_window_mode: HorizonWindowMode | None = None
     min_warmup_bars: int | None = Field(default=None, ge=60, le=504)
-    # bt-1.2 / bt-2.0 资金、费率、Python 脚本与实验账本扩展字段
+    # bt-1.2 / bt-2.0 / v1.7 资金、费率、Python 脚本与实验账本扩展字段
     initial_capital: float | None = Field(default=None, ge=100.0, le=100_000_000.0)
     fee_model: FeeModelId | None = None
     share_rounding: ShareRoundingMode | None = None
@@ -492,6 +515,13 @@ class BacktestWorkbenchActionRequest(StrictModel):
     slippage_bps: float | None = Field(default=None, ge=0.0, le=50.0)
     use_dtb3_rf: bool | None = None
     cash_interest: bool | None = None
+    qty_step: float | None = Field(default=None, ge=0.0, le=1.0)
+    custom_commission_bps: float | None = Field(default=None, ge=0.0, le=200.0)
+    custom_min_fee: float | None = Field(default=None, ge=0.0, le=200.0)
+    custom_sell_stamp_bps: float | None = Field(default=None, ge=0.0, le=200.0)
+    custom_per_share_fee: float | None = Field(default=None, ge=0.0, le=5.0)
+    custom_fee: dict[str, float] | None = None
+    session_mode: SessionMode | None = None
     script_file: str | None = Field(default=None, max_length=80)
     script_code: str | None = Field(default=None, max_length=60_000)
     check_causality: bool | None = None

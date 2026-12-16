@@ -2110,6 +2110,15 @@ def run_backtest(
     available_start_date = min(p.dates[0] for p in prepared_map.values() if p.dates)
     available_end_date = max(p.dates[-1] for p in prepared_map.values() if p.dates)
 
+    if request.session_mode == "extended_24h":
+        return {
+            "available": False,
+            "reason": (
+                "当前免费免代理公开数据源（东方财富/腾讯）仅提供常规盘前复权日线，缺少历史 23h/盘前/盘后/夜盘分时 K 线；"
+                "系统严禁用日线或实时快照伪造盘外成交，请使用 regular_daily 常规盘日线模式。"
+            ),
+        }
+
     exec_cfg = ExecutionConfig(
         initial_capital=request.initial_capital,
         fee_model=request.fee_model,
@@ -2119,10 +2128,12 @@ def run_backtest(
         slippage_bps=request.slippage_bps,
         use_dtb3_rf=request.use_dtb3_rf,
         cash_interest=request.cash_interest,
+        qty_step=request.qty_step,
         custom_commission_bps=request.custom_commission_bps,
         custom_min_fee=request.custom_min_fee,
         custom_sell_stamp_bps=request.custom_sell_stamp_bps,
         custom_per_share_fee=request.custom_per_share_fee,
+        custom_fee=request.custom_fee if request.fee_model == "custom" else None,
     )
     all_union_dates = sorted({d for prep in prepared_map.values() for d in prep.dates})
     rf_daily_map = (

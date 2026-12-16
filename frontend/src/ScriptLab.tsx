@@ -10,12 +10,14 @@ import {
   History,
   Loader2,
   Play,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Terminal,
   X,
 } from "lucide-react";
 import { BacktestChart } from "./BacktestChart";
+import { BufferedNumberInput, NumericFieldRegistry } from "./BufferedNumberInput";
 import ExperimentLedgerView from "./ExperimentLedgerView";
 import { HorizonMatrixView } from "./HorizonMatrixView";
 import PythonScriptPanel, { type ScriptLoadedEvent } from "./PythonScriptPanel";
@@ -27,10 +29,12 @@ import type {
   BacktestWorkbenchState,
   BenchmarkId,
   CausalityCheckResult,
+  ConfigFieldSource,
   ExperimentRecord,
   FeeModelId,
   HorizonMatrixResult,
   HorizonWindowMode,
+  ScriptConfigError,
   ScriptDeclaredConfig,
   ShareRoundingMode,
   SlippageMode,
@@ -45,6 +49,17 @@ type ApiFn = <T = Record<string, unknown>>(
 
 type DatePreset = "6m" | "1y" | "2y" | "3y" | "ytd" | "all" | "custom";
 type ScriptStageTab = "curve" | "horizons" | "experiments" | "compare" | "report";
+type PanelFieldKey =
+  | "initial_capital"
+  | "fee_model"
+  | "cost_bps"
+  | "share_rounding"
+  | "slippage_mode"
+  | "slippage_bps"
+  | "benchmark"
+  | "use_dtb3_rf"
+  | "cash_interest";
+type FieldSourceMode = "script" | "override";
 
 type Props = {
   active: boolean;
@@ -60,16 +75,57 @@ type Props = {
 
 const EMPTY_SYMBOLS: string[] = [];
 
-const DEFAULT_SCRIPT_PANEL_CONFIG: Required<ScriptDeclaredConfig> = {
-  initial_capital: 100000,
-  fee_model: "fixed_bps",
+const SYSTEM_DEFAULT_CONFIG = {
+  initial_capital: 5000,
+  fee_model: "longbridge" as FeeModelId,
   cost_bps: 10,
-  share_rounding: "fractional",
-  slippage_mode: "none",
+  share_rounding: "lot" as ShareRoundingMode,
+  slippage_mode: "none" as SlippageMode,
   slippage_bps: 0,
-  benchmark: "SPY.US",
+  benchmark: "SPY.US" as BenchmarkId,
   use_dtb3_rf: false,
   cash_interest: false,
+};
+
+const INITIAL_FIELD_MODES: Record<PanelFieldKey, FieldSourceMode> = {
+  initial_capital: "script",
+  fee_model: "script",
+  cost_bps: "script",
+  share_rounding: "script",
+  slippage_mode: "script",
+  slippage_bps: "script",
+  benchmark: "script",
+  use_dtb3_rf: "script",
+  cash_interest: "script",
+};
+
+const FEE_LABELS: Record<string, string> = {
+  longbridge: "长桥香港标准费率",
+  longbridge_promo: "长桥香港免佣档",
+  fixed_bps: "固定基点",
+  auto: "通用按市场匹配",
+  us_tiered: "美股通用阶梯",
+  hk_tiered: "港股通用阶梯",
+  cn_a_share: "A股通用费率",
+  custom: "自定义费率",
+};
+
+const ROUNDING_LABELS: Record<string, string> = {
+  lot: "整股/整手（禁碎股）",
+  whole: "全市场整股",
+  fractional: "碎股连续",
+};
+
+const SLIPPAGE_LABELS: Record<string, string> = {
+  none: "无额外滑点",
+  fixed_bps: "固定基点滑点",
+  amihud: "Amihud 流动性冲击",
+};
+
+const BENCHMARK_LABELS: Record<string, string> = {
+  "SPY.US": "标普 500 (SPY)",
+  "QQQ.US": "纳指 100 (QQQ)",
+  "60_40": "股债 60/40",
 };
 
 function normalizeDisplayTicker(raw: string): string {
@@ -79,6 +135,17 @@ function normalizeDisplayTicker(raw: string): string {
   if (/^\d{1,5}$/.test(s)) return `${s.padStart(5, "0")}.HK`;
   if (/^\d{6}$/.test(s)) return s.startsWith("6") ? `${s}.SH` : `${s}.SZ`;
   return `${s}.US`;
+}
+
+function parseSimpleDict(body: string): Record<string, number> {
+  const out: Record<string, number> = {};
+  const re = /["']([a-zA-Z0-9_]+)["']\s*:\s*(-?\d+(?:\.\d+)?)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(body)) !== null) {
+    const n = Number(m[2]);
+    if (Number.isFinite(n)) out[m[1].toLowerCase()] = n;
+  }
+  return out;
 }
 
 function parseScriptMetaFromCode(code: string): {
@@ -98,7 +165,7 @@ function parseScriptMetaFromCode(code: string): {
 
   const rawCfg: Record<string, unknown> = {};
   const assignKeyVal = (key: string, valRaw: string) => {
-    const v = valRaw.trim();
+    const v = valRaw.trim().replace(/,$/, "");
     if (/^(True|False)$/i.test(v)) {
       rawCfg[key] = /^True$/i.test(v);
     } else if (/^["']([^"']+)["']$/.test(v)) {
@@ -114,11 +181,17 @@ function parseScriptMetaFromCode(code: string): {
     FEE_MODEL: "fee_model",
     COST_BPS: "cost_bps",
     SHARE_ROUNDING: "share_rounding",
+    QTY_STEP: "qty_step",
     SLIPPAGE_MODE: "slippage_mode",
     SLIPPAGE_BPS: "slippage_bps",
     BENCHMARK: "benchmark",
     USE_DTB3_RF: "use_dtb3_rf",
     CASH_INTEREST: "cash_interest",
+    SESSION_MODE: "session_mode",
+    CUSTOM_COMMISSION_BPS: "custom_commission_bps",
+    CUSTOM_MIN_FEE: "custom_min_fee",
+    CUSTOM_SELL_STAMP_BPS: "custom_sell_stamp_bps",
+    CUSTOM_PER_SHARE_FEE: "custom_per_share_fee",
   };
   for (const [constName, fieldKey] of Object.entries(topMap)) {
     const re = new RegExp(`(?:^|\\n)\\s*${constName}\\s*=\\s*([^\\n#]+)`);
@@ -126,52 +199,88 @@ function parseScriptMetaFromCode(code: string): {
     if (m) assignKeyVal(fieldKey, m[1]);
   }
 
-  const cfgMatch = code.match(/(?:^|\n)\s*CONFIG\s*=\s*\{([\s\S]*?)\}/);
-  if (cfgMatch) {
-    const entryRe = /["']([a-zA-Z0-9_]+)["']\s*:\s*([^,\n}#]+)/g;
-    let m: RegExpExecArray | null;
-    while ((m = entryRe.exec(cfgMatch[1])) !== null) {
-      assignKeyVal(m[1].toLowerCase(), m[2]);
+  const topCfMatch = code.match(/(?:^|\n)\s*CUSTOM_FEE\s*=\s*\{([\s\S]*?)\}/);
+  if (topCfMatch) {
+    const cf = parseSimpleDict(topCfMatch[1]);
+    if (Object.keys(cf).length) rawCfg.custom_fee = cf;
+  }
+
+  // 解析顶层 CONFIG = { ... }（支持一层嵌套 custom_fee / fee 字典）
+  const cfgStart = code.search(/(?:^|\n)\s*CONFIG\s*=\s*\{/);
+  if (cfgStart >= 0) {
+    const openIdx = code.indexOf("{", cfgStart);
+    let depth = 0;
+    let endIdx = -1;
+    for (let i = openIdx; i < code.length; i++) {
+      if (code[i] === "{") depth += 1;
+      else if (code[i] === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          endIdx = i;
+          break;
+        }
+      }
+    }
+    if (endIdx > openIdx) {
+      let body = code.slice(openIdx + 1, endIdx);
+      const nestedMatch = body.match(/["'](?:custom_fee|fee)["']\s*:\s*\{([\s\S]*?)\}/);
+      if (nestedMatch) {
+        const cf = parseSimpleDict(nestedMatch[1]);
+        if (Object.keys(cf).length) rawCfg.custom_fee = cf;
+        body = body.replace(nestedMatch[0], "");
+      }
+      const entryRe = /["']([a-zA-Z0-9_]+)["']\s*:\s*([^,\n}#]+)/g;
+      let m: RegExpExecArray | null;
+      while ((m = entryRe.exec(body)) !== null) {
+        assignKeyVal(m[1].toLowerCase(), m[2]);
+      }
     }
   }
 
   const config: ScriptDeclaredConfig = {};
-  if (typeof rawCfg.initial_capital === "number") {
-    config.initial_capital = Math.max(100, Math.min(100_000_000, rawCfg.initial_capital));
-  }
+  if (typeof rawCfg.initial_capital === "number") config.initial_capital = rawCfg.initial_capital;
   if (
     typeof rawCfg.fee_model === "string" &&
-    ["fixed_bps", "auto", "us_tiered", "hk_tiered", "cn_a_share"].includes(rawCfg.fee_model.toLowerCase())
+    ["longbridge", "longbridge_promo", "fixed_bps", "auto", "us_tiered", "hk_tiered", "cn_a_share", "custom"].includes(
+      rawCfg.fee_model.toLowerCase(),
+    )
   ) {
     config.fee_model = rawCfg.fee_model.toLowerCase() as FeeModelId;
   }
-  if (typeof rawCfg.cost_bps === "number") {
-    config.cost_bps = Math.max(0, Math.min(100, rawCfg.cost_bps));
-  }
+  if (typeof rawCfg.cost_bps === "number") config.cost_bps = rawCfg.cost_bps;
   if (
     typeof rawCfg.share_rounding === "string" &&
     ["fractional", "whole", "lot"].includes(rawCfg.share_rounding.toLowerCase())
   ) {
     config.share_rounding = rawCfg.share_rounding.toLowerCase() as ShareRoundingMode;
   }
+  if (typeof rawCfg.qty_step === "number") config.qty_step = rawCfg.qty_step;
   if (
     typeof rawCfg.slippage_mode === "string" &&
     ["none", "fixed_bps", "amihud"].includes(rawCfg.slippage_mode.toLowerCase())
   ) {
     config.slippage_mode = rawCfg.slippage_mode.toLowerCase() as SlippageMode;
   }
-  if (typeof rawCfg.slippage_bps === "number") {
-    config.slippage_bps = Math.max(0, Math.min(50, rawCfg.slippage_bps));
-  }
+  if (typeof rawCfg.slippage_bps === "number") config.slippage_bps = rawCfg.slippage_bps;
   if (typeof rawCfg.benchmark === "string") {
     const u = rawCfg.benchmark.toUpperCase();
     const bm = u === "SPY" ? "SPY.US" : u === "QQQ" ? "QQQ.US" : u === "60/40" ? "60_40" : u;
-    if (bm === "SPY.US" || bm === "QQQ.US" || bm === "60_40") {
-      config.benchmark = bm;
-    }
+    if (bm === "SPY.US" || bm === "QQQ.US" || bm === "60_40") config.benchmark = bm;
   }
   if (typeof rawCfg.use_dtb3_rf === "boolean") config.use_dtb3_rf = rawCfg.use_dtb3_rf;
   if (typeof rawCfg.cash_interest === "boolean") config.cash_interest = rawCfg.cash_interest;
+  if (rawCfg.custom_fee && typeof rawCfg.custom_fee === "object") {
+    config.custom_fee = rawCfg.custom_fee as Record<string, number>;
+    if (!config.fee_model) config.fee_model = "custom";
+  }
+  for (const fk of [
+    "custom_commission_bps",
+    "custom_min_fee",
+    "custom_sell_stamp_bps",
+    "custom_per_share_fee",
+  ] as const) {
+    if (typeof rawCfg[fk] === "number") config[fk] = rawCfg[fk] as number;
+  }
 
   return { universe: universe.slice(0, 30), config };
 }
@@ -230,6 +339,12 @@ function pctToneClass(v: number | null | undefined, reverse: boolean): string {
   return up ? (reverse ? "down" : "up") : reverse ? "up" : "down";
 }
 
+function sourceBadgeLabel(src: ConfigFieldSource): string {
+  if (src === "override") return "手动覆盖";
+  if (src === "script") return "根据脚本";
+  return "系统默认";
+}
+
 export function ScriptLab({
   active,
   api,
@@ -241,111 +356,94 @@ export function ScriptLab({
   notify,
   jumpSignal = null,
 }: Props) {
-  // 独立脚本编辑器状态（绝不与内置策略回测共享任何 result 或 tab 状态）
   const [pyFilename, setPyFilename] = useState("dual_momentum_rotation.py");
   const [pyCode, setPyCode] = useState("");
   const [pyHypothesis, setPyHypothesis] = useState("");
+  const [backendDeclaredCfg, setBackendDeclaredCfg] = useState<ScriptDeclaredConfig>({});
+  const [declaredConfigErrors, setDeclaredConfigErrors] = useState<ScriptConfigError[]>([]);
 
-  // 按脚本文件名独立缓存回测结果与未来函数体检结果，切换脚本绝不串态
   const [resultsByScript, setResultsByScript] = useState<Record<string, BacktestResult>>({});
   const [causalityByScript, setCausalityByScript] = useState<Record<string, CausalityCheckResult>>({});
   const [lastRunCodeByScript, setLastRunCodeByScript] = useState<Record<string, string>>({});
 
-  // 真实资金、多市场费率、滑点、DTB3 与时间区间（默认近 2 年）
+  // 时间区间（默认近 2 年）
   const initialRange = useMemo(() => computePresetDates("2y"), []);
   const [datePreset, setDatePreset] = useState<DatePreset>("2y");
   const [startDate, setStartDate] = useState(initialRange.start);
   const [endDate, setEndDate] = useState(initialRange.end);
-  const [benchmark, setBenchmark] = useState<BenchmarkId>("SPY.US");
-  const [initialCapital, setInitialCapital] = useState<number>(100000);
-  const [feeModel, setFeeModel] = useState<FeeModelId>("fixed_bps");
-  const [costBps, setCostBps] = useState<number>(10);
-  const [shareRounding, setShareRounding] = useState<ShareRoundingMode>("fractional");
-  const [slippageMode, setSlippageMode] = useState<SlippageMode>("none");
-  const [slippageBps, setSlippageBps] = useState<number>(0);
-  const [useDtb3Rf, setUseDtb3Rf] = useState<boolean>(false);
-  const [cashInterest, setCashInterest] = useState<boolean>(false);
 
-  // 脚本内声明的 UNIVERSE 与 CONFIG 实时解析（用于标的回显与脚本优先同步）
+  // 阶段 7.1：逐字段独立记录「根据脚本 / 手动覆盖」与手动值，绝不用数值是否相等推断
+  const [fieldModes, setFieldModes] = useState<Record<PanelFieldKey, FieldSourceMode>>({
+    ...INITIAL_FIELD_MODES,
+  });
+  const [manualValues, setManualValues] = useState({ ...SYSTEM_DEFAULT_CONFIG });
+  const numRegistryRef = useRef<NumericFieldRegistry>(new NumericFieldRegistry());
+
   const parsedScriptMeta = useMemo(() => parseScriptMetaFromCode(pyCode), [pyCode]);
   const scriptUniverse = parsedScriptMeta.universe;
-  const scriptConfig = parsedScriptMeta.config;
-  const scriptHasConfig = Object.keys(scriptConfig).length > 0;
-
-  const applyConfigToPanel = useCallback((cfg: ScriptDeclaredConfig, resetUndeclared: boolean) => {
-    const base = resetUndeclared ? DEFAULT_SCRIPT_PANEL_CONFIG : null;
-    if (cfg.initial_capital != null) setInitialCapital(cfg.initial_capital);
-    else if (base) setInitialCapital(base.initial_capital);
-    if (cfg.fee_model != null) setFeeModel(cfg.fee_model);
-    else if (base) setFeeModel(base.fee_model);
-    if (cfg.cost_bps != null) setCostBps(cfg.cost_bps);
-    else if (base) setCostBps(base.cost_bps);
-    if (cfg.share_rounding != null) setShareRounding(cfg.share_rounding);
-    else if (base) setShareRounding(base.share_rounding);
-    if (cfg.slippage_mode != null) setSlippageMode(cfg.slippage_mode);
-    else if (base) setSlippageMode(base.slippage_mode);
-    if (cfg.slippage_bps != null) setSlippageBps(cfg.slippage_bps);
-    else if (base) setSlippageBps(base.slippage_bps);
-    if (cfg.benchmark != null) setBenchmark(cfg.benchmark);
-    else if (base) setBenchmark(base.benchmark);
-    if (cfg.use_dtb3_rf != null) setUseDtb3Rf(cfg.use_dtb3_rf);
-    else if (base) setUseDtb3Rf(base.use_dtb3_rf);
-    if (cfg.cash_interest != null) setCashInterest(cfg.cash_interest);
-    else if (base) setCashInterest(base.cash_interest);
-  }, []);
-
-  const handleScriptLoaded = useCallback(
-    (evt: ScriptLoadedEvent) => {
-      const cfg =
-        evt.declared_config && Object.keys(evt.declared_config).length > 0
-          ? evt.declared_config
-          : parseScriptMetaFromCode(evt.code).config;
-      // 切换文件、载入模板或检测到磁盘外部更新时，优先按脚本声明回显面板（未声明字段恢复默认）
-      applyConfigToPanel(cfg, evt.source !== "save");
-    },
-    [applyConfigToPanel],
+  // 合并前端即时解析与后端 AST 解析（后端 AST 可无损保留复杂 nested custom_fee）
+  const scriptConfig = useMemo<ScriptDeclaredConfig>(
+    () => ({ ...backendDeclaredCfg, ...parsedScriptMeta.config }),
+    [backendDeclaredCfg, parsedScriptMeta.config],
   );
 
-  // 内置编辑器内修改 CONFIG / 顶层常量时，也实时回显到面板（不影响用户后续在面板上的临时修改）
-  const prevScriptCfgSigRef = useRef<string>("");
-  useEffect(() => {
-    const sig = JSON.stringify(scriptConfig);
-    if (sig === prevScriptCfgSigRef.current) return;
-    const isInitialEmpty = prevScriptCfgSigRef.current === "" && sig === "{}";
-    prevScriptCfgSigRef.current = sig;
-    if (!isInitialEmpty && Object.keys(scriptConfig).length > 0) {
-      applyConfigToPanel(scriptConfig, false);
+  // 计算每个字段的当前生效值与来源（override > script > default）
+  const resolveField = useCallback(
+    <K extends PanelFieldKey>(key: K): { value: (typeof SYSTEM_DEFAULT_CONFIG)[K]; source: ConfigFieldSource } => {
+      if (fieldModes[key] === "override") {
+        return { value: manualValues[key], source: "override" };
+      }
+      const fromScript = scriptConfig[key];
+      if (fromScript !== undefined && fromScript !== null) {
+        return { value: fromScript as (typeof SYSTEM_DEFAULT_CONFIG)[K], source: "script" };
+      }
+      return { value: SYSTEM_DEFAULT_CONFIG[key], source: "default" };
+    },
+    [fieldModes, manualValues, scriptConfig],
+  );
+
+  const effCapital = resolveField("initial_capital");
+  const effFeeModel = resolveField("fee_model");
+  const effCostBps = resolveField("cost_bps");
+  const effRounding = resolveField("share_rounding");
+  const effSlippageMode = resolveField("slippage_mode");
+  const effSlippageBps = resolveField("slippage_bps");
+  const effBenchmark = resolveField("benchmark");
+  const effDtb3 = resolveField("use_dtb3_rf");
+  const effCashInterest = resolveField("cash_interest");
+
+  const overrideCount = useMemo(
+    () => Object.values(fieldModes).filter((m) => m === "override").length,
+    [fieldModes],
+  );
+
+  const setFieldOverride = useCallback(
+    <K extends PanelFieldKey>(key: K, val: (typeof SYSTEM_DEFAULT_CONFIG)[K]) => {
+      setFieldModes((prev) => ({ ...prev, [key]: "override" }));
+      setManualValues((prev) => ({ ...prev, [key]: val }));
+    },
+    [],
+  );
+
+  const resetFieldToScript = useCallback((key: PanelFieldKey) => {
+    setFieldModes((prev) => ({ ...prev, [key]: "script" }));
+  }, []);
+
+  const resetAllToScript = useCallback(() => {
+    setFieldModes({ ...INITIAL_FIELD_MODES });
+    notify?.("已全部恢复为「根据脚本」（未声明项自动采用系统默认）");
+  }, [notify]);
+
+  const handleScriptLoaded = useCallback((evt: ScriptLoadedEvent) => {
+    setBackendDeclaredCfg(evt.declared_config ?? {});
+    setDeclaredConfigErrors(evt.declared_config_errors ?? []);
+    // 切换文件或模板时清空上一份脚本的临时手动覆盖；外部更新或保存时保留已有手动覆盖、跟随项自动刷新
+    if (evt.source === "select" || evt.source === "template" || evt.source === "init") {
+      setFieldModes({ ...INITIAL_FIELD_MODES });
     }
-  }, [applyConfigToPanel, scriptConfig]);
+  }, []);
 
-  // 对比面板当前值与脚本声明值，判断是否被用户临时手动修改
-  const panelOverriddenFromScript = useMemo(() => {
-    if (!scriptHasConfig) return false;
-    if (scriptConfig.initial_capital != null && initialCapital !== scriptConfig.initial_capital) return true;
-    if (scriptConfig.fee_model != null && feeModel !== scriptConfig.fee_model) return true;
-    if (scriptConfig.cost_bps != null && costBps !== scriptConfig.cost_bps) return true;
-    if (scriptConfig.share_rounding != null && shareRounding !== scriptConfig.share_rounding) return true;
-    if (scriptConfig.slippage_mode != null && slippageMode !== scriptConfig.slippage_mode) return true;
-    if (scriptConfig.slippage_bps != null && slippageBps !== scriptConfig.slippage_bps) return true;
-    if (scriptConfig.benchmark != null && benchmark !== scriptConfig.benchmark) return true;
-    if (scriptConfig.use_dtb3_rf != null && useDtb3Rf !== scriptConfig.use_dtb3_rf) return true;
-    if (scriptConfig.cash_interest != null && cashInterest !== scriptConfig.cash_interest) return true;
-    return false;
-  }, [
-    benchmark,
-    cashInterest,
-    costBps,
-    feeModel,
-    initialCapital,
-    scriptConfig,
-    scriptHasConfig,
-    shareRounding,
-    slippageBps,
-    slippageMode,
-    useDtb3Rf,
-  ]);
-
-  // 右侧分析画布状态（脚本专属 5 个页签）
+  // 右侧分析画布状态
   const [stageTab, setStageTab] = useState<ScriptStageTab>("curve");
   const [chartMode, setChartMode] = useState<"equity" | "drawdown">("equity");
   const [submittingRun, setSubmittingRun] = useState(false);
@@ -376,7 +474,6 @@ export function ScriptLab({
     [notify],
   );
 
-  // 响应右下角任务浮层「查看」跳转至指定子页签
   useEffect(() => {
     const tab = jumpSignal?.stageTab;
     if (
@@ -398,7 +495,6 @@ export function ScriptLab({
   );
   const dateInvalid = Boolean(startDate && endDate && startDate >= endDate);
 
-  // 切换脚本文件名时自动重置错误与临时提示，只展示该脚本自己的缓存结果
   const handleSelectFilename = useCallback((nextName: string) => {
     setPyFilename(nextName);
     setError("");
@@ -406,6 +502,12 @@ export function ScriptLab({
 
   const handleRunScript = useCallback(
     async (overrides?: { start_date?: string | null; end_date?: string | null; code?: string; filename?: string }) => {
+      // 直接点击运行时先同步校验并提交所有处于编辑中的数值框，非法或空值阻止提交
+      const commitRes = numRegistryRef.current.commitAll();
+      if (!commitRes.ok) {
+        setError(commitRes.firstError || "请先修正无效的数值输入");
+        return;
+      }
       const effCode = overrides?.code ?? pyCode;
       const effFile = overrides?.filename ?? pyFilename;
       if (!effCode.trim()) {
@@ -420,27 +522,48 @@ export function ScriptLab({
       }
       const key = effFile.trim() || "__inline__";
       const displayFile = effFile.trim() || "当前脚本";
-      const payload = {
+
+      // 阶段 7.1 核心契约：仅提交显式手动覆盖的字段，跟随脚本的字段由后端按最新脚本 CONFIG > 系统默认解析
+      const payload: Record<string, unknown> = {
         script_file: effFile.trim() || null,
         script_code: effCode,
         name: "",
         hypothesis: pyHypothesis.trim(),
         actor: "用户",
         symbols: [],
-        benchmark,
         start_date: effStart || null,
         end_date: effEnd || null,
-        initial_capital: initialCapital,
-        fee_model: feeModel,
-        cost_bps: costBps,
-        share_rounding: shareRounding,
-        slippage_mode: slippageMode,
-        slippage_bps: slippageBps,
-        use_dtb3_rf: useDtb3Rf,
-        cash_interest: cashInterest,
         check_causality: true,
         save_experiment: true,
       };
+      if (fieldModes.initial_capital === "override") {
+        payload.initial_capital = commitRes.values.initial_capital ?? manualValues.initial_capital;
+      }
+      if (fieldModes.fee_model === "override") {
+        payload.fee_model = manualValues.fee_model;
+      }
+      if (fieldModes.cost_bps === "override") {
+        payload.cost_bps = commitRes.values.cost_bps ?? manualValues.cost_bps;
+      }
+      if (fieldModes.share_rounding === "override") {
+        payload.share_rounding = manualValues.share_rounding;
+      }
+      if (fieldModes.slippage_mode === "override") {
+        payload.slippage_mode = manualValues.slippage_mode;
+      }
+      if (fieldModes.slippage_bps === "override") {
+        payload.slippage_bps = commitRes.values.slippage_bps ?? manualValues.slippage_bps;
+      }
+      if (fieldModes.benchmark === "override") {
+        payload.benchmark = manualValues.benchmark;
+      }
+      if (fieldModes.use_dtb3_rf === "override") {
+        payload.use_dtb3_rf = manualValues.use_dtb3_rf;
+      }
+      if (fieldModes.cash_interest === "override") {
+        payload.cash_interest = manualValues.cash_interest;
+      }
+
       setError("");
       if (computeJobs) {
         setSubmittingRun(true);
@@ -494,22 +617,15 @@ export function ScriptLab({
     },
     [
       api,
-      benchmark,
-      cashInterest,
       computeJobs,
-      costBps,
       endDate,
-      feeModel,
-      initialCapital,
+      fieldModes,
+      manualValues,
       pushNotice,
       pyCode,
       pyFilename,
       pyHypothesis,
-      shareRounding,
-      slippageBps,
-      slippageMode,
       startDate,
-      useDtb3Rf,
     ],
   );
 
@@ -565,7 +681,6 @@ export function ScriptLab({
     }
   }, [api, computeJobs, endDate, pushNotice, pyCode, pyFilename, startDate]);
 
-  // 仅当脚本回测页处于激活状态时响应 Ctrl+Enter / Cmd+Enter
   useEffect(() => {
     if (!active) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -578,7 +693,6 @@ export function ScriptLab({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [active, dateInvalid, handleRunScript, pyCode, running]);
 
-  // 仅同步针对脚本回测（target_view === "scripts"）的 Agent 动作，彻底不吃内置策略结果
   useEffect(() => {
     const rev = workbenchMeta?.revision ?? 0;
     if (!rev || rev <= lastSyncedRevRef.current) return;
@@ -593,15 +707,6 @@ export function ScriptLab({
         const nextFile = cfg.script_file || pyFilename;
         if (cfg.script_file) setPyFilename(cfg.script_file);
         if (cfg.script_code) setPyCode(cfg.script_code);
-        if (cfg.benchmark) setBenchmark(cfg.benchmark);
-        if (cfg.initial_capital != null) setInitialCapital(cfg.initial_capital);
-        if (cfg.fee_model) setFeeModel(cfg.fee_model);
-        if (cfg.cost_bps != null) setCostBps(cfg.cost_bps);
-        if (cfg.share_rounding) setShareRounding(cfg.share_rounding);
-        if (cfg.slippage_mode) setSlippageMode(cfg.slippage_mode);
-        if (cfg.slippage_bps != null) setSlippageBps(cfg.slippage_bps);
-        if (cfg.use_dtb3_rf != null) setUseDtb3Rf(cfg.use_dtb3_rf);
-        if (cfg.cash_interest != null) setCashInterest(cfg.cash_interest);
         setStartDate(cfg.start_date ?? "");
         setEndDate(cfg.end_date ?? "");
         setDatePreset(cfg.start_date || cfg.end_date ? "custom" : "all");
@@ -643,7 +748,6 @@ export function ScriptLab({
     setDatePreset(preset);
     setStartDate(start);
     setEndDate(end);
-    // 仅当当前脚本已有结果时重跑当前脚本
     if (result && pyCode.trim() && !running) {
       void handleRunScript({ start_date: start || null, end_date: end || null });
     }
@@ -659,11 +763,11 @@ export function ScriptLab({
       setPyFilename(fname);
       setPyCode(exp.script_code);
       setPyHypothesis(exp.hypothesis || "");
-      applyConfigToPanel(parseScriptMetaFromCode(exp.script_code).config, true);
+      setFieldModes({ ...INITIAL_FIELD_MODES });
       setStageTab("curve");
       pushNotice(`已从实验账本载入「${exp.name}」代码至编辑器，点击「运行脚本」即可复现`);
     },
-    [applyConfigToPanel, pushNotice],
+    [pushNotice],
   );
 
   const handleCompareExperimentsResult = useCallback(
@@ -679,8 +783,13 @@ export function ScriptLab({
   const metrics = result?.metrics;
   const tradeStats = result?.trade_stats;
   const splitDiag = result?.split_diagnosis;
-
   const yearlyRows = useMemo(() => result?.yearly_returns ?? [], [result?.yearly_returns]);
+  const tranchesList = result?.tranches ?? [];
+
+  const scriptCustomFee =
+    effFeeModel.value === "custom" && scriptConfig.custom_fee && Object.keys(scriptConfig.custom_fee).length > 0
+      ? scriptConfig.custom_fee
+      : null;
 
   return (
     <div className="bt-shell sl-page">
@@ -795,7 +904,6 @@ export function ScriptLab({
       )}
 
       <div className="bt-workbench sl-workbench">
-        {/* 左侧：独立 Python 策略研发与资金费率配置 */}
         <aside className="bt-config-rail sl-config-panel" aria-label="Python 脚本与资金费率配置">
           <section className="bt-step-card">
             <div className="bt-step-head">
@@ -812,7 +920,10 @@ export function ScriptLab({
               running={running}
               causalityResult={pyCausality}
               onChangeFilename={handleSelectFilename}
-              onChangeCode={setPyCode}
+              onChangeCode={(nextCode) => {
+                setPyCode(nextCode);
+                if (declaredConfigErrors.length) setDeclaredConfigErrors([]);
+              }}
               onScriptLoaded={handleScriptLoaded}
               onChangeHypothesis={setPyHypothesis}
               onRunScript={() => void handleRunScript()}
@@ -830,18 +941,19 @@ export function ScriptLab({
             <div className="bt-step-head">
               <span className="bt-step-num">2</span>
               <h2>标的、资金与费率</h2>
-              {panelOverriddenFromScript ? (
+              {overrideCount > 0 ? (
                 <button
                   type="button"
                   className="bt-link-btn sl-restore-btn"
-                  onClick={() => applyConfigToPanel(scriptConfig, true)}
-                  title="恢复为脚本 CONFIG 中声明的默认参数"
+                  onClick={resetAllToScript}
+                  title="全部恢复为「根据脚本」（不修改脚本文件）"
                 >
-                  恢复脚本值
+                  <RotateCcw size={12} aria-hidden="true" />
+                  <span>全部根据脚本 ({overrideCount})</span>
                 </button>
-              ) : scriptHasConfig ? (
-                <span className="bt-step-hint">已同步脚本 CONFIG</span>
-              ) : null}
+              ) : (
+                <span className="bt-step-hint">全部根据脚本</span>
+              )}
             </div>
 
             <div className="sl-universe-echo">
@@ -862,96 +974,359 @@ export function ScriptLab({
               )}
             </div>
 
-            <div className="bt-cap-grid">
-              <label className="bt-cap-field">
-                <span>初始资金</span>
-                <input
-                  type="number"
-                  min={100}
-                  max={100000000}
-                  step={10000}
-                  value={initialCapital}
-                  onChange={(e) => setInitialCapital(Math.max(100, Number(e.target.value) || 100000))}
-                />
-              </label>
-              <label className="bt-cap-field">
-                <span>费率模板</span>
-                <select value={feeModel} onChange={(e) => setFeeModel(e.target.value as FeeModelId)}>
-                  <option value="fixed_bps">固定基点 ({costBps} bps)</option>
-                  <option value="auto">按市场自动匹配</option>
-                  <option value="us_tiered">美股阶梯费率 (最低$1.99)</option>
-                  <option value="hk_tiered">港股费率 (含印花税)</option>
-                  <option value="cn_a_share">A股费率 (最低¥5+印花税)</option>
-                </select>
-              </label>
-              {feeModel === "fixed_bps" && (
-                <label className="bt-cap-field">
-                  <span>单边费率 (bps)</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={100}
-                    step={1}
-                    value={costBps}
-                    onChange={(e) => setCostBps(Math.max(0, Math.min(100, Number(e.target.value) || 0)))}
+            {declaredConfigErrors.length > 0 && (
+              <div className="sl-cfg-error-box" role="alert">
+                <b>脚本 CONFIG 存在无效声明：</b>
+                <ul>
+                  {declaredConfigErrors.map((e, idx) => (
+                    <li key={idx}>
+                      <code>{e.field}</code>：{e.message}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            <div className="sl-follow-grid">
+              {/* 初始资金（数值 + 根据脚本/手动切换） */}
+              <div className="sl-field-card">
+                <div className="sl-field-head">
+                  <span>初始资金 (USD)</span>
+                  <div className="sl-src-toggle" role="group" aria-label="初始资金来源">
+                    <button
+                      type="button"
+                      className={fieldModes.initial_capital === "script" ? "active" : ""}
+                      onClick={() => resetFieldToScript("initial_capital")}
+                    >
+                      根据脚本
+                    </button>
+                    <button
+                      type="button"
+                      className={fieldModes.initial_capital === "override" ? "active" : ""}
+                      onClick={() => setFieldOverride("initial_capital", effCapital.value)}
+                    >
+                      手动
+                    </button>
+                  </div>
+                </div>
+                {fieldModes.initial_capital === "override" ? (
+                  <BufferedNumberInput
+                    fieldId="initial_capital"
+                    registry={numRegistryRef.current}
+                    value={manualValues.initial_capital}
+                    min={100}
+                    max={100000000}
+                    precision={2}
+                    ariaLabel="手动覆盖初始资金"
+                    onCommit={(v) => setManualValues((p) => ({ ...p, initial_capital: v }))}
                   />
-                </label>
-              )}
-              <label className="bt-cap-field">
-                <span>股数取整</span>
-                <select value={shareRounding} onChange={(e) => setShareRounding(e.target.value as ShareRoundingMode)}>
-                  <option value="fractional">碎股（精确比例）</option>
-                  <option value="whole">整股向下取整</option>
-                  <option value="lot">港/A股按整手取整</option>
+                ) : (
+                  <div className="sl-effective-readout tabular">
+                    <b>${effCapital.value.toLocaleString()}</b>
+                    <em className={`sl-src-pill src-${effCapital.source}`}>
+                      {effCapital.source === "script" ? "根据脚本" : "脚本未指定 · 默认 $5,000"}
+                    </em>
+                  </div>
+                )}
+              </div>
+
+              {/* 费率模板（下拉框首项：根据脚本） */}
+              <div className="sl-field-card">
+                <div className="sl-field-head">
+                  <span>费率模型</span>
+                  {fieldModes.fee_model === "override" && (
+                    <button
+                      type="button"
+                      className="bt-link-btn"
+                      onClick={() => resetFieldToScript("fee_model")}
+                    >
+                      恢复
+                    </button>
+                  )}
+                </div>
+                <select
+                  aria-label="费率模型"
+                  value={fieldModes.fee_model === "script" ? "__script__" : manualValues.fee_model}
+                  onChange={(e) => {
+                    if (e.target.value === "__script__") resetFieldToScript("fee_model");
+                    else setFieldOverride("fee_model", e.target.value as FeeModelId);
+                  }}
+                >
+                  <option value="__script__">根据脚本</option>
+                  <option value="longbridge">长桥香港官方标准费率（默认）</option>
+                  <option value="longbridge_promo">长桥香港免佣档（0佣金+平台费+规费）</option>
+                  <option value="fixed_bps">固定单边基点 (bps)</option>
+                  <option value="auto">通用阶梯（按市场自动）</option>
+                  <option value="us_tiered">美股通用阶梯（旧版）</option>
+                  <option value="hk_tiered">港股通用阶梯（旧版）</option>
+                  <option value="cn_a_share">A 股通用费率</option>
+                  <option value="custom">自定义多市场费率</option>
                 </select>
-              </label>
-              <label className="bt-cap-field">
-                <span>滑点模型</span>
-                <select value={slippageMode} onChange={(e) => setSlippageMode(e.target.value as SlippageMode)}>
+                <div className="sl-effective-sub">
+                  <span>
+                    生效：{FEE_LABELS[effFeeModel.value] || effFeeModel.value}
+                  </span>
+                  <em className={`sl-src-pill src-${effFeeModel.source}`}>{sourceBadgeLabel(effFeeModel.source)}</em>
+                </div>
+              </div>
+
+              {/* 固定基点（仅当生效费率为 fixed_bps 时展示） */}
+              {effFeeModel.value === "fixed_bps" && (
+                <div className="sl-field-card">
+                  <div className="sl-field-head">
+                    <span>单边费率 (bps)</span>
+                    <div className="sl-src-toggle" role="group" aria-label="单边费率来源">
+                      <button
+                        type="button"
+                        className={fieldModes.cost_bps === "script" ? "active" : ""}
+                        onClick={() => resetFieldToScript("cost_bps")}
+                      >
+                        根据脚本
+                      </button>
+                      <button
+                        type="button"
+                        className={fieldModes.cost_bps === "override" ? "active" : ""}
+                        onClick={() => setFieldOverride("cost_bps", effCostBps.value)}
+                      >
+                        手动
+                      </button>
+                    </div>
+                  </div>
+                  {fieldModes.cost_bps === "override" ? (
+                    <BufferedNumberInput
+                      fieldId="cost_bps"
+                      registry={numRegistryRef.current}
+                      value={manualValues.cost_bps}
+                      min={0}
+                      max={100}
+                      precision={2}
+                      ariaLabel="手动覆盖单边费率 bps"
+                      onCommit={(v) => setManualValues((p) => ({ ...p, cost_bps: v }))}
+                    />
+                  ) : (
+                    <div className="sl-effective-readout tabular">
+                      <b>{effCostBps.value} bps</b>
+                      <em className={`sl-src-pill src-${effCostBps.source}`}>{sourceBadgeLabel(effCostBps.source)}</em>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 股数取整（下拉框首项：根据脚本） */}
+              <div className="sl-field-card">
+                <div className="sl-field-head">
+                  <span>股数取整</span>
+                  {fieldModes.share_rounding === "override" && (
+                    <button
+                      type="button"
+                      className="bt-link-btn"
+                      onClick={() => resetFieldToScript("share_rounding")}
+                    >
+                      恢复
+                    </button>
+                  )}
+                </div>
+                <select
+                  aria-label="股数取整"
+                  value={fieldModes.share_rounding === "script" ? "__script__" : manualValues.share_rounding}
+                  onChange={(e) => {
+                    if (e.target.value === "__script__") resetFieldToScript("share_rounding");
+                    else setFieldOverride("share_rounding", e.target.value as ShareRoundingMode);
+                  }}
+                >
+                  <option value="__script__">根据脚本</option>
+                  <option value="lot">整股 / 市场整手（默认 · 不买碎股）</option>
+                  <option value="whole">全市场按整股（1股）</option>
+                  <option value="fractional">碎股连续（仅显式启用）</option>
+                </select>
+                <div className="sl-effective-sub">
+                  <span>生效：{ROUNDING_LABELS[effRounding.value] || effRounding.value}</span>
+                  <em className={`sl-src-pill src-${effRounding.source}`}>{sourceBadgeLabel(effRounding.source)}</em>
+                </div>
+              </div>
+
+              {/* 滑点模型 */}
+              <div className="sl-field-card">
+                <div className="sl-field-head">
+                  <span>滑点模型</span>
+                  {fieldModes.slippage_mode === "override" && (
+                    <button
+                      type="button"
+                      className="bt-link-btn"
+                      onClick={() => resetFieldToScript("slippage_mode")}
+                    >
+                      恢复
+                    </button>
+                  )}
+                </div>
+                <select
+                  aria-label="滑点模型"
+                  value={fieldModes.slippage_mode === "script" ? "__script__" : manualValues.slippage_mode}
+                  onChange={(e) => {
+                    if (e.target.value === "__script__") resetFieldToScript("slippage_mode");
+                    else setFieldOverride("slippage_mode", e.target.value as SlippageMode);
+                  }}
+                >
+                  <option value="__script__">根据脚本</option>
                   <option value="none">无额外滑点</option>
-                  <option value="fixed_bps">固定滑点 ({slippageBps} bps)</option>
+                  <option value="fixed_bps">固定基点滑点</option>
                   <option value="amihud">Amihud 动态流动性冲击</option>
                 </select>
-              </label>
-              {slippageMode === "fixed_bps" && (
-                <label className="bt-cap-field">
-                  <span>单边滑点 (bps)</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={50}
-                    step={1}
-                    value={slippageBps}
-                    onChange={(e) => setSlippageBps(Math.max(0, Math.min(50, Number(e.target.value) || 0)))}
-                  />
-                </label>
+                <div className="sl-effective-sub">
+                  <span>生效：{SLIPPAGE_LABELS[effSlippageMode.value] || effSlippageMode.value}</span>
+                  <em className={`sl-src-pill src-${effSlippageMode.source}`}>
+                    {sourceBadgeLabel(effSlippageMode.source)}
+                  </em>
+                </div>
+              </div>
+
+              {effSlippageMode.value === "fixed_bps" && (
+                <div className="sl-field-card">
+                  <div className="sl-field-head">
+                    <span>单边滑点 (bps)</span>
+                    <div className="sl-src-toggle" role="group" aria-label="单边滑点来源">
+                      <button
+                        type="button"
+                        className={fieldModes.slippage_bps === "script" ? "active" : ""}
+                        onClick={() => resetFieldToScript("slippage_bps")}
+                      >
+                        根据脚本
+                      </button>
+                      <button
+                        type="button"
+                        className={fieldModes.slippage_bps === "override" ? "active" : ""}
+                        onClick={() => setFieldOverride("slippage_bps", effSlippageBps.value)}
+                      >
+                        手动
+                      </button>
+                    </div>
+                  </div>
+                  {fieldModes.slippage_bps === "override" ? (
+                    <BufferedNumberInput
+                      fieldId="slippage_bps"
+                      registry={numRegistryRef.current}
+                      value={manualValues.slippage_bps}
+                      min={0}
+                      max={50}
+                      precision={2}
+                      ariaLabel="手动覆盖单边滑点 bps"
+                      onCommit={(v) => setManualValues((p) => ({ ...p, slippage_bps: v }))}
+                    />
+                  ) : (
+                    <div className="sl-effective-readout tabular">
+                      <b>{effSlippageBps.value} bps</b>
+                      <em className={`sl-src-pill src-${effSlippageBps.source}`}>
+                        {sourceBadgeLabel(effSlippageBps.source)}
+                      </em>
+                    </div>
+                  )}
+                </div>
               )}
-              <label className="bt-cap-field">
-                <span>对照基准</span>
-                <select value={benchmark} onChange={(e) => setBenchmark(e.target.value as BenchmarkId)}>
+
+              {/* 对照基准 */}
+              <div className="sl-field-card">
+                <div className="sl-field-head">
+                  <span>对照基准</span>
+                  {fieldModes.benchmark === "override" && (
+                    <button
+                      type="button"
+                      className="bt-link-btn"
+                      onClick={() => resetFieldToScript("benchmark")}
+                    >
+                      恢复
+                    </button>
+                  )}
+                </div>
+                <select
+                  aria-label="对照基准"
+                  value={fieldModes.benchmark === "script" ? "__script__" : manualValues.benchmark}
+                  onChange={(e) => {
+                    if (e.target.value === "__script__") resetFieldToScript("benchmark");
+                    else setFieldOverride("benchmark", e.target.value as BenchmarkId);
+                  }}
+                >
+                  <option value="__script__">根据脚本</option>
                   <option value="SPY.US">标普 500 (SPY)</option>
                   <option value="QQQ.US">纳指 100 (QQQ)</option>
                   <option value="60_40">股债 60/40 (SPY+IEF)</option>
                 </select>
-              </label>
+                <div className="sl-effective-sub">
+                  <span>生效：{BENCHMARK_LABELS[effBenchmark.value] || effBenchmark.value}</span>
+                  <em className={`sl-src-pill src-${effBenchmark.source}`}>{sourceBadgeLabel(effBenchmark.source)}</em>
+                </div>
+              </div>
             </div>
-            <div className="bt-cap-checks">
-              <label>
-                <input
-                  type="checkbox"
-                  checked={useDtb3Rf}
-                  onChange={(e) => setUseDtb3Rf(e.target.checked)}
-                />
-                <span>使用 FRED DTB3 3M 实际无风险利率</span>
-              </label>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={cashInterest}
-                  onChange={(e) => setCashInterest(e.target.checked)}
-                />
-                <span>闲置现金按 DTB3 计息</span>
-              </label>
+
+            {/* 只读透传脚本自定义嵌套费率明细（面板未列出时完整保留，绝不覆写丢弃） */}
+            {scriptCustomFee && (
+              <details className="sl-custom-fee-box" open>
+                <summary>
+                  <span>根据脚本 · 自定义费率明细（只读透传）</span>
+                  <em className="sl-src-pill src-script">{Object.keys(scriptCustomFee).length} 项</em>
+                </summary>
+                <div className="sl-custom-fee-kv tabular">
+                  {Object.entries(scriptCustomFee).map(([k, v]) => (
+                    <span key={k}>
+                      <code>{k}</code>: <b>{v}</b>
+                    </span>
+                  ))}
+                </div>
+              </details>
+            )}
+
+            <div className="sl-bool-rows">
+              <div className="sl-bool-row">
+                <div className="sl-bool-label">
+                  <span>FRED DTB3 无风险利率</span>
+                  <em className={`sl-src-pill src-${effDtb3.source}`}>
+                    {effDtb3.value ? "开启" : "关闭"} · {sourceBadgeLabel(effDtb3.source)}
+                  </em>
+                </div>
+                <select
+                  aria-label="FRED DTB3 无风险利率开关"
+                  value={
+                    fieldModes.use_dtb3_rf === "script"
+                      ? "__script__"
+                      : manualValues.use_dtb3_rf
+                        ? "true"
+                        : "false"
+                  }
+                  onChange={(e) => {
+                    if (e.target.value === "__script__") resetFieldToScript("use_dtb3_rf");
+                    else setFieldOverride("use_dtb3_rf", e.target.value === "true");
+                  }}
+                >
+                  <option value="__script__">根据脚本</option>
+                  <option value="true">手动：开启</option>
+                  <option value="false">手动：关闭</option>
+                </select>
+              </div>
+              <div className="sl-bool-row">
+                <div className="sl-bool-label">
+                  <span>闲置现金按 DTB3 计息</span>
+                  <em className={`sl-src-pill src-${effCashInterest.source}`}>
+                    {effCashInterest.value ? "开启" : "关闭"} · {sourceBadgeLabel(effCashInterest.source)}
+                  </em>
+                </div>
+                <select
+                  aria-label="闲置现金计息开关"
+                  value={
+                    fieldModes.cash_interest === "script"
+                      ? "__script__"
+                      : manualValues.cash_interest
+                        ? "true"
+                        : "false"
+                  }
+                  onChange={(e) => {
+                    if (e.target.value === "__script__") resetFieldToScript("cash_interest");
+                    else setFieldOverride("cash_interest", e.target.value === "true");
+                  }}
+                >
+                  <option value="__script__">根据脚本</option>
+                  <option value="true">手动：开启</option>
+                  <option value="false">手动：关闭</option>
+                </select>
+              </div>
             </div>
           </section>
         </aside>
@@ -1018,7 +1393,7 @@ export function ScriptLab({
                   <Code2 size={28} aria-hidden="true" />
                   <h3>尚未运行「{pyFilename || "未命名脚本"}」</h3>
                   <p>
-                    按 <code>Ctrl+Enter</code> 或点击下方按钮开始回测。
+                    按 <code>Ctrl+Enter</code> 或点击下方按钮开始回测（默认 $5,000 · 长桥费率 · 整股/整手）。
                   </p>
                   <div className="sl-empty-actions">
                     <button
@@ -1056,6 +1431,15 @@ export function ScriptLab({
                       <span className="bt-meta-pill tabular">
                         {result.start_date} ~ {result.end_date} ({result.trading_days} 个交易日)
                       </span>
+                      {result.effective_config && result.config_sources && (
+                        <span className="bt-meta-pill tabular">
+                          ${Number(result.effective_config.initial_capital ?? 5000).toLocaleString()} (
+                          {sourceBadgeLabel(result.config_sources.initial_capital || "default")}) ·{" "}
+                          {FEE_LABELS[String(result.effective_config.fee_model || "longbridge")] ||
+                            result.effective_config.fee_model}{" "}
+                          ({sourceBadgeLabel(result.config_sources.fee_model || "default")})
+                        </span>
+                      )}
                       {result.causality_check?.checked && (
                         <span
                           className={`bt-meta-pill ${result.causality_check.passed ? "tone-good" : "tone-danger"}`}
@@ -1078,7 +1462,6 @@ export function ScriptLab({
                     </div>
                   </div>
 
-                  {/* 4 张白话成绩单 */}
                   <div className="bt-kpi-grid">
                     <article className="bt-kpi-card">
                       <div className="bt-kpi-label">脚本累计收益</div>
@@ -1132,7 +1515,6 @@ export function ScriptLab({
                     </article>
                   </div>
 
-                  {/* 净值与回撤主图 */}
                   <div className="bt-chart-card">
                     <div className="bt-card-bar">
                       <div className="bt-card-title">
@@ -1169,7 +1551,6 @@ export function ScriptLab({
                     />
                   </div>
 
-                  {/* 真实资金费用条 + 每日权重堆叠图 + 脚本自建 plot_series 副图 */}
                   <WeightStackChart
                     weightsHistory={result.weights_history}
                     plotSeries={result.plot_series}
@@ -1178,6 +1559,46 @@ export function ScriptLab({
                     reverse={reverse}
                     isMobile={isMobile}
                   />
+
+                  {tranchesList.length > 0 && (
+                    <details className="bt-chart-card sl-tranche-card">
+                      <summary className="bt-card-bar">
+                        <div className="bt-card-title">
+                          <h3>分批建仓与退出明细（{tranchesList.length} 笔批次）</h3>
+                        </div>
+                      </summary>
+                      <div className="fa-table-wrap">
+                        <table className="bt-table tabular">
+                          <thead>
+                            <tr>
+                              <th>批次 ID</th>
+                              <th>成交日</th>
+                              <th>标的</th>
+                              <th>方向</th>
+                              <th>成交股数</th>
+                              <th>成交价</th>
+                              <th>费用</th>
+                              <th>状态 / 触发条件</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {tranchesList.slice(-60).map((tr, idx) => (
+                              <tr key={`${tr.tranche_id || idx}-${tr.exec_date}`}>
+                                <td><code>{tr.tranche_id || "—"}</code></td>
+                                <td>{tr.exec_date}</td>
+                                <td>{tr.symbol.replace(/\.US$/, "")}</td>
+                                <td>{tr.side === "BUY" ? "买入" : "卖出"}</td>
+                                <td>{tr.filled_qty}</td>
+                                <td>{tr.fill_price != null ? tr.fill_price.toFixed(2) : "—"}</td>
+                                <td>{tr.fee.toFixed(2)}</td>
+                                <td>{tr.status === "filled" ? tr.trigger : `${tr.status} · ${tr.unfilled_reason || tr.trigger}`}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </details>
+                  )}
                 </>
               )}
             </>
@@ -1191,18 +1612,18 @@ export function ScriptLab({
               strategyName={pyFilename || "Python 脚本策略"}
               strategyParams={{}}
               overlays={EMPTY_OVERLAYS}
-              defaultCostBps={costBps}
+              defaultCostBps={effCostBps.value}
               startDate={startDate}
               endDate={endDate}
               scriptFile={pyFilename}
               scriptCode={pyCode}
-              initialCapital={initialCapital}
-              feeModel={feeModel}
-              shareRounding={shareRounding}
-              slippageMode={slippageMode}
-              slippageBps={slippageBps}
-              useDtb3Rf={useDtb3Rf}
-              cashInterest={cashInterest}
+              initialCapital={fieldModes.initial_capital === "override" ? manualValues.initial_capital : undefined}
+              feeModel={fieldModes.fee_model === "override" ? manualValues.fee_model : undefined}
+              shareRounding={fieldModes.share_rounding === "override" ? manualValues.share_rounding : undefined}
+              slippageMode={fieldModes.slippage_mode === "override" ? manualValues.slippage_mode : undefined}
+              slippageBps={fieldModes.slippage_bps === "override" ? manualValues.slippage_bps : undefined}
+              useDtb3Rf={fieldModes.use_dtb3_rf === "override" ? manualValues.use_dtb3_rf : undefined}
+              cashInterest={fieldModes.cash_interest === "override" ? manualValues.cash_interest : undefined}
               externalMatrix={externalHorizonSync.matrix}
               externalRevision={externalHorizonSync.revision}
               externalHorizonMonths={externalHorizonSync.horizonMonths}

@@ -1,5 +1,19 @@
 # 版本验收记录
 
+## 2026-12-16 阶段 6（`v1.6.0` / `agent-api-1.0.0`）与阶段 7（`v1.7.0`）：本机 Agent 脱敏接口、脚本「根据脚本」与长桥官方费率、逐日分批账本及开发手册
+
+- **阶段 6：移除旧内置 AI 复核、落地本机 Agent 脱敏接口与回测零长桥补数（[app.py](../signaldesk/app.py)、[service.py](../signaldesk/service.py)、[models.py](../signaldesk/models.py)、[history_sources.py](../signaldesk/history_sources.py)、[Settings.tsx](../frontend/src/Settings.tsx)、[StockInspector.tsx](../frontend/src/StockInspector.tsx)）**：
+  - 彻底删除 `agent_bridge.py`、`codex_bridge.py`、`test_agent_bridge.py` 及 `/api/analysis/*`，`Settings` 新增 `AgentApiSettings(enabled=True)` 并兼容剥离旧库残留字段；右栏收敛为「综合研判 + 提醒动态」双页签，设置页原「Agent 复核」重构为「Agent 接口」（含一键启停、权限边界速览、核心端点与 Python/`curl` 模板复制）；
+  - 新增仅限本机同源的 `GET /api/agent/bootstrap` 独立 `agent` 作用域（关闭即轮换令牌作废、禁访 `/api/bootstrap` 提权），放行全量 `_for_agent()` 脱敏实盘只读与全部 `/api/backtest/*`、`/api/strategy-portfolios` 工作台端点，对设置/凭据/OAuth/局域网/自选写端点统一 `403`；`history_sources.py` 将 `backtest-live-fwd-v3` 锁死为 `["eastmoney", "tencent"]`，彻底不消耗长桥月度历史额度。
+- **阶段 7：数值输入、统一默认口径、长桥官方费率、逐日分批成交账本与离线开发手册（[execution.py](../signaldesk/execution.py)、[script_runner.py](../signaldesk/script_runner.py)、[_script_worker.py](../signaldesk/_script_worker.py)、[BufferedNumberInput.tsx](../frontend/src/BufferedNumberInput.tsx)、[ScriptLab.tsx](../frontend/src/ScriptLab.tsx)、[StrategyLab.tsx](../frontend/src/StrategyLab.tsx)、[docs/python-strategy-guide.md](python-strategy-guide.md)、[docs/agent-workbench-api.md](agent-workbench-api.md)）**：
+  - 统一默认执行参数为 **`5,000` 美元 / `longbridge`（长桥香港官方标准费率 `lb-hk-2026.1`，另配 `longbridge_promo` 终生免佣档）/ `lot`（整股/整手，默认不买碎股）**，并打通脚本非对称 `custom_fee` 与 `Decimal` 精确 `qty_step` 显式碎股；遵循 7.3 约束（免代理公开源缺少历史 23h 分时数据），请求 `session_mode="extended_24h"` 诚实返回不可用说明，绝不伪造盘外成交；
+  - `ScriptLab` 实现逐字段独立来源追踪（`fieldModes: "script" | "override"`）、只读透传嵌套 `custom_fee`、「全部根据脚本」与非法 `CONFIG` 阻断；全站核心数值框统一接入 `<BufferedNumberInput />` + `NumericFieldRegistry`（输入完成后校验、支持全选清空/小数 `0.`/合法 `0`/`Esc` 恢复与非法值阻断提交）；
+  - 实现 `PortfolioLedger` 逐日成交反馈账本（暴露 `ctx.cash`/`equity`/`positions`/`shares`/`avg_cost`/`actual_weight`/`last_fills`/`unfilled_orders`/`tranches`）与显式单标的分批指令 `{"orders": [...]}`（底仓零干扰、停牌不推进、部分成交续补、冲突拒绝、单次与多起点一致）；新增示范模板 `staged_tranche_entry.py`、完整离线手册 `docs/python-strategy-guide.md`（编辑器内「开发文档」一键查阅）及重写后的 `docs/agent-workbench-api.md`。
+- **全量自动化验证与多视口实机浏览器验收**：
+  - 新增 [test_agent_api.py](../tests/test_agent_api.py) 与 [test_stage7_execution_and_docs.py](../tests/test_stage7_execution_and_docs.py)（含长桥标准/免佣档美港 A 股逐项对账、分批 3 买 2 卖停牌与部分成交、显式碎股精确 `0.125 × 3 = 0.375` 对账及 **Docs-as-Tests** 自动抽取并真实执行两份文档全部策略与 Agent API 示例，期间一并捕获并修复了 worker 指标列映射 `yang_zhang_hv60_pct`/`bb_lower`/`invalidation_level` 及 `service.py` 提前合并导致 `config_sources` 误标 `override` 两项隐蔽缺陷）；
+  - 隔离演示服务完成 `1440×810`（亮色）与 `390×844`（手机深色）实机验收：去除旧 AI 复核入口、设置「Agent 接口」、`BufferedNumberInput` 清空/`Esc`/`0.25`/`0` 交互、脚本「根据脚本」覆盖与恢复、离线「开发文档」弹窗、`staged_tranche_entry.py` 分批 16 笔运行与结果渲染全部 `PASS`，并顺手修复 `.task-dock` `z-index` 压过设置弹窗的小瑕疵；
+  - 最终门禁：`ruff check signaldesk tests` 0 告警、CSS 最小字号审计 **`578` 处全达标（`min=12.0px, bad=0`）**、前端 `tsc -b && vite build` 零错误构建、全量 `pytest -q` **全部通过**、`test_no_private_runtime_files_tracked` 通过。
+
 ## 2026-12-16 方案 B 独立拆分「策略回测」与「脚本回测」双工作台、16 因子提速与自定义策略目录
 
 - **独立双工作台彻底防串态（[App.tsx](../frontend/src/App.tsx)、[ScriptLab.tsx](../frontend/src/ScriptLab.tsx)、[StrategyLab.tsx](../frontend/src/StrategyLab.tsx)、[HorizonMatrixView.tsx](../frontend/src/HorizonMatrixView.tsx)、[service.py](../signaldesk/service.py)、[style.css](../frontend/src/style.css)）**：

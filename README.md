@@ -2,12 +2,12 @@
 
 首个正式大版本为 **v1.0.0**，包含美股、港股和沪深 A 股看板、本地缓存及局域网只读访问。
 
-[版本号规范与路线图](TODO.md#版本号规范)按整数阶段排列。阶段 1–5（`v1.1.0` 至 `v1.5.0`）已完成开发，阶段 6（`v1.6.0`）规划本机 Agent 接口与回测补数调整，阶段 7（`v1.7.0`）规划数值输入完成后再校验、新回测默认 5,000 美元并采用长桥费率且不买碎股，同时完善分批建仓、美股跨时段回测与脚本开发手册，阶段 8（`v1.8.0`）规划选股工作台。正式发布以 `main` 上的 Git 标签为准。
+[版本号规范与路线图](TODO.md#版本号规范)按整数阶段排列。阶段 1–7（`v1.1.0` 至 `v1.7.0`）已完成开发，阶段 8（`v1.8.0`）规划选股工作台。正式发布以 `main` 上的 Git 标签为准。
 
 > [!IMPORTANT]
 > SignalDesk 是一个完全使用 AI Agent 开发的个人项目。**本项目仅供学习与研究，不提供任何投资意见。** 界面中的评级、参考价位和风险预算均为模型输出。
 
-本地优先（Local-First）的美股、港股与沪深 A 股长期持仓与自选股桌面复核工作台。默认采用克制清晰的「企业简洁风」16:9 三栏布局（支持深浅色与红绿涨跌切换），集成宏观流动性与美国国债曲线、个股估值 / ETF 专属特征、前复权日线与实时试算、严格因果学术因子（`fusion-2.0.0`）、动态风险预算以及手动触发的**本地官方多 Agent 长期复核（Google Antigravity CLI 官方 ACP / OpenAI Codex CLI 官方 exec）**。
+本地优先（Local-First）的美股、港股与沪深 A 股长期持仓与自选股桌面复核与量化回测工作台。默认采用克制清晰的「企业简洁风」16:9 三栏布局（支持深浅色与红绿涨跌切换），集成宏观流动性与美国国债曲线、个股估值 / ETF 专属特征、前复权日线与实时试算、严格因果学术因子（`fusion-2.0.0`）、动态风险预算、开放式本地 Python 策略沙箱回测与**本机脱敏 Agent 接口（`agent-api-1.0.0`）**。
 
 默认启动完全合成的演示行情与示例持仓，开箱即用。系统**严格只读**，不含任何自动下单、撤单、做空或期权交易执行接口。评分、点位与风险预算用于描述价格结构与历史波动特征。
 
@@ -18,12 +18,12 @@
 - **多市场看盘与多端适配**：美股 / 港股 / 沪深 A 股只读看盘（支持浅色 / 深色 / 跟随系统与红绿涨跌切换），顶栏一键切换 **`[ 看盘与指标 | 策略与回测 ]`**，移动端自动切换底部导航与抽屉弹层；前复权 K 线内置 126 日筹码分布、中级波浪通道、共振突破/防守位与「收盘确认 ↔ 最新行情试算」双口径切换，右栏 7 大研判模块支持自定义显隐与拖拽排序。
 - **因果指标与多维研判（`fusion-2.0.0`）**：融合趋势/动量/平滑量价、残差动量、FIP、Yang-Zhang 波动率、`MAX5`、Amihud 等严格因果学术因子；支持正股 vs ETF/杠杆基金智能分流、亏损公司（`PE <= 0`）分层估值风控与动态风险预算（完整公式见 [docs/signals.md](docs/signals.md)）。
 - **宏观水位、板块热力与黑天鹅防御（`macro-1.2.0`）**：免 Key 接入 16 条 FRED 序列（含 `VIX/VIX3M` 与 `DTB3`）、11 大 GICS 板块热力轮动、跨资产冲击定性与组合同源风险诊断，叠加盘外动态（`ext-1.0.0`）与单日巨震冷静期护栏。
-- **独立「策略与回测」工作台与自由 Python 引擎（`bt-2.0.0`）**：内置 10 套策略（含多股横截面轮动）、7 项增强层、多起点多周期矩阵、多方案 PK 与 **16 因子分板块集中度体检**；支持直接编写本地 `.py` 策略（默认项目内被 `.gitignore` 忽略的 `strategies/`，支持自定义目录），在三层隔离沙箱运行并附自动零未来函数体检、真实资金量、美/港/A 股阶梯费率、实验账本与 13 类本机 Agent 操控接口（见 [docs/agent-workbench-api.md](docs/agent-workbench-api.md)）。
-- **长桥额度治理与免代理多源历史底座（`hist-1.0.0`）**：T0–T3 四级历史预算与跨月冷标的冻结，内置东方财富主 + 腾讯热备免代理前复权源分流宏观 ETF、港/A 股与回测临时标的，严守单标不跨源混拼与收盘因果门禁。
-- **扩展接入（手动触发 / 可选）**：支持局域网只读看板与手机配对、本地官方 Agent 长期复核（`agy acp` / `codex exec`，脱敏且持仓无关）及 QQ 官方机器人通知。
+- **独立「策略与回测」工作台与自由 Python 引擎（`bt-2.0.0`）**：分为「策略回测」与「脚本回测」双独立子工作台，默认统一采用 **\$5,000 初始资金、长桥香港官方费率（`longbridge` / `longbridge_promo`）与整股/整手取整（`lot`，默认不买碎股）**；内置 10 套策略、7 项增强层、多起点矩阵、多方案 PK 与 **16 因子分板块集中度体检**；支持直接编写本地 `.py` 策略（`strategies/`），提供「根据脚本」逐字段配置、自定义费率、逐日成交反馈分批建仓/退出（`orders` + `ctx.tranches`）、三层隔离沙箱、自动零未来函数体检、实验账本与编辑器内置离线[开发手册](docs/python-strategy-guide.md)。
+- **长桥额度治理与免代理多源历史底座（`hist-1.0.0`）**：T0–T3 四级历史预算与跨月冷标的冻结，内置东方财富主 + 腾讯热备免代理前复权源分流宏观 ETF、港/A 股与全部回测临时标的（`backtest-live-fwd-v3` 彻底零长桥消耗），严守单标不跨源混拼与收盘因果门禁。
+- **本机 Agent 脱敏接口与可选扩展**：提供独立 `GET /api/agent/bootstrap` 脱敏作用域（在「设置 → Agent 接口」一键启停），允许本机外部 Agent 读取实盘行情/指标/宏观与操控全部回测工作台，同时彻底屏蔽资金量/持仓隐私并拦截设置/自选/下单写操作（详见 [docs/agent-workbench-api.md](docs/agent-workbench-api.md)）；另可选开启局域网只读配对与 QQ 官方机器人通知。
 
 > [!NOTE]
-> **实机测试状态说明**：**局域网连接配对**、**调用本地 Agent 复核（Antigravity / Codex）**与**连接 QQ 官方机器人**三项功能目前仅通过代码单测与模拟校验，**尚未在真实设备/外部账号环境中进行端到端实测**（已列入 [TODO.md](TODO.md) 待实测清单）。
+> **实机测试状态说明**：**局域网连接配对**与**连接 QQ 官方机器人**两项功能目前仅通过代码单测与模拟校验，**尚未在真实设备/外部账号环境中进行端到端实测**（已列入 [TODO.md](TODO.md) 待实测清单）。
 
 ---
 
@@ -31,21 +31,21 @@
 
 ```text
 SignalDesk/
-├── signaldesk/              # Python 后端核心包（FastAPI + 因果量化引擎 + 多 Agent 桥接）
+├── signaldesk/              # Python 后端核心包（FastAPI + 因果量化引擎 + 本机 Agent 脱敏接口）
 │   ├── desktop.py           # 桌面托盘与无界面服务入口（CLI: signaldesk）
 │   ├── launcher.py          # Windows 单实例启停与健康探测守护器
-│   ├── app.py               # FastAPI 路由、WebSocket 即时推送（含策略工作台 Agent 操控接口）与本地会话安全校验
+│   ├── app.py               # FastAPI 路由、WebSocket 即时推送、本机 Agent 脱敏作用域与策略工作台接口
 │   ├── lan.py               # 局域网私有网卡热启停监听、一次性短码配对与 30 天设备记忆
 │   ├── service.py           # 核心监控服务 Monitor、缓存协同与实时试算引擎
 │   ├── models.py            # StrictModel 数据契约与配置模型
 │   ├── security.py          # DPAPI/Fernet 加密凭据库与 safe_snapshot 脱敏白名单
 │   ├── storage.py           # SQLite WAL 持久化存储
 │   ├── providers.py         # LongPort 只读行情/持仓/自选接口与双网关测速回退
-│   ├── history_sources.py   # hist-1.0.0 长桥四级额度治理与东方财富/腾讯免代理前复权历史源
-│   ├── execution.py         # bt-2.0.0 通用目标权重撮合、真实资金量、美/港/A 股费率、整手取整与 Amihud 滑点引擎
+│   ├── history_sources.py   # hist-1.0.0 长桥四级额度治理与东方财富/腾讯免代理前复权历史源（回测强制零长桥）
+│   ├── execution.py         # bt-2.0.0 逐日成交反馈账本（PortfolioLedger）、长桥官方费率、自定义费率、整手/精确碎股与 Amihud 滑点
 │   ├── backtest.py          # bt-2.0.0 零未来函数策略回测（10 套内置策略含横截面轮动）、多起点矩阵、7 项增强层与多组合 PK
-│   ├── script_runner.py     # bt-2.0.0 本地 .py 策略脚本管理、AST 白名单校验、尾部篡改因果体检与多起点执行调度
-│   ├── _script_worker.py    # bt-2.0.0 隔离短生命周期子进程沙箱（sys.addaudithook + 物理切片 BarContext）
+│   ├── script_runner.py     # bt-2.0.0 本地 .py 策略脚本管理、「根据脚本」配置解析、AST 白名单、因果体检与多起点调度
+│   ├── _script_worker.py    # bt-2.0.0 隔离短生命周期子进程沙箱（sys.addaudithook + 逐日反馈 BarContext）
 │   ├── indicators.py        # fusion-2.0.0 技术指标与三维平滑结构评分
 │   ├── factors.py           # 严格因果学术因子引擎（残差动量 / FIP / Yang-Zhang / MAX5 等）
 │   ├── factor_eval.py       # 16 因子纯 NumPy 矩阵化因果体检与分板块 RankIC / HHI 集中度归因（CLI: signaldesk-eval）
@@ -55,23 +55,22 @@ SignalDesk/
 │   ├── extended_hours.py    # ext-1.0.0 夜盘/盘前/盘后独立行情与日夜拉锯预警
 │   ├── macro.py             # macro-1.2.0 FRED 宏观六分项、11 板块轮动与跨资产黑天鹅冲击引擎
 │   ├── research.py          # 美国财政部国债收益率曲线与名义/实际股债利差
-│   ├── agent_bridge.py      # OfficialAgentBridge 协议、Antigravity ACP 客户端与 AgentHub
-│   ├── codex_bridge.py      # OpenAI Codex CLI 官方 codex exec 桥接器
 │   ├── events.py            # 事件状态机与冷却去重
 │   ├── notifications.py     # 桌面通知与 QQ 官方机器人出站通知通道
 │   └── replay.py            # 历史 CSV/JSON 离线回放工具（CLI: signaldesk-replay）
 ├── frontend/                # React 19 + TypeScript + Vite 6 + ECharts 6 前端工程
 │   ├── public/              # 多尺寸品牌图标（favicon.svg / .ico / apple-touch-icon.png）
-│   ├── src/                 # 前端组件、模块化右栏配置与企业简洁风样式
+│   ├── src/                 # 前端组件、BufferedNumberInput、双独立回测页与企业简洁风样式
 │   └── package.json         # 前端依赖声明（由 package-lock.json 锁定）
-├── tests/                   # 197 项后端因果性、bt-2.0.0 多市场费率/横截面轮动/16因子板块体检/Python子进程沙箱与零未来函数门禁、本机 Agent 工作台操控接口、历史多源治理、筹码分布、局域网配对、板块轮动、跨资产黑天鹅防御、安全隔离、API 与多 Agent 协议单元测试
+├── tests/                   # 200+ 项全栈自动化单测（含本机 Agent 脱敏隔离、长桥官方费率对账、分批建仓账本、Docs-as-Tests 文档即测试等）
 ├── scripts/
 │   └── setup.ps1            # 一键初始化 uv 锁定环境并构建前端静态资源
 ├── docs/
-│   ├── agent-workbench-api.md # 策略与回测工作台本机 Agent 操控接口使用指南与调用示例
-│   ├── signals.md           # 算子、fusion-2.0.0 公式、学术因子、宏观与多 Agent 口径字典
+│   ├── python-strategy-guide.md # bt-2.0.0 Python 策略开发手册（含 6 套可运行示例，编辑器内可离线查阅）
+│   ├── agent-workbench-api.md # agent-api-1.0.0 本机 Agent 脱敏接口与策略工作台操控指南
+│   ├── signals.md           # 算子、fusion-2.0.0 公式、学术因子、宏观与回测口径字典
 │   ├── research.md          # 量化文献调研与本机 75 股 / 9,307 截面因果回放实证报告
-│   └── verification.md      # 历次自动化测试与双分辨率实盘验收记录
+│   └── verification.md      # 历次自动化测试与多视口实盘验收记录
 ├── AGENTS.md                # 协作者与 AI 智能体架构交接规范及工程红线
 ├── TODO.md                  # 版本号规范、里程碑归档与路线图
 ├── .python-version          # Python 解释器版本锁定（3.12）
@@ -146,14 +145,9 @@ uv run signaldesk --headless --port 8765
 - 启动时批量获取报价，随后优先接收实时推送。缺价、推送停更或队列溢出时，按受影响标的合批补查。账户在活跃交易时段每 5 分钟同步，各市场均休市时每 30 分钟同步。长桥自选每 15 分钟同步，也可在设置中立即同步。左栏显示简短的同步时间，悬停可查看完整时间。
 - 日线优先读取本地 SQLite 缓存，收盘后按缺口限速补齐。证券资料和估值各有缓存与刷新周期，详见[长桥数据刷新口径](docs/signals.md#长桥数据刷新)。
 
-### 2. 本地官方 Agent 长期复核（Antigravity CLI / Codex CLI，待真机实测）
-> 注：目前仅完成协议与模拟单测，尚未在真实登录态的 `agy acp` / `codex exec` 环境下做端到端实测。
-
-在看板「设置 → Agent 复核」或右侧「AI 复核」面板可随时切换默认首选引擎：
-- **Google Antigravity CLI（官方 ACP 协议）**：按官方文档安装 `agy` 后，在本机终端运行一次 `agy acp --login` 完成登录（或配置 `GEMINI_API_KEY`），SignalDesk 即通过官方 `agy acp` 标准协议调用。
-- **OpenAI Codex CLI（官方非交互模式）**：安装 Codex CLI 后运行 `codex login` 登录，SignalDesk 通过 `codex exec --output-schema` 隔离只读调用。
-- 若已为 Agent CLI 配置 API Key，SignalDesk 可从启动进程的环境向子进程传递 `GEMINI_API_KEY` 或 `OPENAI_API_KEY`。
-- 本地 CLI 执行时，脱敏分析文本会发送至对应模型服务商（Google / OpenAI）完成推理；本工具所有复核均为用户手动点击触发，后台绝不自动消耗额度。
+### 2. 本机脱敏 Agent 接口（`agent-api-1.0.0`）
+- 在看板 **「设置 → Agent 接口」** 可一键启停本机外部 Agent 接入（支持 Antigravity、Codex、Claude Code 或自定义 Python 脚本），页面提供核心端点一览、权限边界速览及 Python / `curl` 最小示例一键复制。
+- 外部 Agent 调用 `GET /api/agent/bootstrap` 仅限本机 `127.0.0.1` 同源访问，签发独立 `agent` 作用域会话：可读取全量**脱敏实盘行情、指标、宏观大势与个股详情**（彻底剥离持仓股数、成本、资产与现金），并全量操控「策略与回测」工作台及本地 `.py` 策略脚本；设置、凭据、自选增删、局域网管理等端点一律返回 `403`。详见 [docs/agent-workbench-api.md](docs/agent-workbench-api.md)。
 
 ### 3. QQ 官方机器人通知（待真实接入实测）
 > 注：目前仅完成模拟接口单测，尚未对接真实 QQ 官方机器人账号与消息通道做端到端实测。
@@ -212,6 +206,7 @@ uv run signaldesk-replay --output .runtime\replay-demo.json
   - 工程规范与模块交接字典：[AGENTS.md](AGENTS.md)
   - 算子、公式与风控口径：[docs/signals.md](docs/signals.md)
   - 学术文献与因果回放实证：[docs/research.md](docs/research.md)
-  - 策略与回测工作台 Agent 操控接口指南：[docs/agent-workbench-api.md](docs/agent-workbench-api.md)
+  - Python 策略开发手册：[docs/python-strategy-guide.md](docs/python-strategy-guide.md)
+  - 本机 Agent 脱敏接口与策略工作台指南：[docs/agent-workbench-api.md](docs/agent-workbench-api.md)
   - 测试与实盘验收记录：[docs/verification.md](docs/verification.md)
   - 迭代归档与路线图：[TODO.md](TODO.md)

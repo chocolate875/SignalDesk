@@ -286,12 +286,14 @@ def test_buy_and_hold_accounting_identity_and_overnight_gap_stop():
     expected_nav = float(prep.frame["close"].iloc[-1]) / float(prep.frame["open"].iloc[1])
     assert math.isclose(float(res0["equity"][-1]), expected_nav, rel_tol=1e-10, abs_tol=1e-10)
 
-    # 2) 自定义权重总和 0.60 -> 40% 现金留存会计恒等式
+    # 2) 自定义权重总和 0.60 -> 40% 现金留存会计恒等式（显式零费率+连续股数以校验精确代数恒等式）
     req_cash = BacktestRequest(
         strategy_id="buy_and_hold",
         items=[StrategyPortfolioItem(symbol="MSFT.US", weight=0.60)],
         weight_mode="custom",
         rebalance="none",
+        fee_model="fixed_bps",
+        share_rounding="fractional",
         cost_bps=0.0,
     )
     bt_cash = run_backtest(req_cash, {"MSFT.US": frame})
@@ -526,6 +528,9 @@ def test_audit_regressions_spy_gap_cross_market_rebal_cost_scale_and_sortino():
         ],
         weight_mode="equal",
         rebalance="monthly",
+        initial_capital=100_000.0,
+        fee_model="fixed_bps",
+        share_rounding="fractional",
         cost_bps=10.0,
     )
     bt_xm = run_backtest(req_xm, {"NVDA.US": frame_us, "00700.HK": frame_hk})

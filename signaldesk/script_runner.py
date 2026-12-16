@@ -34,7 +34,11 @@ from .backtest import (
     _trade_summary,
     prepare_symbol_data,
 )
-from .execution import ExecutionConfig, simulate_target_weights
+from .execution import (
+    ExecutionConfig,
+    simulate_target_weights,
+    validate_custom_fee,
+)
 from .macro import MACRO_VINTAGE_NOTE, dtb3_daily_rate_map, rolling_macro_regime
 from .markets import normalize_symbol
 from .models import PythonStrategyRunRequest
@@ -55,6 +59,7 @@ ALLOWED_ROOT_IMPORTS: frozenset[str] = frozenset(
         "itertools",
         "functools",
         "datetime",
+        "decimal",
     }
 )
 
@@ -135,16 +140,15 @@ STARTER_SCRIPTS: list[dict[str, str]] = [
     {
         "id": "dual_momentum_rotation.py",
         "title": "12-1 双动量多股轮动（含现金避险）",
-        "description": "每 21 个交易日按 12-1 月动量对标的池排序并持有前 2 只，绝对动量转负自动转现金；输出自定义领涨动量曲线。",
+        "description": "每 21 个交易日按 12-1 月动量对标的池排序并持有前 2 只，绝对动量转负自动转现金；默认 5,000 美元、长桥费率与整股/整手取整。",
         "code": '''"""12-1 双动量多股轮动（示范策略：自由选股 + 动态现金 + 自定义绘图线）"""
 
 UNIVERSE = ["NVDA.US", "MSFT.US", "AAPL.US", "QQQ.US", "GLD.US"]
 WARMUP_BARS = 60
 CONFIG = {
-    "initial_capital": 100000,
-    "fee_model": "fixed_bps",
-    "cost_bps": 10,
-    "share_rounding": "fractional",
+    "initial_capital": 5000,
+    "fee_model": "longbridge",
+    "share_rounding": "lot",
     "slippage_mode": "none",
     "benchmark": "SPY.US",
 }
@@ -188,9 +192,9 @@ import pandas as pd
 UNIVERSE = ["NVDA.US", "AAPL.US", "MSFT.US", "QQQ.US"]
 WARMUP_BARS = 65
 CONFIG = {
-    "initial_capital": 100000,
-    "fee_model": "us_tiered",
-    "share_rounding": "whole",
+    "initial_capital": 5000,
+    "fee_model": "longbridge",
+    "share_rounding": "lot",
     "slippage_mode": "none",
     "benchmark": "QQQ.US",
 }
@@ -241,10 +245,9 @@ def on_bar(ctx):
 UNIVERSE = ["SPY.US", "QQQ.US", "GLD.US", "TLT.US"]
 WARMUP_BARS = 40
 CONFIG = {
-    "initial_capital": 100000,
-    "fee_model": "fixed_bps",
-    "cost_bps": 5,
-    "share_rounding": "fractional",
+    "initial_capital": 5000,
+    "fee_model": "longbridge",
+    "share_rounding": "lot",
     "benchmark": "60_40",
     "use_dtb3_rf": True,
     "cash_interest": True,
@@ -274,6 +277,93 @@ def on_bar(ctx):
     }
 ''',
     },
+    {
+        "id": "staged_tranche_entry.py",
+        "title": "分批建仓与分批止盈（成交反馈）",
+        "description": "演示 orders 显式单标的指令：按已成交批次对核心成长股分 3 批建仓，同时保留底仓 ETF 股数不动，盈利或破位后分 2 批退出。",
+        "code": '''"""分批建仓与分批止盈（示范策略：orders 模式 + 真实模拟成交反馈）"""
+
+UNIVERSE = ["NVDA.US", "QQQ.US"]
+WARMUP_BARS = 60
+CONFIG = {
+    "initial_capital": 5000,
+    "fee_model": "longbridge",
+    "share_rounding": "lot",
+    "benchmark": "SPY.US",
+}
+
+
+def on_bar(ctx):
+    core, swing = "QQQ.US", "NVDA.US"
+    orders = []
+
+    # 1) 底仓 QQQ 首次建仓 30% 资金后长期持有，后续对 NVDA 下单不会误清 QQQ
+    if ctx.shares(core) <= 0 and ctx.close(core) is not None and not ctx.state.get("core_done"):
+        orders.append({
+            "symbol": core,
+            "side": "BUY",
+            "equity_pct": 0.30,
+            "tranche_id": "QQQ-CORE",
+            "reason": "建立 QQQ 底仓",
+        })
+        ctx.state["core_done"] = True
+
+    c = ctx.close(swing)
+    ma20 = ctx.indicator(swing, "ma20")
+    ma50 = ctx.indicator(swing, "ma50")
+    if c is None or ma20 is None or ma50 is None:
+        return {"orders": orders} if orders else None
+
+    # 仅按已成交批次推进建仓，未成交不会跳过批次
+    filled_buys = [tr for tr in ctx.tranches(swing) if tr["side"] == "BUY" and tr["filled_qty"] > 0]
+    cycle_base = int(ctx.state.get("cycle_buy_offset", 0))
+    stage = len(filled_buys) - cycle_base
+    last_bar = int(ctx.state.get("last_order_bar", -999))
+
+    if c > ma50 and stage < 3 and (ctx.index - last_bar) >= 10:
+        # 三批预算按 20% / 20% / 25% 组合净值阶梯投入
+        pct_map = [0.20, 0.20, 0.25]
+        orders.append({
+            "symbol": swing,
+            "side": "BUY",
+            "equity_pct": pct_map[stage],
+            "tranche_id": f"NVDA-B{stage + 1}",
+            "reason": f"站稳MA50第{stage + 1}批建仓",
+        })
+        ctx.state["last_order_bar"] = ctx.index
+    elif ctx.shares(swing) > 0:
+        avg_c = ctx.avg_cost(swing)
+        gain_pct = (c / avg_c - 1.0) * 100.0 if avg_c > 0 else 0.0
+        if gain_pct >= 25.0 and not ctx.state.get("tp1_done"):
+            orders.append({
+                "symbol": swing,
+                "side": "SELL",
+                "position_pct": 0.50,
+                "tranche_id": "NVDA-TP1",
+                "reason": "盈利超25%先兑现半仓",
+            })
+            ctx.state["tp1_done"] = True
+        elif c < ma50:
+            orders.append({
+                "symbol": swing,
+                "side": "SELL",
+                "position_pct": 1.0,
+                "tranche_id": "NVDA-EXIT",
+                "reason": "跌破MA50清仓",
+            })
+            ctx.state["tp1_done"] = False
+            ctx.state["cycle_buy_offset"] = len(filled_buys)
+            ctx.state["last_order_bar"] = ctx.index
+
+    return {
+        "orders": orders,
+        "plot": {
+            "NVDA实际仓位%": round(ctx.actual_weight(swing) * 100.0, 1),
+            "现金占比%": round((ctx.cash / ctx.equity) * 100.0, 1) if ctx.equity > 0 else 100.0,
+        },
+    }
+''',
+    },
 ]
 
 
@@ -296,10 +386,20 @@ def validate_script_filename(filename: str) -> str:
     return clean
 
 
-_ALLOWED_FEE_MODELS = {"fixed_bps", "auto", "us_tiered", "hk_tiered", "cn_a_share", "custom"}
+_ALLOWED_FEE_MODELS = {
+    "longbridge",
+    "longbridge_promo",
+    "fixed_bps",
+    "auto",
+    "us_tiered",
+    "hk_tiered",
+    "cn_a_share",
+    "custom",
+}
 _ALLOWED_ROUNDINGS = {"fractional", "whole", "lot"}
 _ALLOWED_SLIPPAGES = {"none", "fixed_bps", "amihud"}
 _ALLOWED_BENCHMARKS = {"SPY.US", "QQQ.US", "60_40"}
+_ALLOWED_SESSIONS = {"regular_daily", "extended_24h"}
 _TOP_LEVEL_CONFIG_MAP = {
     "INITIAL_CAPITAL": "initial_capital",
     "FEE_MODEL": "fee_model",
@@ -310,113 +410,251 @@ _TOP_LEVEL_CONFIG_MAP = {
     "BENCHMARK": "benchmark",
     "USE_DTB3_RF": "use_dtb3_rf",
     "CASH_INTEREST": "cash_interest",
+    "QTY_STEP": "qty_step",
+    "SESSION_MODE": "session_mode",
+    "CUSTOM_FEE": "custom_fee",
     "CUSTOM_COMMISSION_BPS": "custom_commission_bps",
     "CUSTOM_MIN_FEE": "custom_min_fee",
     "CUSTOM_SELL_STAMP_BPS": "custom_sell_stamp_bps",
     "CUSTOM_PER_SHARE_FEE": "custom_per_share_fee",
 }
 
+_TRACKED_CONFIG_FIELDS: tuple[str, ...] = (
+    "initial_capital",
+    "fee_model",
+    "cost_bps",
+    "share_rounding",
+    "qty_step",
+    "slippage_mode",
+    "slippage_bps",
+    "benchmark",
+    "use_dtb3_rf",
+    "cash_interest",
+    "custom_fee",
+    "custom_commission_bps",
+    "custom_min_fee",
+    "custom_sell_stamp_bps",
+    "custom_per_share_fee",
+    "session_mode",
+)
 
-def _sanitize_script_config(raw: dict[str, Any]) -> dict[str, Any]:
-    """仅保留白名单且数值合法的资金/费率/滑点/基准配置字段，绝不执行任意代码。"""
+
+def _validate_script_config(raw: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """严格校验脚本 CONFIG 字典：合法字段保留原样，不支持或越界声明返回具体字段错误并阻断运行。"""
     out: dict[str, Any] = {}
-    if "initial_capital" in raw and isinstance(raw["initial_capital"], (int, float)) and not isinstance(raw["initial_capital"], bool):
-        val = float(raw["initial_capital"])
-        if math.isfinite(val):
-            out["initial_capital"] = max(100.0, min(100_000_000.0, val))
-    if "fee_model" in raw and isinstance(raw["fee_model"], str):
-        fm = raw["fee_model"].strip().lower()
-        if fm in _ALLOWED_FEE_MODELS:
-            out["fee_model"] = fm
-    if "cost_bps" in raw and isinstance(raw["cost_bps"], (int, float)) and not isinstance(raw["cost_bps"], bool):
-        val = float(raw["cost_bps"])
-        if math.isfinite(val):
-            out["cost_bps"] = max(0.0, min(100.0, val))
-    if "share_rounding" in raw and isinstance(raw["share_rounding"], str):
-        sr = raw["share_rounding"].strip().lower()
-        if sr in _ALLOWED_ROUNDINGS:
-            out["share_rounding"] = sr
-    if "slippage_mode" in raw and isinstance(raw["slippage_mode"], str):
-        sm = raw["slippage_mode"].strip().lower()
-        if sm in _ALLOWED_SLIPPAGES:
-            out["slippage_mode"] = sm
-    if "slippage_bps" in raw and isinstance(raw["slippage_bps"], (int, float)) and not isinstance(raw["slippage_bps"], bool):
-        val = float(raw["slippage_bps"])
-        if math.isfinite(val):
-            out["slippage_bps"] = max(0.0, min(50.0, val))
-    if "benchmark" in raw and isinstance(raw["benchmark"], str):
-        bm_raw = raw["benchmark"].strip().upper()
-        bm_map = {"SPY": "SPY.US", "QQQ": "QQQ.US", "60/40": "60_40"}
-        bm = bm_map.get(bm_raw, bm_raw)
-        if bm in _ALLOWED_BENCHMARKS:
-            out["benchmark"] = bm
-    if "use_dtb3_rf" in raw and isinstance(raw["use_dtb3_rf"], bool):
-        out["use_dtb3_rf"] = raw["use_dtb3_rf"]
-    if "cash_interest" in raw and isinstance(raw["cash_interest"], bool):
-        out["cash_interest"] = raw["cash_interest"]
-    for key, hi in (
-        ("custom_commission_bps", 100.0),
-        ("custom_min_fee", 100.0),
-        ("custom_sell_stamp_bps", 100.0),
-        ("custom_per_share_fee", 5.0),
-    ):
-        if key in raw and isinstance(raw[key], (int, float)) and not isinstance(raw[key], bool):
-            val = float(raw[key])
-            if math.isfinite(val):
-                out[key] = max(0.0, min(hi, val))
-    return out
+    errors: list[dict[str, str]] = []
+
+    known_keys = set(_TRACKED_CONFIG_FIELDS) | {"fee"}
+    for raw_key, raw_val in raw.items():
+        key = str(raw_key).strip().lower()
+        if key not in known_keys:
+            errors.append({"field": key, "message": f"脚本 CONFIG 包含引擎不支持的字段：{key}"})
+            continue
+        if key == "initial_capital":
+            if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)) or not math.isfinite(float(raw_val)):
+                errors.append({"field": "initial_capital", "message": "initial_capital 必须为有效数值（100 ~ 100,000,000）"})
+            elif float(raw_val) < 100.0 or float(raw_val) > 100_000_000.0:
+                errors.append({"field": "initial_capital", "message": "initial_capital 超出范围 [100, 100,000,000]"})
+            else:
+                out["initial_capital"] = float(raw_val)
+        elif key == "fee_model":
+            if not isinstance(raw_val, str) or raw_val.strip().lower() not in _ALLOWED_FEE_MODELS:
+                errors.append(
+                    {
+                        "field": "fee_model",
+                        "message": f"不支持的 fee_model：{raw_val!r}（可选：{', '.join(sorted(_ALLOWED_FEE_MODELS))}）",
+                    }
+                )
+            else:
+                out["fee_model"] = raw_val.strip().lower()
+        elif key == "cost_bps":
+            if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)) or not math.isfinite(float(raw_val)):
+                errors.append({"field": "cost_bps", "message": "cost_bps 必须为 0 ~ 100 之间的数值"})
+            elif float(raw_val) < 0.0 or float(raw_val) > 100.0:
+                errors.append({"field": "cost_bps", "message": "cost_bps 超出范围 [0, 100]"})
+            else:
+                out["cost_bps"] = float(raw_val)
+        elif key == "share_rounding":
+            if not isinstance(raw_val, str) or raw_val.strip().lower() not in _ALLOWED_ROUNDINGS:
+                errors.append(
+                    {
+                        "field": "share_rounding",
+                        "message": f"不支持的 share_rounding：{raw_val!r}（可选：lot / whole / fractional）",
+                    }
+                )
+            else:
+                out["share_rounding"] = raw_val.strip().lower()
+        elif key == "qty_step":
+            if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)) or not math.isfinite(float(raw_val)):
+                errors.append({"field": "qty_step", "message": "qty_step 必须为 0 ~ 1 之间的数值"})
+            elif float(raw_val) < 0.0 or float(raw_val) > 1.0:
+                errors.append({"field": "qty_step", "message": "qty_step 超出范围 [0, 1]"})
+            else:
+                out["qty_step"] = float(raw_val)
+        elif key == "slippage_mode":
+            if not isinstance(raw_val, str) or raw_val.strip().lower() not in _ALLOWED_SLIPPAGES:
+                errors.append(
+                    {
+                        "field": "slippage_mode",
+                        "message": f"不支持的 slippage_mode：{raw_val!r}（可选：none / fixed_bps / amihud）",
+                    }
+                )
+            else:
+                out["slippage_mode"] = raw_val.strip().lower()
+        elif key == "slippage_bps":
+            if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)) or not math.isfinite(float(raw_val)):
+                errors.append({"field": "slippage_bps", "message": "slippage_bps 必须为 0 ~ 50 之间的数值"})
+            elif float(raw_val) < 0.0 or float(raw_val) > 50.0:
+                errors.append({"field": "slippage_bps", "message": "slippage_bps 超出范围 [0, 50]"})
+            else:
+                out["slippage_bps"] = float(raw_val)
+        elif key == "benchmark":
+            if not isinstance(raw_val, str):
+                errors.append({"field": "benchmark", "message": "benchmark 必须为字符串（SPY.US / QQQ.US / 60_40）"})
+            else:
+                bm_raw = raw_val.strip().upper()
+                bm = {"SPY": "SPY.US", "QQQ": "QQQ.US", "60/40": "60_40"}.get(bm_raw, bm_raw)
+                if bm not in _ALLOWED_BENCHMARKS:
+                    errors.append({"field": "benchmark", "message": f"不支持的 benchmark：{raw_val!r}"})
+                else:
+                    out["benchmark"] = bm
+        elif key in ("use_dtb3_rf", "cash_interest"):
+            if not isinstance(raw_val, bool):
+                errors.append({"field": key, "message": f"{key} 必须为布尔值 True / False"})
+            else:
+                out[key] = raw_val
+        elif key == "session_mode":
+            if not isinstance(raw_val, str) or raw_val.strip().lower() not in _ALLOWED_SESSIONS:
+                errors.append(
+                    {
+                        "field": "session_mode",
+                        "message": f"不支持的 session_mode：{raw_val!r}（当前仅支持 regular_daily）",
+                    }
+                )
+            else:
+                out["session_mode"] = raw_val.strip().lower()
+        elif key in ("custom_fee", "fee"):
+            cleaned_cf, cf_errs = validate_custom_fee(raw_val)
+            errors.extend(cf_errs)
+            if cleaned_cf:
+                out["custom_fee"] = cleaned_cf
+        elif key in ("custom_commission_bps", "custom_min_fee", "custom_sell_stamp_bps", "custom_per_share_fee"):
+            hi = 5.0 if key == "custom_per_share_fee" else 200.0
+            if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)) or not math.isfinite(float(raw_val)):
+                errors.append({"field": key, "message": f"{key} 必须为有效数值"})
+            elif float(raw_val) < 0.0 or float(raw_val) > hi:
+                errors.append({"field": key, "message": f"{key} 超出范围 [0, {hi}]"})
+            else:
+                out[key] = float(raw_val)
+
+    return out, errors
 
 
-def _extract_config_literal(tree: ast.Module) -> dict[str, Any]:
-    """安全提取脚本顶层 CONFIG = {...} 字典及同名大写常量（严格 ast.literal_eval）。"""
+def _extract_config_literal(tree: ast.Module) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """安全提取脚本顶层 CONFIG = {...} 字典及同名大写常量（严格 ast.literal_eval 并返回校验错误）。"""
     top_consts: dict[str, Any] = {}
     cfg_dict: dict[str, Any] = {}
+    parse_errors: list[dict[str, str]] = []
     for node in tree.body:
         if not isinstance(node, ast.Assign):
             continue
         for tgt in node.targets:
             if not isinstance(tgt, ast.Name):
                 continue
-            if tgt.id == "CONFIG" and isinstance(node.value, ast.Dict):
+            if tgt.id == "CONFIG":
+                if not isinstance(node.value, ast.Dict):
+                    parse_errors.append({"field": "CONFIG", "message": "CONFIG 必须为字面量字典对象 {...}"})
+                    continue
                 try:
                     parsed = ast.literal_eval(node.value)
                     if isinstance(parsed, dict):
                         for k, v in parsed.items():
                             if isinstance(k, str):
                                 cfg_dict[k.strip().lower()] = v
+                            else:
+                                parse_errors.append({"field": "CONFIG", "message": "CONFIG 的键必须为字符串"})
                 except (ValueError, TypeError):
-                    pass
+                    parse_errors.append({"field": "CONFIG", "message": "CONFIG 仅支持静态字面量，禁止包含动态表达式"})
             elif tgt.id in _TOP_LEVEL_CONFIG_MAP:
                 try:
                     top_consts[_TOP_LEVEL_CONFIG_MAP[tgt.id]] = ast.literal_eval(node.value)
                 except (ValueError, TypeError):
-                    pass
+                    parse_errors.append(
+                        {"field": _TOP_LEVEL_CONFIG_MAP[tgt.id], "message": f"{tgt.id} 必须为静态字面量"}
+                    )
     merged = {**top_consts, **cfg_dict}
-    return _sanitize_script_config(merged)
+    valid_cfg, val_errors = _validate_script_config(merged)
+    return valid_cfg, [*parse_errors, *val_errors]
 
 
 def extract_script_metadata(code: str) -> dict[str, Any]:
-    """无异常提取脚本声明的 UNIVERSE 与 CONFIG（供列表、读取与前端回显使用）。"""
+    """无异常提取脚本声明的 UNIVERSE、CONFIG 与校验错误（供列表、读取与前端回显使用）。"""
     try:
         tree = ast.parse(str(code or ""), mode="exec")
-    except SyntaxError:
-        return {"declared_universe": [], "declared_config": {}}
+    except SyntaxError as exc:
+        return {
+            "declared_universe": [],
+            "declared_config": {},
+            "declared_config_errors": [{"field": "syntax", "message": f"第 {exc.lineno} 行语法错误：{exc.msg}"}],
+        }
+    declared_cfg, cfg_errors = _extract_config_literal(tree)
     return {
         "declared_universe": _extract_universe_literal(tree),
-        "declared_config": _extract_config_literal(tree),
+        "declared_config": declared_cfg,
+        "declared_config_errors": cfg_errors,
     }
+
+
+def resolve_script_config_with_sources(
+    request: PythonStrategyRunRequest,
+    declared_config: dict[str, Any],
+) -> tuple[PythonStrategyRunRequest, dict[str, Any], dict[str, str]]:
+    """逐字段合并优先级：用户显式覆盖（request.model_fields_set）> 脚本 CONFIG 声明 > 系统默认值。
+
+    同时返回 (合并后请求, 生效配置字典, 逐字段来源字典 {'override' | 'script' | 'default'})。
+    """
+    explicit = set(request.model_fields_set)
+    updates: dict[str, Any] = {}
+    sources: dict[str, str] = {}
+
+    for field in _TRACKED_CONFIG_FIELDS:
+        if field in explicit:
+            sources[field] = "override"
+        elif field in declared_config and hasattr(request, field):
+            updates[field] = declared_config[field]
+            sources[field] = "script"
+        else:
+            sources[field] = "default"
+
+    # 若脚本声明了 custom_fee 但未显式指定 fee_model，且用户也没覆盖 fee_model，自动激活 custom
+    if (
+        "custom_fee" in declared_config
+        and "fee_model" not in declared_config
+        and "fee_model" not in explicit
+    ):
+        updates["fee_model"] = "custom"
+        sources["fee_model"] = "script"
+
+    merged = request.model_copy(update=updates) if updates else request
+    # 切换费率模型后仅应用当前模型参数：非 custom 模型不携带残留 custom_fee
+    if merged.fee_model != "custom" and merged.custom_fee is not None:
+        merged = merged.model_copy(update={"custom_fee": None})
+
+    effective_config = {
+        field: getattr(merged, field)
+        for field in _TRACKED_CONFIG_FIELDS
+        if hasattr(merged, field)
+    }
+    return merged, effective_config, sources
 
 
 def apply_script_config_defaults(
     request: PythonStrategyRunRequest,
     declared_config: dict[str, Any],
 ) -> PythonStrategyRunRequest:
-    """方案 1 合并契约：未在请求体显式指定的资金/费率/基准字段，自动继承脚本声明的 CONFIG。"""
-    if not declared_config:
-        return request
-    explicit = set(request.model_fields_set)
-    updates = {k: v for k, v in declared_config.items() if k not in explicit and hasattr(request, k)}
-    return request.model_copy(update=updates) if updates else request
+    """兼容旧调用：返回合并后的请求对象。"""
+    merged, _, _ = resolve_script_config_with_sources(request, declared_config)
+    return merged
 
 
 def _extract_universe_literal(tree: ast.Module) -> list[str]:
@@ -475,11 +713,12 @@ def validate_python_script_ast(code: str) -> dict[str, Any]:
         raise ScriptSecurityError("策略脚本必须定义入口函数 def on_bar(ctx):")
 
     universe = _extract_universe_literal(tree)
-    declared_config = _extract_config_literal(tree)
+    declared_config, declared_config_errors = _extract_config_literal(tree)
     return {
         "valid": True,
         "declared_universe": universe,
         "declared_config": declared_config,
+        "declared_config_errors": declared_config_errors,
         "code_hash": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
     }
 
@@ -494,13 +733,15 @@ def list_local_scripts(base_dir: Path, *, strategies_root: Path | None = None) -
             text = p.read_text(encoding="utf-8")
             stat = p.stat()
             first_doc = ""
-            meta = {"declared_universe": [], "declared_config": {}}
+            meta = {"declared_universe": [], "declared_config": {}, "declared_config_errors": []}
             try:
                 mod = ast.parse(text)
                 first_doc = (ast.get_docstring(mod) or "").splitlines()[0].strip() if ast.get_docstring(mod) else ""
+                d_cfg, d_errs = _extract_config_literal(mod)
                 meta = {
                     "declared_universe": _extract_universe_literal(mod),
-                    "declared_config": _extract_config_literal(mod),
+                    "declared_config": d_cfg,
+                    "declared_config_errors": d_errs,
                 }
             except SyntaxError:
                 first_doc = ""
@@ -513,6 +754,7 @@ def list_local_scripts(base_dir: Path, *, strategies_root: Path | None = None) -
                     "summary": first_doc,
                     "declared_universe": meta["declared_universe"],
                     "declared_config": meta["declared_config"],
+                    "declared_config_errors": meta["declared_config_errors"],
                 }
             )
         except OSError:
@@ -525,6 +767,7 @@ def list_local_scripts(base_dir: Path, *, strategies_root: Path | None = None) -
                 **st,
                 "declared_universe": st_meta["declared_universe"],
                 "declared_config": st_meta["declared_config"],
+                "declared_config_errors": st_meta["declared_config_errors"],
             }
         )
     return {
@@ -550,6 +793,7 @@ def read_local_script(base_dir: Path, filename: str, *, strategies_root: Path | 
         "updated_at": float(path.stat().st_mtime),
         "declared_universe": meta["declared_universe"],
         "declared_config": meta["declared_config"],
+        "declared_config_errors": meta["declared_config_errors"],
     }
 
 
@@ -576,6 +820,7 @@ def save_local_script(
         "code_hash": info["code_hash"],
         "declared_universe": info["declared_universe"],
         "declared_config": info["declared_config"],
+        "declared_config_errors": info["declared_config_errors"],
     }
 
 
@@ -617,9 +862,21 @@ def _serialize_prepared_for_worker(
 ) -> dict[str, dict[str, list[Any]]]:
     """将统一只读 DataPortal 指标打包为按符号索引的纯基础列字典，供沙箱子进程零依赖读取。"""
     out: dict[str, dict[str, list[Any]]] = {}
-    base_cols = ("open", "high", "low", "close", "volume", "ma20", "ma50", "ma200", "rsi", "macd", "macd_signal", "atr", "bb_low", "bb_mid", "bb_high", "score")
-    wave_cols = ("channel_pos_pct", "trend_direction", "breakout_level", "last_confirmed_low", "invalidation_price")
-    acad_cols = ("high_52w_ratio", "residual_mom_z", "yang_zhang_hv60", "vol_accel_ratio", "info_discreteness", "amihud_20d")
+    base_cols = (
+        "open", "high", "low", "close", "volume",
+        "ma20", "ma50", "ma200", "ema20", "ema50",
+        "rsi", "macd", "macd_signal", "macd_hist", "atr",
+        "bb_lower", "bb_middle", "bb_upper", "vwap", "rvol", "score",
+    )
+    wave_cols = (
+        "channel_pos_pct", "channel_upper", "channel_mid", "channel_lower",
+        "trend_direction", "breakout_level", "last_confirmed_low", "invalidation_level",
+    )
+    acad_cols = (
+        "high_52w_ratio", "residual_mom_z",
+        "yang_zhang_hv10_pct", "yang_zhang_hv20_pct", "yang_zhang_hv60_pct",
+        "vol_accel_ratio", "info_discreteness", "max5_21d_pct", "realized_skew_60d", "amihud_20d",
+    )
 
     for sym in symbols:
         prep = prepared_map[sym]
@@ -634,6 +891,13 @@ def _serialize_prepared_for_worker(
             if col in df.columns:
                 vals = pd.to_numeric(df[col].iloc[:keep_n], errors="coerce").to_numpy(dtype=float)
                 rec[col] = [float(x) if math.isfinite(x) else None for x in vals]
+        # 兼容别名（bb_low/bb_mid/bb_high）
+        if "bb_lower" in rec:
+            rec["bb_low"] = rec["bb_lower"]
+        if "bb_middle" in rec:
+            rec["bb_mid"] = rec["bb_middle"]
+        if "bb_upper" in rec:
+            rec["bb_high"] = rec["bb_upper"]
         if prep.wave is not None and not prep.wave.empty:
             for col in wave_cols:
                 if col in prep.wave.columns:
@@ -642,11 +906,17 @@ def _serialize_prepared_for_worker(
                         (float(x) if isinstance(x, (int, float, np.number)) and math.isfinite(float(x)) else (str(x) if isinstance(x, str) else None))
                         for x in sub
                     ]
+            if "invalidation_level" in rec:
+                rec["invalidation_price"] = rec["invalidation_level"]
         if prep.academic is not None and not prep.academic.empty:
             for col in acad_cols:
                 if col in prep.academic.columns:
                     vals = pd.to_numeric(prep.academic[col].iloc[:keep_n], errors="coerce").to_numpy(dtype=float)
                     rec[col] = [float(x) if math.isfinite(x) else None for x in vals]
+            if "yang_zhang_hv60_pct" in rec:
+                rec["yang_zhang_hv60"] = [
+                    (round(v / 100.0, 6) if v is not None else None) for v in rec["yang_zhang_hv60_pct"]
+                ]
         out[sym] = rec
     return out
 
@@ -734,6 +1004,71 @@ def _invoke_worker_subprocess(
             return {"ok": False, "error": f"解析沙箱输出失败：{exc}"}
 
 
+def _exec_cfg_to_dict(cfg: ExecutionConfig) -> dict[str, Any]:
+    return {
+        "initial_capital": float(cfg.initial_capital),
+        "fee_model": cfg.fee_model,
+        "cost_bps": float(cfg.cost_bps),
+        "share_rounding": cfg.share_rounding,
+        "slippage_mode": cfg.slippage_mode,
+        "slippage_bps": float(cfg.slippage_bps),
+        "use_dtb3_rf": bool(cfg.use_dtb3_rf),
+        "cash_interest": bool(cfg.cash_interest),
+        "qty_step": float(cfg.qty_step),
+        "custom_commission_bps": float(cfg.custom_commission_bps),
+        "custom_min_fee": float(cfg.custom_min_fee),
+        "custom_sell_stamp_bps": float(cfg.custom_sell_stamp_bps),
+        "custom_per_share_fee": float(cfg.custom_per_share_fee),
+        "custom_fee": dict(cfg.custom_fee) if cfg.custom_fee else None,
+    }
+
+
+def _array_map_to_lists(arr_map: dict[str, np.ndarray] | None) -> dict[str, list[float | None]]:
+    if not arr_map:
+        return {}
+    out: dict[str, list[float | None]] = {}
+    for sym, arr in arr_map.items():
+        out[sym] = [float(x) if math.isfinite(float(x)) else None for x in arr.tolist()]
+    return out
+
+
+def _hydrate_sim_arrays(sim: dict[str, Any]) -> dict[str, Any]:
+    out = dict(sim)
+    for k in ("nav", "capital_curve", "exposure"):
+        if k in out and not isinstance(out[k], np.ndarray):
+            out[k] = np.asarray(out[k], dtype=float)
+    return out
+
+
+def _actions_equal(a: dict[str, Any] | None, b: dict[str, Any] | None) -> tuple[bool, float]:
+    if a is None and b is None:
+        return True, 0.0
+    if (a is None) != (b is None):
+        return False, 1.0
+    assert a is not None and b is not None
+    if a.get("kind") != b.get("kind"):
+        return False, 1.0
+    if a.get("kind") == "weights":
+        wa = a.get("weights") or {}
+        wb = b.get("weights") or {}
+        keys = set(wa.keys()) | set(wb.keys())
+        max_d = 0.0
+        for k in keys:
+            d = abs(float(wa.get(k, 0.0)) - float(wb.get(k, 0.0)))
+            if d > max_d:
+                max_d = d
+        return max_d <= 1e-12, max_d
+    # orders 模式逐字段精确比对
+    oa = a.get("orders") or []
+    ob = b.get("orders") or []
+    if len(oa) != len(ob):
+        return False, 1.0
+    for xa, xb in zip(oa, ob):
+        if xa != xb:
+            return False, 1.0
+    return True, 0.0
+
+
 def run_causality_check(
     code: str,
     dates: list[str],
@@ -742,11 +1077,17 @@ def run_causality_check(
     macro_by_date: dict[str, dict[str, Any]],
     *,
     full_weights: list[dict[str, float] | None] | None = None,
+    full_actions: list[dict[str, Any] | None] | None = None,
     full_indicator_digest: dict[str, dict[str, list[float | None]]] | None = None,
+    exec_cfg: ExecutionConfig | None = None,
+    amihud_by_sym: dict[str, list[float | None]] | None = None,
+    adv20_by_sym: dict[str, list[float | None]] | None = None,
+    rf_daily_list: list[float] | None = None,
+    lot_sizes: dict[str, int] | None = None,
     warmup_bars: int = 0,
     timeout_seconds: float = 15.0,
 ) -> dict[str, Any]:
-    """自动尾部截断零未来函数体检：截断 K 日之后全部未来 K 线重跑，断言 [0..K] 权重与自定义指标完全一致。"""
+    """自动尾部截断零未来函数体检：截断 K 日之后全部未来 K 线重跑，断言 [0..K] 指令、成交与指标完全一致。"""
     n = len(dates)
     if n < 30:
         return {"checked": False, "passed": False, "reason": "样本少于 30 个交易日，无法执行因果体检"}
@@ -760,8 +1101,9 @@ def run_causality_check(
         }
     cut_idx = max(min_cut, min(n - 10, int(n * 0.65)))
     cut_date = dates[cut_idx]
+    cfg_dict = _exec_cfg_to_dict(exec_cfg or ExecutionConfig())
 
-    if full_weights is None or full_indicator_digest is None:
+    if (full_actions is None and full_weights is None) or full_indicator_digest is None:
         full_payload = {
             "code": code,
             "dates": dates,
@@ -769,12 +1111,19 @@ def run_causality_check(
             "frames": _serialize_prepared_for_worker(prepared_map, symbols),
             "macro_by_date": macro_by_date,
             "eval_start_idx": 0,
+            "eval_end_idx": n - 1,
+            "exec_cfg": cfg_dict,
+            "amihud_by_sym": amihud_by_sym,
+            "adv20_by_sym": adv20_by_sym,
+            "rf_daily_list": rf_daily_list,
+            "lot_sizes": lot_sizes,
             "return_indicator_digest": True,
         }
         full_res = _invoke_worker_subprocess(full_payload, timeout_seconds=timeout_seconds)
         if not full_res.get("ok"):
             return {"checked": True, "passed": False, "cut_date": cut_date, "reason": full_res.get("error", "全量执行失败")}
-        full_weights = full_res["weights_by_day"]
+        full_actions = full_res.get("actions_by_day")
+        full_weights = full_res.get("weights_by_day")
         full_indicator_digest = full_res.get("indicator_digest") or {}
         if warmup_bars == 0 and int(full_res.get("warmup_bars") or 0) > 0:
             warmup_bars = int(full_res["warmup_bars"])
@@ -783,9 +1132,11 @@ def run_causality_check(
                 return {"checked": False, "passed": False, "reason": "有效样本扣除预热期后不足，无法完成因果体检"}
             cut_date = dates[cut_idx]
 
-    # 截断至 cut_date（剔除全部未来数据），重跑同一脚本并同时校验权重和 compute_indicators 输出
     cut_dates = dates[: cut_idx + 1]
     cut_macro = {d: v for d, v in macro_by_date.items() if d <= cut_date}
+    cut_ami = {s: vals[: cut_idx + 1] for s, vals in (amihud_by_sym or {}).items()} if amihud_by_sym else None
+    cut_adv = {s: vals[: cut_idx + 1] for s, vals in (adv20_by_sym or {}).items()} if adv20_by_sym else None
+    cut_rf = rf_daily_list[: cut_idx + 1] if rf_daily_list else None
     cut_payload = {
         "code": code,
         "dates": cut_dates,
@@ -793,20 +1144,26 @@ def run_causality_check(
         "frames": _serialize_prepared_for_worker(prepared_map, symbols, cutoff_date=cut_date),
         "macro_by_date": cut_macro,
         "eval_start_idx": 0,
+        "eval_end_idx": len(cut_dates) - 1,
+        "exec_cfg": cfg_dict,
+        "amihud_by_sym": cut_ami,
+        "adv20_by_sym": cut_adv,
+        "rf_daily_list": cut_rf,
+        "lot_sizes": lot_sizes,
         "return_indicator_digest": True,
     }
     cut_res = _invoke_worker_subprocess(cut_payload, timeout_seconds=timeout_seconds)
     if not cut_res.get("ok"):
         return {"checked": True, "passed": False, "cut_date": cut_date, "reason": f"截断重跑失败：{cut_res.get('error', '')}"}
 
-    cut_weights: list[dict[str, float] | None] = cut_res["weights_by_day"]
+    cut_actions: list[dict[str, Any] | None] = cut_res.get("actions_by_day") or []
     cut_ind: dict[str, dict[str, list[float | None]]] = cut_res.get("indicator_digest") or {}
     first_diff: dict[str, Any] | None = None
     max_diff = 0.0
-    any_nonzero_weight = False
+    any_nonzero_action = False
     any_ind_checked = False
 
-    # 1) 校验 compute_indicators 输出在截断前逐日一致（防止休眠期漏检指标泄露）
+    # 1) 校验 compute_indicators 输出在截断前逐日一致
     for s in symbols:
         f_cols = (full_indicator_digest or {}).get(s) or {}
         c_cols = cut_ind.get(s) or {}
@@ -842,41 +1199,42 @@ def run_causality_check(
                     }
                     break
 
-    # 2) 校验每日目标权重一致（含 None vs 非 None 调仓时点一致）
-    for t in range(len(cut_dates)):
-        wf = full_weights[t]
-        wc = cut_weights[t]
-        if wf is None and wc is None:
-            continue
-        if (wf is None) != (wc is None):
-            max_diff = max(max_diff, 1.0)
-            if first_diff is None:
-                first_diff = {
-                    "date": cut_dates[t],
-                    "symbol": symbols[0],
-                    "full_weight": 0.0 if wf is None else round(sum(wf.values()), 6),
-                    "cut_weight": 0.0 if wc is None else round(sum(wc.values()), 6),
-                    "diff": 1.0,
-                }
-            continue
-        for s in symbols:
-            a = float((wf or {}).get(s, 0.0))
-            b = float((wc or {}).get(s, 0.0))
-            if a > 1e-9 or b > 1e-9:
-                any_nonzero_weight = True
-            diff = abs(a - b)
-            if diff > max_diff:
-                max_diff = diff
-            if diff > 1e-12 and first_diff is None:
-                first_diff = {
-                    "date": cut_dates[t],
-                    "symbol": s,
-                    "full_weight": round(a, 6),
-                    "cut_weight": round(b, 6),
-                    "diff": round(diff, 6),
-                }
+    # 2) 校验每日输出指令（兼容 weights 与 orders 两种模式）
+    eff_full_actions: list[dict[str, Any] | None]
+    if full_actions is not None:
+        eff_full_actions = full_actions
+    else:
+        eff_full_actions = [
+            ({"kind": "weights", "weights": w} if w is not None else None)
+            for w in (full_weights or [])
+        ]
 
-    if first_diff is None and (not any_nonzero_weight) and (not any_ind_checked):
+    for t in range(len(cut_dates)):
+        af = eff_full_actions[t] if t < len(eff_full_actions) else None
+        ac = cut_actions[t] if t < len(cut_actions) else None
+        if af is not None:
+            if af.get("kind") == "orders" and af.get("orders"):
+                any_nonzero_action = True
+            elif af.get("kind") == "weights" and any(float(v) > 1e-9 for v in (af.get("weights") or {}).values()):
+                any_nonzero_action = True
+        if ac is not None:
+            if ac.get("kind") == "orders" and ac.get("orders"):
+                any_nonzero_action = True
+            elif ac.get("kind") == "weights" and any(float(v) > 1e-9 for v in (ac.get("weights") or {}).values()):
+                any_nonzero_action = True
+        same, d_val = _actions_equal(af, ac)
+        if d_val > max_diff:
+            max_diff = d_val
+        if not same and first_diff is None:
+            first_diff = {
+                "date": cut_dates[t],
+                "symbol": symbols[0],
+                "full_weight": round(sum((af or {}).get("weights", {}).values()), 6) if (af and af.get("kind") == "weights") else (len((af or {}).get("orders", [])) if af else 0.0),
+                "cut_weight": round(sum((ac or {}).get("weights", {}).values()), 6) if (ac and ac.get("kind") == "weights") else (len((ac or {}).get("orders", [])) if ac else 0.0),
+                "diff": round(d_val, 6),
+            }
+
+    if first_diff is None and (not any_nonzero_action) and (not any_ind_checked):
         return {
             "checked": False,
             "passed": False,
@@ -894,7 +1252,7 @@ def run_causality_check(
         "max_diff": round(max_diff, 12),
         "first_diff": first_diff,
         "reason": (
-            f"零未来函数体检通过（截断 {cut_date} 前 {len(cut_dates)} 个交易日目标权重与指标完全一致）"
+            f"零未来函数体检通过（截断 {cut_date} 前 {len(cut_dates)} 个交易日指令、成交与指标完全一致）"
             if passed
             else f"检测到未来函数泄露：首次偏移发生于 {first_diff['date']} {first_diff['symbol']}（全量 {first_diff['full_weight']} vs 截断 {first_diff['cut_weight']}）"
         ),
@@ -930,9 +1288,37 @@ def run_python_strategy(
             strategies_root=strategies_root,
         )
         ast_info = validate_python_script_ast(code)
-        request = apply_script_config_defaults(request, ast_info.get("declared_config") or {})
+        cfg_errors = ast_info.get("declared_config_errors") or []
+        if cfg_errors:
+            err_desc = "；".join(f"{e['field']}: {e['message']}" for e in cfg_errors[:4])
+            return {
+                "available": False,
+                "reason": f"脚本 CONFIG 声明存在无效配置，已阻止运行：{err_desc}",
+                "config_errors": cfg_errors,
+            }
+        request, effective_config, config_sources = resolve_script_config_with_sources(
+            request, ast_info.get("declared_config") or {}
+        )
+        if request.custom_fee is not None:
+            cleaned_cf, cf_errs = validate_custom_fee(request.custom_fee)
+            if cf_errs:
+                err_desc = "；".join(f"{e['field']}: {e['message']}" for e in cf_errs[:4])
+                return {"available": False, "reason": f"自定义费率参数无效：{err_desc}", "config_errors": cf_errs}
+            request = request.model_copy(update={"custom_fee": cleaned_cf or None})
+            effective_config["custom_fee"] = request.custom_fee
     except (ScriptSecurityError, FileNotFoundError) as exc:
         return {"available": False, "reason": str(exc)}
+
+    if request.session_mode == "extended_24h":
+        return {
+            "available": False,
+            "reason": (
+                "当前免费免代理公开数据源（东方财富/腾讯）仅提供常规盘前复权日线，缺少历史 23h/盘前/盘后/夜盘分时 K 线；"
+                "系统严禁用日线或实时快照伪造盘外成交，请保持 regular_daily 常规盘日线模式。"
+            ),
+            "effective_config": effective_config,
+            "config_sources": config_sources,
+        }
 
     bm_frames = benchmark_frames or {}
     names = names_by_symbol or {}
@@ -1001,7 +1387,34 @@ def run_python_strategy(
     if eval_end_idx - eval_start_idx < 10:
         return {"available": False, "reason": "指定起止区间内可用交易日不足 10 天"}
 
-    _emit(68, "沙箱执行", f"隔离进程执行策略脚本（{len(active_syms)} 只标的 · {len(all_dates)} 天）")
+    eval_dates = all_dates[eval_start_idx : eval_end_idx + 1]
+    exec_cfg = ExecutionConfig(
+        initial_capital=request.initial_capital,
+        fee_model=request.fee_model,
+        cost_bps=request.cost_bps,
+        share_rounding=request.share_rounding,
+        slippage_mode=request.slippage_mode,
+        slippage_bps=request.slippage_bps,
+        use_dtb3_rf=request.use_dtb3_rf,
+        cash_interest=request.cash_interest,
+        qty_step=request.qty_step,
+        custom_commission_bps=request.custom_commission_bps,
+        custom_min_fee=request.custom_min_fee,
+        custom_sell_stamp_bps=request.custom_sell_stamp_bps,
+        custom_per_share_fee=request.custom_per_share_fee,
+        custom_fee=request.custom_fee if request.fee_model == "custom" else None,
+    )
+    rf_all_map = (
+        dtb3_daily_rate_map(fred_bundle, all_dates)
+        if (request.use_dtb3_rf or request.cash_interest)
+        else {}
+    )
+    rf_all_list = [float(rf_all_map.get(d, 0.0)) for d in all_dates] if rf_all_map else None
+    amihud_all_map, adv20_all_map = _build_amihud_adv_maps(all_dates, active_syms, prepared_map)
+    amihud_lists = _array_map_to_lists(amihud_all_map)
+    adv20_lists = _array_map_to_lists(adv20_all_map)
+
+    _emit(68, "沙箱执行", f"隔离进程逐日撮合并执行策略脚本（{len(active_syms)} 只标的 · {len(eval_dates)} 天）")
     worker_payload = {
         "code": code,
         "dates": all_dates,
@@ -1009,6 +1422,12 @@ def run_python_strategy(
         "frames": _serialize_prepared_for_worker(prepared_map, active_syms),
         "macro_by_date": macro_by_date,
         "eval_start_idx": eval_start_idx,
+        "eval_end_idx": eval_end_idx,
+        "exec_cfg": _exec_cfg_to_dict(exec_cfg),
+        "amihud_by_sym": amihud_lists,
+        "adv20_by_sym": adv20_lists,
+        "rf_daily_list": rf_all_list,
+        "lot_sizes": lot_sizes,
         "return_indicator_digest": bool(request.check_causality),
     }
     w_res = _invoke_worker_subprocess(worker_payload, timeout_seconds=timeout_seconds)
@@ -1017,32 +1436,35 @@ def run_python_strategy(
             "available": False,
             "reason": w_res.get("error", "策略脚本执行失败"),
             "traceback": w_res.get("traceback", ""),
+            "effective_config": effective_config,
+            "config_sources": config_sources,
         }
 
-    full_weights: list[dict[str, float] | None] = w_res["weights_by_day"]
-    full_reasons: list[dict[str, str]] = w_res.get("reasons_by_day") or [{} for _ in all_dates]
     plot_series: dict[str, list[list[Any]]] = w_res.get("plot_series") or {}
+    sim = _hydrate_sim_arrays(w_res["sim"])
 
     causality_res: dict[str, Any] = {"checked": False, "passed": True, "reason": "未开启自动因果体检"}
     if request.check_causality:
         _emit(80, "因果体检", "执行未来函数截断与扰动一致性校验")
+        reuse_full = eval_start_idx == 0 and eval_end_idx == len(all_dates) - 1
         causality_res = run_causality_check(
             code,
             all_dates,
             active_syms,
             prepared_map,
             macro_by_date,
-            full_weights=full_weights,
-            full_indicator_digest=w_res.get("indicator_digest") or {},
+            full_actions=w_res.get("actions_by_day") if reuse_full else None,
+            full_indicator_digest=(w_res.get("indicator_digest") or {}) if reuse_full else None,
+            exec_cfg=exec_cfg,
+            amihud_by_sym=amihud_lists,
+            adv20_by_sym=adv20_lists,
+            rf_daily_list=rf_all_list,
+            lot_sizes=lot_sizes,
             warmup_bars=int(w_res.get("warmup_bars") or 0),
             timeout_seconds=timeout_seconds,
         )
 
-    # 切出评价区间并送入通用严格因果撮合引擎
-    eval_dates = all_dates[eval_start_idx : eval_end_idx + 1]
-    _emit(91, "资金撮合", f"模拟资金仓位、费率与绩效统计（{len(eval_dates)} 个交易日）")
-    eval_weights = full_weights[eval_start_idx : eval_end_idx + 1]
-    eval_reasons = full_reasons[eval_start_idx : eval_end_idx + 1]
+    _emit(91, "资金撮合", f"汇总资金、费率、批次记录与绩效统计（{len(eval_dates)} 个交易日）")
     n_eval = len(eval_dates)
     d_idx = {d: i for i, d in enumerate(eval_dates)}
 
@@ -1066,20 +1488,6 @@ def run_python_strategy(
         close_map[sym] = c_arr
         valid_map[sym] = v_arr
 
-    exec_cfg = ExecutionConfig(
-        initial_capital=request.initial_capital,
-        fee_model=request.fee_model,
-        cost_bps=request.cost_bps,
-        share_rounding=request.share_rounding,
-        slippage_mode=request.slippage_mode,
-        slippage_bps=request.slippage_bps,
-        use_dtb3_rf=request.use_dtb3_rf,
-        cash_interest=request.cash_interest,
-        custom_commission_bps=request.custom_commission_bps,
-        custom_min_fee=request.custom_min_fee,
-        custom_sell_stamp_bps=request.custom_sell_stamp_bps,
-        custom_per_share_fee=request.custom_per_share_fee,
-    )
     rf_daily_map = (
         dtb3_daily_rate_map(fred_bundle, eval_dates)
         if (request.use_dtb3_rf or request.cash_interest)
@@ -1088,20 +1496,6 @@ def run_python_strategy(
     rf_arr = np.array([float(rf_daily_map.get(d, 0.0)) for d in eval_dates], dtype=float)
     amihud_map, adv20_map = _build_amihud_adv_maps(eval_dates, active_syms, prepared_map)
 
-    sim = simulate_target_weights(
-        eval_dates,
-        active_syms,
-        open_map,
-        close_map,
-        valid_map,
-        eval_weights,
-        exec_cfg,
-        reasons_by_day=eval_reasons,
-        amihud_map=amihud_map,
-        adv20_map=adv20_map,
-        rf_daily_series=rf_arr if (request.use_dtb3_rf or request.cash_interest) else None,
-        lot_sizes=lot_sizes,
-    )
     port = _convert_sim_to_port(sim, active_syms)
     if not port.get("available"):
         return {"available": False, "reason": port.get("reason", "撮合失败")}
@@ -1203,6 +1597,9 @@ def run_python_strategy(
     if cap_sum.get("unfilled_lot_events", 0) > 0:
         data_notes.append(f"受当前资金量与整股/整手约束，有 {cap_sum['unfilled_lot_events']} 次小额目标不足 1 股/1 手未能成交。")
 
+    if cap_sum.get("currency_note"):
+        data_notes.append(str(cap_sum["currency_note"]))
+
     return {
         "available": True,
         "version": BACKTEST_VERSION,
@@ -1213,6 +1610,8 @@ def run_python_strategy(
         "script_file": script_label,
         "script_hash": code_hash,
         "hypothesis": request.hypothesis,
+        "effective_config": effective_config,
+        "config_sources": config_sources,
         "causality_check": causality_res,
         "benchmark": request.benchmark,
         "benchmark_label": bench_label,
@@ -1265,6 +1664,8 @@ def run_python_strategy(
         "robustness": None,
         "trades": port["trades"][-120:],
         "fill_trades": port["fill_trades"][-160:],
+        "tranches": (sim.get("tranches") or [])[-200:],
+        "unfilled_orders": (sim.get("unfilled_orders") or [])[-120:],
         "open_positions": port["open_positions"],
         "replay": None,
         "weights_history": wh_sampled,
@@ -1287,14 +1688,21 @@ def run_python_horizon_matrix(
     names_by_symbol: dict[str, str] | None = None,
     horizon_months: int = 12,
     window_mode: str = "rolling",
-    cost_bps: float = 10.0,
-    initial_capital: float = 100_000.0,
-    fee_model: str = "fixed_bps",
-    share_rounding: str = "fractional",
-    slippage_mode: str = "none",
-    slippage_bps: float = 0.0,
-    use_dtb3_rf: bool = False,
-    cash_interest: bool = False,
+    cost_bps: float | None = None,
+    initial_capital: float | None = None,
+    fee_model: str | None = None,
+    share_rounding: str | None = None,
+    slippage_mode: str | None = None,
+    slippage_bps: float | None = None,
+    use_dtb3_rf: bool | None = None,
+    cash_interest: bool | None = None,
+    qty_step: float | None = None,
+    custom_commission_bps: float | None = None,
+    custom_min_fee: float | None = None,
+    custom_sell_stamp_bps: float | None = None,
+    custom_per_share_fee: float | None = None,
+    custom_fee: dict[str, float] | None = None,
+    session_mode: str | None = None,
     start_date: str | None = None,
     end_date: str | None = None,
     min_warmup_bars: int = 252,
@@ -1302,7 +1710,7 @@ def run_python_horizon_matrix(
     strategies_root: Path | None = None,
     timeout_seconds: float = 45.0,
 ) -> dict[str, Any]:
-    """为自由 Python 策略脚本运行多起点、多时间尺度稳健性矩阵（每格从 100% 现金独立起算）。"""
+    """为自由 Python 策略脚本运行多起点、多时间尺度稳健性矩阵（每格从 100% 现金与独立成交账本起算）。"""
     import calendar as pycal
     from datetime import date as dt_date
 
@@ -1313,8 +1721,45 @@ def run_python_horizon_matrix(
             base_dir, script_file=script_file, script_code=script_code, strategies_root=strategies_root
         )
         ast_info = validate_python_script_ast(code)
+        cfg_errors = ast_info.get("declared_config_errors") or []
+        if cfg_errors:
+            err_desc = "；".join(f"{e['field']}: {e['message']}" for e in cfg_errors[:4])
+            return {"available": False, "reason": f"脚本 CONFIG 声明存在无效配置：{err_desc}", "config_errors": cfg_errors}
     except (ScriptSecurityError, FileNotFoundError) as exc:
         return {"available": False, "reason": str(exc)}
+
+    # 统一走与单次回测完全相同的「覆盖 > 脚本 > 默认」配置合并逻辑
+    override_kwargs: dict[str, Any] = {"script_file": script_file, "script_code": script_code}
+    for k, v in (
+        ("initial_capital", initial_capital),
+        ("fee_model", fee_model),
+        ("cost_bps", cost_bps),
+        ("share_rounding", share_rounding),
+        ("slippage_mode", slippage_mode),
+        ("slippage_bps", slippage_bps),
+        ("use_dtb3_rf", use_dtb3_rf),
+        ("cash_interest", cash_interest),
+        ("qty_step", qty_step),
+        ("custom_commission_bps", custom_commission_bps),
+        ("custom_min_fee", custom_min_fee),
+        ("custom_sell_stamp_bps", custom_sell_stamp_bps),
+        ("custom_per_share_fee", custom_per_share_fee),
+        ("custom_fee", custom_fee),
+        ("session_mode", session_mode),
+    ):
+        if v is not None:
+            override_kwargs[k] = v
+    probe_req = PythonStrategyRunRequest(**override_kwargs)
+    merged_req, effective_config, config_sources = resolve_script_config_with_sources(
+        probe_req, ast_info.get("declared_config") or {}
+    )
+    if merged_req.session_mode == "extended_24h":
+        return {
+            "available": False,
+            "reason": "当前公开免费源缺少 23h/盘外分时历史 K 线，不支持跨时段多起点回测，请使用 regular_daily。",
+            "effective_config": effective_config,
+            "config_sources": config_sources,
+        }
 
     bm_frames = benchmark_frames or {}
     raw_syms = [normalize_symbol(s) for s in (symbols or ast_info["declared_universe"])]
@@ -1350,12 +1795,6 @@ def run_python_horizon_matrix(
         }
         for _, row in m_df.iterrows()
     }
-    causality = run_causality_check(
-        code, all_dates, active_syms, prepared_map, macro_by_date,
-        timeout_seconds=timeout_seconds,
-    )
-    if not causality.get("passed", False):
-        return {"available": False, "reason": causality.get("reason", "未来函数体检未通过"), "causality_check": causality}
 
     n_all = len(all_dates)
     d_idx = {d: i for i, d in enumerate(all_dates)}
@@ -1380,21 +1819,55 @@ def run_python_horizon_matrix(
         valid_map[sym] = v_arr
 
     amihud_map, adv20_map = _build_amihud_adv_maps(all_dates, active_syms, prepared_map)
-    rf_daily_map = dtb3_daily_rate_map(fred_bundle, all_dates) if (use_dtb3_rf or cash_interest) else {}
+    amihud_lists = _array_map_to_lists(amihud_map)
+    adv20_lists = _array_map_to_lists(adv20_map)
+    rf_daily_map = (
+        dtb3_daily_rate_map(fred_bundle, all_dates)
+        if (merged_req.use_dtb3_rf or merged_req.cash_interest)
+        else {}
+    )
     rf_all = np.array([float(rf_daily_map.get(d, 0.0)) for d in all_dates], dtype=float)
+    rf_all_list = [float(x) for x in rf_all.tolist()] if rf_daily_map else None
 
     exec_cfg = ExecutionConfig(
-        initial_capital=initial_capital,
-        fee_model=fee_model,
-        cost_bps=cost_bps,
-        share_rounding=share_rounding,
-        slippage_mode=slippage_mode,
-        slippage_bps=slippage_bps,
-        use_dtb3_rf=use_dtb3_rf,
-        cash_interest=cash_interest,
+        initial_capital=merged_req.initial_capital,
+        fee_model=merged_req.fee_model,
+        cost_bps=merged_req.cost_bps,
+        share_rounding=merged_req.share_rounding,
+        slippage_mode=merged_req.slippage_mode,
+        slippage_bps=merged_req.slippage_bps,
+        use_dtb3_rf=merged_req.use_dtb3_rf,
+        cash_interest=merged_req.cash_interest,
+        qty_step=merged_req.qty_step,
+        custom_commission_bps=merged_req.custom_commission_bps,
+        custom_min_fee=merged_req.custom_min_fee,
+        custom_sell_stamp_bps=merged_req.custom_sell_stamp_bps,
+        custom_per_share_fee=merged_req.custom_per_share_fee,
+        custom_fee=merged_req.custom_fee if merged_req.fee_model == "custom" else None,
     )
 
-    # 切分起点月份列表（修正 m_add - 1 严格对齐自然月数，消除 13 个月 Off-by-One）
+    causality = run_causality_check(
+        code,
+        all_dates,
+        active_syms,
+        prepared_map,
+        macro_by_date,
+        exec_cfg=exec_cfg,
+        amihud_by_sym=amihud_lists,
+        adv20_by_sym=adv20_lists,
+        rf_daily_list=rf_all_list,
+        lot_sizes=lot_sizes,
+        timeout_seconds=timeout_seconds,
+    )
+    if not causality.get("passed", False):
+        return {
+            "available": False,
+            "reason": causality.get("reason", "未来函数体检未通过"),
+            "causality_check": causality,
+            "effective_config": effective_config,
+            "config_sources": config_sources,
+        }
+
     eff_start = start_date or all_dates[min(min_warmup_bars, n_all - 1)]
     eff_end = end_date or all_dates[-1]
     months_present = sorted({d[:7] for d in all_dates if eff_start <= d <= eff_end})
@@ -1412,7 +1885,6 @@ def run_python_horizon_matrix(
     step_m = 1 if window_mode == "rolling" or horizon_months == 0 else max(1, horizon_months)
     selected_months = months_present[:1] if horizon_months == 0 else months_present[::step_m]
 
-    # 先收集全部有效窗口，在单次隔离子进程内对每格独立重置 state={} 与 prev_weights={} 批量运行
     window_specs: list[tuple[str, int, int, bool]] = []
     for ym in selected_months:
         win_start_idx = next((i for i, d in enumerate(all_dates) if d[:7] >= ym), None)
@@ -1432,7 +1904,7 @@ def run_python_horizon_matrix(
         window_specs.append((ym, win_start_idx, win_end_idx, win_start_idx >= min_warmup_bars))
 
     valid_win_pairs = [[ws, we] for _, ws, we, ok in window_specs if ok]
-    win_weights_batch: list[list[dict[str, float] | None]] = []
+    win_sims_batch: list[dict[str, Any]] = []
     if valid_win_pairs:
         bw_res = _invoke_worker_subprocess(
             {
@@ -1442,12 +1914,17 @@ def run_python_horizon_matrix(
                 "frames": _serialize_prepared_for_worker(prepared_map, active_syms),
                 "macro_by_date": macro_by_date,
                 "windows": valid_win_pairs,
+                "exec_cfg": _exec_cfg_to_dict(exec_cfg),
+                "amihud_by_sym": amihud_lists,
+                "adv20_by_sym": adv20_lists,
+                "rf_daily_list": rf_all_list,
+                "lot_sizes": lot_sizes,
             },
             timeout_seconds=timeout_seconds,
         )
         if not bw_res.get("ok"):
             return {"available": False, "reason": bw_res.get("error", "多起点窗口批量执行失败")}
-        win_weights_batch = bw_res["window_weights"]
+        win_sims_batch = bw_res["window_sims"]
 
     cells: list[dict[str, Any]] = []
     start_months: list[str] = []
@@ -1480,7 +1957,7 @@ def run_python_horizon_matrix(
             )
             continue
 
-        win_w_list = win_weights_batch[batch_ptr]
+        sim_s = _hydrate_sim_arrays(win_sims_batch[batch_ptr])
         batch_ptr += 1
         sl = slice(win_start_idx, win_end_idx + 1)
         w_dates = all_dates[sl]
@@ -1489,12 +1966,8 @@ def run_python_horizon_matrix(
         w_valid = {s: valid_map[s][sl] for s in active_syms}
         w_ami = {s: amihud_map[s][sl] for s in active_syms}
         w_adv = {s: adv20_map[s][sl] for s in active_syms}
-        w_rf = rf_all[sl] if (use_dtb3_rf or cash_interest) else None
+        w_rf = rf_all[sl] if (merged_req.use_dtb3_rf or merged_req.cash_interest) else None
 
-        sim_s = simulate_target_weights(
-            w_dates, active_syms, w_open, w_close, w_valid, win_w_list, exec_cfg,
-            amihud_map=w_ami, adv20_map=w_adv, rf_daily_series=w_rf, lot_sizes=lot_sizes,
-        )
         bh_w: list[dict[str, float] | None] = [{s: eq_w for s in active_syms}] + [None] * (len(w_dates) - 1)
         sim_b = simulate_target_weights(
             w_dates, active_syms, w_open, w_close, w_valid, bh_w, exec_cfg,
@@ -1558,12 +2031,14 @@ def run_python_horizon_matrix(
         "strategy_name": f"Python 策略（{script_label}）",
         "script_file": script_label,
         "script_hash": code_hash,
+        "effective_config": effective_config,
+        "config_sources": config_sources,
         "causality_check": causality,
         "strategy_params": {},
         "overlays_enabled": [],
         "horizon_months": horizon_months,
         "window_mode": window_mode,
-        "cost_bps": cost_bps,
+        "cost_bps": merged_req.cost_bps,
         "min_warmup_bars": min_warmup_bars,
         "start_months": start_months,
         "rows": [row_obj],

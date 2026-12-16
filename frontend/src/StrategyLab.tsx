@@ -27,6 +27,7 @@ import {
   X,
 } from "lucide-react";
 import { BacktestChart } from "./BacktestChart";
+import { BufferedNumberInput, NumericFieldRegistry } from "./BufferedNumberInput";
 import FactorAuditView from "./FactorAuditView";
 import { HorizonMatrixView } from "./HorizonMatrixView";
 import { SignalReplayChart } from "./SignalReplayChart";
@@ -360,11 +361,12 @@ export function StrategyLab({
   const [rebalance, setRebalance] = useState<RebalanceFreq>("none");
   const [benchmark, setBenchmark] = useState<BenchmarkId>("SPY.US");
   const [costBps, setCostBps] = useState<number>(10);
-  const [initialCapital, setInitialCapital] = useState<number>(100000);
-  const [feeModel, setFeeModel] = useState<FeeModelId>("fixed_bps");
-  const [shareRounding, setShareRounding] = useState<ShareRoundingMode>("fractional");
+  const [initialCapital, setInitialCapital] = useState<number>(5000);
+  const [feeModel, setFeeModel] = useState<FeeModelId>("longbridge");
+  const [shareRounding, setShareRounding] = useState<ShareRoundingMode>("lot");
   const [slippageMode, setSlippageMode] = useState<SlippageMode>("none");
   const [slippageBps, setSlippageBps] = useState<number>(0);
+  const numRegistryRef = useRef<NumericFieldRegistry>(new NumericFieldRegistry());
   const [useDtb3Rf, setUseDtb3Rf] = useState<boolean>(false);
   const [cashInterest, setCashInterest] = useState<boolean>(false);
   const [overlays, setOverlays] = useState<BacktestOverlayOptions>(DEFAULT_OVERLAYS);
@@ -706,7 +708,23 @@ export function StrategyLab({
 
   const executeBacktest = useCallback(
     async (customPayload?: BacktestRequestPayload, sigOverride?: string) => {
-      const payload = customPayload ?? buildPayload();
+      let payload: BacktestRequestPayload;
+      if (customPayload) {
+        payload = customPayload;
+      } else {
+        const commitRes = numRegistryRef.current.commitAll();
+        if (!commitRes.ok) {
+          setError(commitRes.firstError || "请先修正无效的数值输入");
+          return;
+        }
+        const basePayload = buildPayload();
+        payload = {
+          ...basePayload,
+          ...(commitRes.values.initial_capital != null ? { initial_capital: commitRes.values.initial_capital } : {}),
+          ...(commitRes.values.cost_bps != null ? { cost_bps: commitRes.values.cost_bps } : {}),
+          ...(commitRes.values.slippage_bps != null ? { slippage_bps: commitRes.values.slippage_bps } : {}),
+        };
+      }
       if (!payload.items.length) {
         setError("请至少选择 1 只标的后再运行回测");
         return;
@@ -1925,14 +1943,16 @@ export function StrategyLab({
                   <div className="bt-item-controls">
                     {weightMode === "custom" && items.length > 1 && (
                       <label className="bt-weight-input" aria-label={`${it.symbol} 权重百分比`}>
-                        <input
-                          type="number"
-                          min={5}
-                          max={100}
-                          step={5}
+                        <BufferedNumberInput
+                          fieldId={`weight_${it.symbol}`}
+                          registry={numRegistryRef.current}
                           value={Math.round(it.weight * 100)}
-                          onChange={(e) => {
-                            const v = Math.max(0.01, Math.min(1, Number(e.target.value) / 100));
+                          min={1}
+                          max={100}
+                          precision={1}
+                          ariaLabel={`${it.symbol} 权重百分比`}
+                          onCommit={(val) => {
+                            const v = Math.max(0.01, Math.min(1, val / 100));
                             setItems((prev) =>
                               prev.map((row, i) => (i === idx ? { ...row, weight: v } : row)),
                             );
@@ -2168,16 +2188,16 @@ export function StrategyLab({
                   </select>
                 </label>
                 <label className="bt-field">
-                  <span>初始资金量</span>
-                  <input
-                    type="number"
-                    min={1000}
-                    max={100000000}
-                    step={10000}
+                  <span>初始资金量 (USD)</span>
+                  <BufferedNumberInput
+                    fieldId="initial_capital"
+                    registry={numRegistryRef.current}
                     value={initialCapital}
-                    onChange={(e) =>
-                      setInitialCapital(Math.max(100, Math.min(100000000, Number(e.target.value) || 100000)))
-                    }
+                    min={100}
+                    max={100000000}
+                    precision={2}
+                    ariaLabel="初始资金量"
+                    onCommit={setInitialCapital}
                   />
                 </label>
                 <label className="bt-field">
@@ -2186,23 +2206,27 @@ export function StrategyLab({
                     value={feeModel}
                     onChange={(e) => setFeeModel(e.target.value as FeeModelId)}
                   >
+                    <option value="longbridge">长桥香港官方标准费率（默认）</option>
+                    <option value="longbridge_promo">长桥香港免佣档（0佣金+平台费+规费）</option>
                     <option value="fixed_bps">固定单边 bps</option>
-                    <option value="us_tiered">美股阶梯费率（最低$1.99）</option>
-                    <option value="hk_tiered">港股阶梯（含0.1%印花税）</option>
-                    <option value="cn_a_share">A股真实费率（最低¥5）</option>
-                    <option value="auto">按标的市场自动匹配</option>
+                    <option value="us_tiered">美股通用阶梯（旧版）</option>
+                    <option value="hk_tiered">港股通用阶梯（旧版）</option>
+                    <option value="cn_a_share">A股通用费率（最低¥5）</option>
+                    <option value="auto">通用按标的市场自动匹配</option>
                   </select>
                 </label>
                 <label className="bt-field">
                   <span>单边费率（bps）</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={100}
-                    step={2}
+                  <BufferedNumberInput
+                    fieldId="cost_bps"
+                    registry={numRegistryRef.current}
                     disabled={feeModel !== "fixed_bps"}
                     value={costBps}
-                    onChange={(e) => setCostBps(Math.max(0, Math.min(100, Number(e.target.value))))}
+                    min={0}
+                    max={100}
+                    precision={2}
+                    ariaLabel="单边费率 bps"
+                    onCommit={setCostBps}
                   />
                 </label>
                 <label className="bt-field">
@@ -2211,9 +2235,9 @@ export function StrategyLab({
                     value={shareRounding}
                     onChange={(e) => setShareRounding(e.target.value as ShareRoundingMode)}
                   >
-                    <option value="fractional">碎股连续（比例净值）</option>
-                    <option value="whole">整股向下取整</option>
-                    <option value="lot">市场整手（美1/港整手/A100）</option>
+                    <option value="lot">整股 / 市场整手（默认 · 不买碎股）</option>
+                    <option value="whole">全市场按整股（1股）</option>
+                    <option value="fractional">碎股连续（仅显式启用）</option>
                   </select>
                 </label>
                 <label className="bt-field">
@@ -2231,13 +2255,15 @@ export function StrategyLab({
               {slippageMode === "fixed_bps" && (
                 <label className="bt-field">
                   <span>固定滑点（bps）</span>
-                  <input
-                    type="number"
+                  <BufferedNumberInput
+                    fieldId="slippage_bps"
+                    registry={numRegistryRef.current}
+                    value={slippageBps}
                     min={0}
                     max={50}
-                    step={1}
-                    value={slippageBps}
-                    onChange={(e) => setSlippageBps(Math.max(0, Math.min(50, Number(e.target.value))))}
+                    precision={2}
+                    ariaLabel="固定滑点 bps"
+                    onCommit={setSlippageBps}
                   />
                 </label>
               )}

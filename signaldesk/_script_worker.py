@@ -2,10 +2,11 @@
 
 纵深防御说明：
 1. 环境变量经 `strategy_worker_environment()` 彻底剥离所有 API Key、AppData 与用户目录；
-2. 提前打开输出文件句柄后，在 `exec()` 前安装不可撤销的 CPython `sys.addaudithook`，
+2. 提前打开输出文件句柄并导入内部 `PortfolioLedger` 后，在 `exec()` 前安装不可撤销的 CPython `sys.addaudithook`，
    硬拦截 `subprocess.*`、`socket.*`、`ctypes.*`、`os.system`/`os.posix_spawn` 与一切写文件/非运行库读文件操作；
 3. `BarContext` 通过闭包私有化行情与指标表，实例属性不暴露未截断全历史 DataFrame；
-4. 支持 `on_bar(ctx)` 返回 `None` 表示「维持当前股数自然漂移不触发再平衡」，以及多起点独立窗口批量运行。
+4. 逐日执行 T 日开盘模拟撮合 → T 日收盘向 `on_bar(ctx)` 反馈真实模拟持仓、现金、均价、成交与未成交原因，
+   兼容旧目标权重返回、`None` 自然持有与阶段 7.2 显式单标的分批建仓/退出指令（`orders`）。
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from signaldesk.execution import ExecutionConfig, PortfolioLedger
+
 ALLOWED_ROOT_MODULES: frozenset[str] = frozenset(
     {
         "math",
@@ -35,6 +38,7 @@ ALLOWED_ROOT_MODULES: frozenset[str] = frozenset(
         "itertools",
         "functools",
         "datetime",
+        "decimal",
     }
 )
 
@@ -130,7 +134,6 @@ def _install_audit_hook() -> None:
         if event in _BLOCKED_AUDIT_EVENTS or any(event.startswith(px) for px in _BLOCKED_AUDIT_PREFIXES):
             raise PermissionError(f"安全沙箱拒绝底层系统操作：{event}")
         if event == "open":
-            # 严禁任何写模式 open，仅放行只读加载 Python 运行库/包文件（如 import ta / pandas）
             path_arg = args[0] if len(args) > 0 else None
             mode_arg = str(args[1]) if len(args) > 1 and args[1] is not None else "r"
             flags_arg = args[2] if len(args) > 2 else 0
@@ -181,6 +184,7 @@ def _make_bar_context(
     macro_row: dict[str, Any],
     prev_weights: dict[str, float],
     state: dict[str, Any],
+    portfolio: dict[str, Any],
 ):
     """通过闭包彻底隔离底层全历史 frames 与 custom_indicators，实例属性绝不暴露未截断对象。"""
 
@@ -209,8 +213,25 @@ def _make_bar_context(
         except (TypeError, ValueError):
             return None
 
+    positions_copy = {k: dict(v) for k, v in (portfolio.get("positions") or {}).items()}
+    fills_copy = [dict(x) for x in (portfolio.get("last_fills") or [])]
+    unfilled_copy = [dict(x) for x in (portfolio.get("unfilled_orders") or [])]
+    tranches_all = [dict(x) for x in (portfolio.get("tranches") or [])]
+
     class BarContext:
-        __slots__ = ("index", "date", "symbols", "macro", "prev_weights", "state")
+        __slots__ = (
+            "index",
+            "date",
+            "symbols",
+            "macro",
+            "prev_weights",
+            "state",
+            "cash",
+            "equity",
+            "positions",
+            "last_fills",
+            "unfilled_orders",
+        )
 
         def __init__(self) -> None:
             self.index = index
@@ -219,10 +240,49 @@ def _make_bar_context(
             self.macro = dict(macro_row)
             self.prev_weights = dict(prev_weights)
             self.state = state
+            self.cash = float(portfolio.get("cash", 0.0))
+            self.equity = float(portfolio.get("equity", 0.0))
+            self.positions = positions_copy
+            self.last_fills = fills_copy
+            self.unfilled_orders = unfilled_copy
 
         @property
         def available_symbols(self) -> list[str]:
             return [s for s in self.symbols if valid_pos[s][index] >= 0]
+
+        def position(self, symbol: str) -> dict[str, Any]:
+            rec = positions_copy.get(symbol)
+            if rec is not None:
+                return dict(rec)
+            return {
+                "symbol": symbol,
+                "shares": 0.0,
+                "avg_cost": 0.0,
+                "last_price": 0.0,
+                "market_value": 0.0,
+                "weight": 0.0,
+                "unrealized_pnl": 0.0,
+                "unrealized_pnl_pct": 0.0,
+                "filled_buy_tranches": 0,
+                "filled_sell_tranches": 0,
+            }
+
+        def shares(self, symbol: str) -> float:
+            rec = positions_copy.get(symbol)
+            return float(rec["shares"]) if rec else 0.0
+
+        def avg_cost(self, symbol: str) -> float:
+            rec = positions_copy.get(symbol)
+            return float(rec["avg_cost"]) if rec else 0.0
+
+        def actual_weight(self, symbol: str) -> float:
+            rec = positions_copy.get(symbol)
+            return float(rec["weight"]) if rec else 0.0
+
+        def tranches(self, symbol: str | None = None) -> list[dict[str, Any]]:
+            if symbol is None:
+                return [dict(x) for x in tranches_all]
+            return [dict(x) for x in tranches_all if x.get("symbol") == symbol]
 
         def close(self, symbol: str) -> float | None:
             return _val(symbol, "close")
@@ -296,6 +356,42 @@ def _make_bar_context(
     return BarContext()
 
 
+def _sanitize_order_item(raw: Any, symbols: list[str], d_str: str) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"on_bar(ctx) 在 {d_str} 返回的 orders 项必须为字典")
+    sym = str(raw.get("symbol") or "").strip().upper()
+    if sym not in symbols and f"{sym}.US" in symbols:
+        sym = f"{sym}.US"
+    side = str(raw.get("side") or "").strip().upper()
+    if side not in {"BUY", "SELL"}:
+        raise ValueError(f"on_bar(ctx) 在 {d_str} 返回了不支持的买卖方向：{raw.get('side')}")
+    out: dict[str, Any] = {
+        "symbol": sym,
+        "side": side,
+    }
+    for num_key in ("amount", "shares", "equity_pct", "cash_pct", "position_pct", "max_fill_ratio"):
+        if num_key in raw and raw[num_key] is not None:
+            fv = float(raw[num_key])
+            if not math.isfinite(fv) or fv < 0.0:
+                raise ValueError(f"on_bar(ctx) 在 {d_str} 订单字段 {num_key} 必须为非负有限数")
+            out[num_key] = fv
+    if raw.get("tranche_id") is not None:
+        out["tranche_id"] = str(raw["tranche_id"]).strip()[:48]
+    if raw.get("reason") is not None:
+        out["reason"] = str(raw["reason"]).strip()[:120]
+    elif raw.get("trigger") is not None:
+        out["reason"] = str(raw["trigger"]).strip()[:120]
+    return out
+
+
+def _serialize_sim_result(sim: dict[str, Any]) -> dict[str, Any]:
+    out = dict(sim)
+    for arr_key in ("nav", "capital_curve", "exposure"):
+        if arr_key in out and isinstance(out[arr_key], np.ndarray):
+            out[arr_key] = [round(float(x), 8) for x in out[arr_key].tolist()]
+    return out
+
+
 def _run_bar_loop(
     *,
     on_bar,
@@ -309,7 +405,16 @@ def _run_bar_loop(
     start_idx: int,
     end_idx: int,
     eval_start_idx: int,
-) -> tuple[list[dict[str, float] | None], list[dict[str, str]], dict[str, list[list[Any]]]]:
+    exec_cfg: ExecutionConfig,
+    amihud_by_sym: dict[str, list[float | None]] | None = None,
+    adv20_by_sym: dict[str, list[float | None]] | None = None,
+    rf_daily_list: list[float] | None = None,
+    lot_sizes: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    win_dates = dates[start_idx : end_idx + 1]
+    ledger = PortfolioLedger(win_dates, symbols, exec_cfg, lot_sizes=lot_sizes)
+
+    actions_by_day: list[dict[str, Any] | None] = []
     weights_by_day: list[dict[str, float] | None] = []
     reasons_by_day: list[dict[str, str]] = []
     plot_series: dict[str, list[list[Any]]] = {}
@@ -323,15 +428,70 @@ def _run_bar_loop(
         "macro_exposure_multiplier": 1.0,
     }
 
-    for t in range(start_idx, end_idx + 1):
-        d_str = dates[t]
-        if t < warmup_bars:
+    open_cols: dict[str, np.ndarray] = {}
+    close_cols: dict[str, np.ndarray] = {}
+    for s in symbols:
+        df = frames[s]
+        open_cols[s] = pd.to_numeric(df["open"], errors="coerce").to_numpy(dtype=float) if "open" in df.columns else np.array([], dtype=float)
+        close_cols[s] = pd.to_numeric(df["close"], errors="coerce").to_numpy(dtype=float) if "close" in df.columns else np.array([], dtype=float)
+
+    for local_t, global_t in enumerate(range(start_idx, end_idx + 1)):
+        d_str = dates[global_t]
+        open_row: dict[str, float] = {}
+        close_row: dict[str, float] = {}
+        valid_row: dict[str, bool] = {}
+        for s in symbols:
+            r_idx = valid_pos[s][global_t]
+            if r_idx >= 0 and r_idx < len(open_cols[s]) and r_idx < len(close_cols[s]):
+                op_v = float(open_cols[s][r_idx])
+                cp_v = float(close_cols[s][r_idx])
+                if math.isfinite(op_v) and op_v > 0.0 and math.isfinite(cp_v) and cp_v > 0.0:
+                    valid_row[s] = True
+                    open_row[s] = op_v
+                    close_row[s] = cp_v
+                    continue
+            valid_row[s] = False
+            open_row[s] = 0.0
+            close_row[s] = 0.0
+
+        ami_prev = None
+        adv_prev = None
+        rf_prev = None
+        if local_t > 0:
+            prev_gt = global_t - 1
+            if amihud_by_sym:
+                ami_prev = {
+                    s: amihud_by_sym[s][prev_gt]
+                    for s in symbols
+                    if s in amihud_by_sym and prev_gt < len(amihud_by_sym[s])
+                }
+            if adv20_by_sym:
+                adv_prev = {
+                    s: adv20_by_sym[s][prev_gt]
+                    for s in symbols
+                    if s in adv20_by_sym and prev_gt < len(adv20_by_sym[s])
+                }
+            if rf_daily_list and prev_gt < len(rf_daily_list):
+                rf_prev = float(rf_daily_list[prev_gt])
+
+        ledger.step_open(
+            local_t,
+            open_row,
+            valid_row,
+            amihud_prev_row=ami_prev,
+            adv20_prev_row=adv_prev,
+            rf_prev=rf_prev,
+        )
+        portfolio_snap = ledger.step_close(local_t, close_row, valid_row)
+
+        if global_t < warmup_bars:
+            actions_by_day.append(None)
             weights_by_day.append(None)
             reasons_by_day.append({})
             continue
 
         ctx = _make_bar_context(
-            index=t,
+            index=global_t,
             date_str=d_str,
             symbols=symbols,
             frames=frames,
@@ -340,32 +500,63 @@ def _run_bar_loop(
             macro_row=macro_by_date.get(d_str) or default_macro,
             prev_weights=prev_weights,
             state=state,
+            portfolio=portfolio_snap,
         )
         raw_res = on_bar(ctx)
         if raw_res is None:
-            # 返回 None 表示「维持当前股数自然漂移，不触发再平衡」
+            actions_by_day.append(None)
             weights_by_day.append(None)
             reasons_by_day.append({})
             continue
 
+        raw_plot: dict[str, Any] = {}
+        if isinstance(raw_res, dict):
+            if isinstance(raw_res.get("plot"), dict):
+                raw_plot = raw_res["plot"]
+            elif isinstance(raw_res.get("plot_series"), dict):
+                raw_plot = raw_res["plot_series"]
+
+        if global_t >= eval_start_idx and raw_plot:
+            for p_name, p_val in list(raw_plot.items())[:6]:
+                try:
+                    fv = float(p_val)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(fv):
+                    plot_series.setdefault(str(p_name)[:40], []).append([d_str, round(fv, 4)])
+
+        # 模式 A：显式单标的分批建仓/退出指令（orders）
+        if isinstance(raw_res, list) or (isinstance(raw_res, dict) and "orders" in raw_res):
+            raw_orders = raw_res if isinstance(raw_res, list) else raw_res.get("orders")
+            if not raw_orders:
+                actions_by_day.append(None)
+                weights_by_day.append(None)
+                reasons_by_day.append({})
+                continue
+            if not isinstance(raw_orders, list):
+                raise ValueError(f"on_bar(ctx) 在 {d_str} 返回的 orders 必须为列表")
+            clean_orders = [_sanitize_order_item(item, symbols, d_str) for item in raw_orders]
+            ledger.submit_orders(d_str, clean_orders)
+            actions_by_day.append({"kind": "orders", "orders": clean_orders})
+            weights_by_day.append(None)
+            reasons_by_day.append({})
+            continue
+
+        # 模式 B：全组合目标权重（兼容既有全部脚本）
         raw_w: dict[str, Any] = {}
         raw_reasons: dict[str, str] = {}
-        raw_plot: dict[str, Any] = {}
-
-        if isinstance(raw_res, dict) and ("weights" in raw_res and (raw_res["weights"] is None or isinstance(raw_res["weights"], dict))):
-            raw_reasons = {str(k): str(v)[:120] for k, v in (raw_res.get("reasons") or {}).items()} if isinstance(raw_res.get("reasons"), dict) else {}
-            raw_plot = raw_res.get("plot") if isinstance(raw_res.get("plot"), dict) else {}
+        if isinstance(raw_res, dict) and (
+            "weights" in raw_res and (raw_res["weights"] is None or isinstance(raw_res["weights"], dict))
+        ):
+            raw_reasons = (
+                {str(k): str(v)[:120] for k, v in (raw_res.get("reasons") or {}).items()}
+                if isinstance(raw_res.get("reasons"), dict)
+                else {}
+            )
             if raw_res["weights"] is None:
+                actions_by_day.append(None)
                 weights_by_day.append(None)
                 reasons_by_day.append(raw_reasons)
-                if t >= eval_start_idx and raw_plot:
-                    for p_name, p_val in list(raw_plot.items())[:6]:
-                        try:
-                            fv = float(p_val)
-                        except (TypeError, ValueError):
-                            continue
-                        if math.isfinite(fv):
-                            plot_series.setdefault(str(p_name)[:40], []).append([d_str, round(fv, 4)])
                 continue
             raw_w = raw_res["weights"]
         elif isinstance(raw_res, dict):
@@ -384,20 +575,41 @@ def _run_bar_loop(
                     fv = 0.0
             clean_w[s] = max(0.0, min(1.0, fv))
 
+        ledger.submit_weights(d_str, clean_w, raw_reasons)
+        actions_by_day.append({"kind": "weights", "weights": clean_w})
         weights_by_day.append(clean_w)
         reasons_by_day.append(raw_reasons)
         prev_weights = clean_w
 
-        if t >= eval_start_idx and raw_plot:
-            for p_name, p_val in list(raw_plot.items())[:6]:
-                try:
-                    fv = float(p_val)
-                except (TypeError, ValueError):
-                    continue
-                if math.isfinite(fv):
-                    plot_series.setdefault(str(p_name)[:40], []).append([d_str, round(fv, 4)])
+    sim_result = _serialize_sim_result(ledger.finalize())
+    return {
+        "sim": sim_result,
+        "actions_by_day": actions_by_day,
+        "weights_by_day": weights_by_day,
+        "reasons_by_day": reasons_by_day,
+        "plot_series": plot_series,
+    }
 
-    return weights_by_day, reasons_by_day, plot_series
+
+def _build_exec_cfg(raw: dict[str, Any] | None) -> ExecutionConfig:
+    if not isinstance(raw, dict):
+        return ExecutionConfig()
+    return ExecutionConfig(
+        initial_capital=float(raw.get("initial_capital", 5_000.0)),
+        fee_model=str(raw.get("fee_model", "longbridge")),
+        cost_bps=float(raw.get("cost_bps", 10.0)),
+        share_rounding=str(raw.get("share_rounding", "lot")),
+        slippage_mode=str(raw.get("slippage_mode", "none")),
+        slippage_bps=float(raw.get("slippage_bps", 0.0)),
+        use_dtb3_rf=bool(raw.get("use_dtb3_rf", False)),
+        cash_interest=bool(raw.get("cash_interest", False)),
+        qty_step=float(raw.get("qty_step", 0.0)),
+        custom_commission_bps=float(raw.get("custom_commission_bps", 5.0)),
+        custom_min_fee=float(raw.get("custom_min_fee", 0.0)),
+        custom_sell_stamp_bps=float(raw.get("custom_sell_stamp_bps", 0.0)),
+        custom_per_share_fee=float(raw.get("custom_per_share_fee", 0.0)),
+        custom_fee=dict(raw["custom_fee"]) if isinstance(raw.get("custom_fee"), dict) else None,
+    )
 
 
 def _execute_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -407,8 +619,14 @@ def _execute_payload(payload: dict[str, Any]) -> dict[str, Any]:
     raw_frames: dict[str, dict[str, list[Any]]] = payload["frames"]
     macro_by_date: dict[str, dict[str, Any]] = payload.get("macro_by_date") or {}
     eval_start_idx: int = int(payload.get("eval_start_idx", 0))
+    eval_end_idx: int = int(payload.get("eval_end_idx", len(dates) - 1))
     windows: list[list[int]] | None = payload.get("windows")
     return_indicator_digest: bool = bool(payload.get("return_indicator_digest", False))
+    exec_cfg = _build_exec_cfg(payload.get("exec_cfg"))
+    amihud_by_sym = payload.get("amihud_by_sym")
+    adv20_by_sym = payload.get("adv20_by_sym")
+    rf_daily_list = payload.get("rf_daily_list")
+    lot_sizes = payload.get("lot_sizes")
 
     frames: dict[str, pd.DataFrame] = {}
     valid_pos: dict[str, list[int]] = {}
@@ -472,10 +690,10 @@ def _execute_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 ind_digest[sym][cname] = vals
 
     if windows is not None:
-        # 多起点矩阵独立窗口批量运行：每窗起点彻底重置 state={} 与 prev_weights={}
-        window_weights: list[list[dict[str, float] | None]] = []
+        # 多起点矩阵独立窗口批量运行：每窗起点彻底重置 state={} 与独立模拟账本
+        window_sims: list[dict[str, Any]] = []
         for win_s, win_e in windows:
-            w_list, _, _ = _run_bar_loop(
+            run_out = _run_bar_loop(
                 on_bar=on_bar,
                 dates=dates,
                 symbols=symbols,
@@ -483,20 +701,25 @@ def _execute_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 valid_pos=valid_pos,
                 custom_indicators=custom_indicators,
                 macro_by_date=macro_by_date,
-                warmup_bars=0,  # 窗口前置预热由外层 min_warmup_bars 保证
+                warmup_bars=0,
                 start_idx=int(win_s),
                 end_idx=int(win_e),
                 eval_start_idx=int(win_s),
+                exec_cfg=exec_cfg,
+                amihud_by_sym=amihud_by_sym,
+                adv20_by_sym=adv20_by_sym,
+                rf_daily_list=rf_daily_list,
+                lot_sizes=lot_sizes,
             )
-            window_weights.append(w_list)
+            window_sims.append(run_out["sim"])
         return {
             "ok": True,
-            "window_weights": window_weights,
+            "window_sims": window_sims,
             "warmup_bars": warmup_bars,
             "indicator_digest": ind_digest,
         }
 
-    weights_by_day, reasons_by_day, plot_series = _run_bar_loop(
+    run_out = _run_bar_loop(
         on_bar=on_bar,
         dates=dates,
         symbols=symbols,
@@ -505,16 +728,23 @@ def _execute_payload(payload: dict[str, Any]) -> dict[str, Any]:
         custom_indicators=custom_indicators,
         macro_by_date=macro_by_date,
         warmup_bars=warmup_bars,
-        start_idx=0,
-        end_idx=len(dates) - 1,
+        start_idx=eval_start_idx,
+        end_idx=eval_end_idx,
         eval_start_idx=eval_start_idx,
+        exec_cfg=exec_cfg,
+        amihud_by_sym=amihud_by_sym,
+        adv20_by_sym=adv20_by_sym,
+        rf_daily_list=rf_daily_list,
+        lot_sizes=lot_sizes,
     )
 
     return {
         "ok": True,
-        "weights_by_day": weights_by_day,
-        "reasons_by_day": reasons_by_day,
-        "plot_series": plot_series,
+        "sim": run_out["sim"],
+        "actions_by_day": run_out["actions_by_day"],
+        "weights_by_day": run_out["weights_by_day"],
+        "reasons_by_day": run_out["reasons_by_day"],
+        "plot_series": run_out["plot_series"],
         "warmup_bars": warmup_bars,
         "indicator_digest": ind_digest,
     }

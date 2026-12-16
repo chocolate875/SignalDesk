@@ -12353,7 +12353,7 @@ html.theme-switching *::after {
   position: fixed;
   right: 16px;
   bottom: 16px;
-  z-index: 200;
+  z-index: 45;
   font-size: 12px;
   animation: taskDockIn 200ms cubic-bezier(0.23, 1, 0.32, 1);
 }
@@ -13517,4 +13517,256 @@ html.theme-switching *::after {
   .agent-api-ep-row .muted {
     grid-column: 1 / -1;
   }
+}
+
+/* 阶段 7：延迟校验数值框、根据脚本逐字段来源控制与离线开发文档弹窗 */
+.buf-num-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+
+.buf-num-wrap input.is-invalid {
+  border-color: var(--tone-danger-fg, #dc2626);
+  box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.14);
+}
+
+.buf-num-error {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--tone-danger-fg, #dc2626);
+}
+
+.sl-follow-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+
+.sl-field-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--panel-alt);
+}
+
+.sl-field-card select,
+.sl-field-card input {
+  width: 100%;
+  box-sizing: border-box;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.sl-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--sub);
+}
+
+.sl-src-toggle {
+  display: inline-flex;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  overflow: hidden;
+}
+
+.sl-src-toggle button {
+  padding: 2px 7px;
+  font-size: 12px;
+  color: var(--sub);
+  background: transparent;
+}
+
+.sl-src-toggle button.active {
+  background: var(--accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.sl-effective-readout,
+.sl-effective-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--sub);
+  flex-wrap: wrap;
+}
+
+.sl-effective-readout b {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.sl-src-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-style: normal;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sl-src-pill.src-script {
+  color: var(--accent);
+  background: var(--soft-blue-bg);
+}
+
+.sl-src-pill.src-override {
+  color: var(--tone-warning-fg);
+  background: var(--tone-warning-bg);
+}
+
+.sl-src-pill.src-default {
+  color: var(--sub);
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
+
+.sl-cfg-error-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--tone-danger-bd);
+  background: var(--tone-danger-bg);
+  color: var(--tone-danger-fg);
+  font-size: 12px;
+}
+
+.sl-cfg-error-box ul {
+  margin: 4px 0 0;
+  padding-left: 16px;
+}
+
+.sl-custom-fee-box {
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--soft-blue-bd);
+  background: var(--soft-blue-bg);
+  font-size: 12px;
+}
+
+.sl-custom-fee-box summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.sl-custom-fee-kv {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-top: 6px;
+  color: var(--sub);
+}
+
+.sl-custom-fee-kv b {
+  color: var(--text);
+}
+
+.sl-bool-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.sl-bool-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel-alt);
+  font-size: 12px;
+}
+
+.sl-bool-label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.sl-bool-row select {
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.sl-tranche-card summary {
+  cursor: pointer;
+  list-style: none;
+}
+
+.py-docs-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.py-docs-modal {
+  width: min(880px, 94vw);
+  max-height: 86dvh;
+  display: flex;
+  flex-direction: column;
+}
+
+.py-docs-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+
+.py-docs-toolbar .py-input {
+  flex: 1 1 260px;
+}
+
+.py-docs-body {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: 14px 18px;
+}
+
+.py-docs-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text);
 }

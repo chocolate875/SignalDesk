@@ -26,7 +26,16 @@ from .backtest import (
 from .broker_oauth import BrokerOAuth, OAuthError
 from .calendar import NY, bar_end, calendar, latest_expected_end, session_for
 from .events import EventEngine
-from .execution import FEE_MODEL_LABELS, SHARE_ROUNDING_LABELS, SLIPPAGE_MODE_LABELS
+from .execution import (
+    CUSTOM_FEE_FIELD_SPECS,
+    DEFAULT_FEE_MODEL,
+    DEFAULT_INITIAL_CAPITAL,
+    DEFAULT_SHARE_ROUNDING,
+    FEE_MODEL_LABELS,
+    FEE_SCHEDULES,
+    SHARE_ROUNDING_LABELS,
+    SLIPPAGE_MODE_LABELS,
+)
 from .extended_hours import summarize_extended_hours
 from .factor_eval import evaluate_factor_panel
 from .factors import compute_academic_factors, compute_portfolio_correlation_risk
@@ -3025,7 +3034,17 @@ class Monitor:
             "strategies": STRATEGY_CATALOG,
             "overlays": OVERLAY_SPECS,
             "fee_models": [{"id": k, "label": v} for k, v in FEE_MODEL_LABELS.items()],
+            "fee_schedules": FEE_SCHEDULES,
+            "custom_fee_fields": {
+                k: {"min": v[0], "max": v[1], "unit": v[2], "label": v[3]}
+                for k, v in CUSTOM_FEE_FIELD_SPECS.items()
+            },
             "share_roundings": [{"id": k, "label": v} for k, v in SHARE_ROUNDING_LABELS.items()],
+            "defaults": {
+                "initial_capital": DEFAULT_INITIAL_CAPITAL,
+                "fee_model": DEFAULT_FEE_MODEL,
+                "share_rounding": DEFAULT_SHARE_ROUNDING,
+            },
             "slippage_modes": [{"id": k, "label": v} for k, v in SLIPPAGE_MODE_LABELS.items()],
             "disclaimer": BACKTEST_DISCLAIMER,
         }
@@ -3441,6 +3460,7 @@ class Monitor:
                     bm_py["SPY.US"] = spy_df
             fred_py = demo_fred_bundle(utcnow()) if mode == "demo" else self.store.get("macro-fred:live")
             _emit(50, "多起点模拟", f"沙箱逐月独立模拟（{len(symbols_py)} 只标的）")
+            req_fields = set(req.model_fields_set)
             res_py = await asyncio.to_thread(
                 run_python_horizon_matrix,
                 base_dir=self.store.directory,
@@ -3453,14 +3473,21 @@ class Monitor:
                 names_by_symbol=self._names_lookup(mode),
                 horizon_months=resolved.horizon_months,
                 window_mode=resolved.window_mode,
-                cost_bps=resolved.cost_bps,
-                initial_capital=resolved.initial_capital,
-                fee_model=resolved.fee_model,
-                share_rounding=resolved.share_rounding,
-                slippage_mode=resolved.slippage_mode,
-                slippage_bps=resolved.slippage_bps,
-                use_dtb3_rf=resolved.use_dtb3_rf,
-                cash_interest=resolved.cash_interest,
+                cost_bps=resolved.cost_bps if "cost_bps" in req_fields else None,
+                initial_capital=resolved.initial_capital if "initial_capital" in req_fields else None,
+                fee_model=resolved.fee_model if "fee_model" in req_fields else None,
+                share_rounding=resolved.share_rounding if "share_rounding" in req_fields else None,
+                slippage_mode=resolved.slippage_mode if "slippage_mode" in req_fields else None,
+                slippage_bps=resolved.slippage_bps if "slippage_bps" in req_fields else None,
+                use_dtb3_rf=resolved.use_dtb3_rf if "use_dtb3_rf" in req_fields else None,
+                cash_interest=resolved.cash_interest if "cash_interest" in req_fields else None,
+                qty_step=resolved.qty_step if "qty_step" in req_fields else None,
+                custom_commission_bps=resolved.custom_commission_bps if "custom_commission_bps" in req_fields else None,
+                custom_min_fee=resolved.custom_min_fee if "custom_min_fee" in req_fields else None,
+                custom_sell_stamp_bps=resolved.custom_sell_stamp_bps if "custom_sell_stamp_bps" in req_fields else None,
+                custom_per_share_fee=resolved.custom_per_share_fee if "custom_per_share_fee" in req_fields else None,
+                custom_fee=resolved.custom_fee if "custom_fee" in req_fields else None,
+                session_mode=resolved.session_mode if "session_mode" in req_fields else None,
                 start_date=resolved.start_date,
                 end_date=resolved.end_date,
                 min_warmup_bars=resolved.min_warmup_bars,
@@ -3856,7 +3883,7 @@ class Monitor:
             strategies_root=s_root,
         )
         ast_info = validate_python_script_ast(code)
-        req = apply_script_config_defaults(req, ast_info.get("declared_config") or {})
+        eff_req = apply_script_config_defaults(req, ast_info.get("declared_config") or {})
         raw_syms = [normalize_symbol(s) for s in (req.symbols or ast_info["declared_universe"])]
         symbols = list(dict.fromkeys(s for s in raw_syms if s))[:30]
         if not symbols:
@@ -3878,7 +3905,11 @@ class Monitor:
             for bm_sym, bm_df in self.macro_frames.items():
                 if bm_sym[0] == mode and bm_df is not None and not bm_df.empty:
                     benchmark_frames[bm_sym[1]] = bm_df
-        for bm_sym in {"SPY.US", "QQQ.US" if req.benchmark == "QQQ.US" else "SPY.US", "IEF.US" if req.benchmark == "60_40" else "SPY.US"}:
+        for bm_sym in {
+            "SPY.US",
+            "QQQ.US" if eff_req.benchmark == "QQQ.US" else "SPY.US",
+            "IEF.US" if eff_req.benchmark == "60_40" else "SPY.US",
+        }:
             if bm_sym not in benchmark_frames:
                 bm_df = await self.ensure_backtest_frame(bm_sym, mode=mode)
                 if bm_df is not None:
@@ -3902,6 +3933,15 @@ class Monitor:
 
         if result.get("available") and req.save_experiment:
             _emit(97, "写入账本", "保存回测实验记录")
+            eff_cfg_save = result.get("effective_config") or {
+                "initial_capital": req.initial_capital,
+                "fee_model": req.fee_model,
+                "cost_bps": req.cost_bps,
+                "share_rounding": req.share_rounding,
+                "slippage_mode": req.slippage_mode,
+                "use_dtb3_rf": req.use_dtb3_rf,
+                "cash_interest": req.cash_interest,
+            }
             exp = self._record_experiment(
                 result=result,
                 actor=req.actor,
@@ -3910,15 +3950,7 @@ class Monitor:
                 script_file=script_label,
                 script_code=code,
                 symbols=symbols,
-                capital_config={
-                    "initial_capital": req.initial_capital,
-                    "fee_model": req.fee_model,
-                    "cost_bps": req.cost_bps,
-                    "share_rounding": req.share_rounding,
-                    "slippage_mode": req.slippage_mode,
-                    "use_dtb3_rf": req.use_dtb3_rf,
-                    "cash_interest": req.cash_interest,
-                },
+                capital_config=eff_cfg_save,
             )
             result["experiment"] = {k: v for k, v in exp.items() if k not in {"equity_curve", "script_code"}}
         _emit(100, "已完成", "脚本回测完成")
@@ -4359,9 +4391,9 @@ class Monitor:
                 "weight_mode": "equal",
                 "rebalance": "none",
                 "cost_bps": 10.0,
-                "initial_capital": 100_000.0,
-                "fee_model": "fixed_bps",
-                "share_rounding": "fractional",
+                "initial_capital": DEFAULT_INITIAL_CAPITAL,
+                "fee_model": DEFAULT_FEE_MODEL,
+                "share_rounding": DEFAULT_SHARE_ROUNDING,
                 "slippage_mode": "none",
                 "slippage_bps": 0.0,
                 "use_dtb3_rf": False,
@@ -4457,8 +4489,8 @@ class Monitor:
         return {
             "endpoint": "/api/backtest/workbench/action",
             "state_endpoint": "/api/backtest/workbench",
-            "auth": "仅限 127.0.0.1 本机访问；先 GET /api/bootstrap 获取 signaldesk_session Cookie（局域网一律 403）。",
-            "safety": "严格模拟回测与本机可视化同步，绝不触碰实盘持仓/自选或任何券商写操作。",
+            "auth": "仅限 127.0.0.1 本机访问；先 GET /api/agent/bootstrap 获取独立脱敏 agent 作用域 signaldesk_session Cookie（局域网一律 403，无法读取个人资金与改设置）。",
+            "safety": "严格模拟回测与本机可视化同步；Agent 作用域可读取脱敏实盘行情与操控全套回测，绝不暴露个人持仓股数/成本/资金量或提供下单写操作。",
             "actions": [
                 {"action": "configure", "desc": "更新标的、策略、参数、区间、成本或增强开关，并实时回显到前端界面"},
                 {"action": "run_backtest", "desc": "应用配置并执行单次回测，实时更新前端收益曲线、成绩单与 K 线买卖复盘"},
@@ -4477,8 +4509,14 @@ class Monitor:
             "strategies": [s["id"] for s in STRATEGY_CATALOG],
             "tabs": ["curve", "replay", "horizons", "compare", "factors", "experiments", "report"],
             "fee_models": list(FEE_MODEL_LABELS.keys()),
+            "fee_schedules": FEE_SCHEDULES,
             "share_roundings": list(SHARE_ROUNDING_LABELS.keys()),
             "slippage_modes": list(SLIPPAGE_MODE_LABELS.keys()),
+            "defaults": {
+                "initial_capital": DEFAULT_INITIAL_CAPITAL,
+                "fee_model": DEFAULT_FEE_MODEL,
+                "share_rounding": DEFAULT_SHARE_ROUNDING,
+            },
             "horizons": [0, 3, 6, 12, 24, 36, 60, 120],
             "window_modes": ["rolling", "disjoint"],
             "overlays": [o["key"] for o in OVERLAY_SPECS],
@@ -4648,9 +4686,9 @@ class Monitor:
                 include_replay_symbol=cfg.get("include_replay_symbol") or (sym_list[0] if sym_list else None),
                 compute_marginal_overlays=True,
                 compute_robustness=bool(cfg.get("compute_robustness", False)),
-                initial_capital=float(cfg.get("initial_capital", 100_000.0)),
-                fee_model=cfg.get("fee_model", "fixed_bps"),
-                share_rounding=cfg.get("share_rounding", "fractional"),
+                initial_capital=float(cfg.get("initial_capital", DEFAULT_INITIAL_CAPITAL)),
+                fee_model=cfg.get("fee_model", DEFAULT_FEE_MODEL),
+                share_rounding=cfg.get("share_rounding", DEFAULT_SHARE_ROUNDING),
                 slippage_mode=cfg.get("slippage_mode", "none"),
                 slippage_bps=float(cfg.get("slippage_bps", 0.0)),
                 use_dtb3_rf=bool(cfg.get("use_dtb3_rf", False)),
@@ -4710,27 +4748,51 @@ class Monitor:
         elif req.action == "run_horizons":
             is_script_hm = bool(cfg.get("script_file") or (cfg.get("script_code") or "").strip())
             target_view = "scripts" if is_script_hm else "builtin"
-            hm_req = HorizonMatrixRequest(
-                symbols=sym_list,
-                strategy_id=cfg["strategy_id"],
-                strategy_params=dict(cfg.get("strategy_params") or {}),
-                overlays=BacktestOverlayOptions.model_validate(cfg.get("overlays") or {}),
-                horizon_months=int(cfg.get("horizon_months", 12)),
-                window_mode=cfg.get("horizon_window_mode", "rolling"),
-                cost_bps=float(cfg.get("cost_bps", 10.0)),
-                start_date=cfg.get("start_date"),
-                end_date=cfg.get("end_date"),
-                min_warmup_bars=int(cfg.get("min_warmup_bars", 252)),
-                script_file=cfg.get("script_file") if is_script_hm else None,
-                script_code=cfg.get("script_code") if is_script_hm else None,
-                initial_capital=float(cfg.get("initial_capital", 100_000.0)),
-                fee_model=cfg.get("fee_model", "fixed_bps"),
-                share_rounding=cfg.get("share_rounding", "fractional"),
-                slippage_mode=cfg.get("slippage_mode", "none"),
-                slippage_bps=float(cfg.get("slippage_bps", 0.0)),
-                use_dtb3_rf=bool(cfg.get("use_dtb3_rf", False)),
-                cash_interest=bool(cfg.get("cash_interest", False)),
-            )
+            hm_kwargs: dict[str, object] = {
+                "symbols": sym_list,
+                "strategy_id": cfg["strategy_id"],
+                "strategy_params": dict(cfg.get("strategy_params") or {}),
+                "overlays": BacktestOverlayOptions.model_validate(cfg.get("overlays") or {}),
+                "horizon_months": int(cfg.get("horizon_months", 12)),
+                "window_mode": cfg.get("horizon_window_mode", "rolling"),
+                "start_date": cfg.get("start_date"),
+                "end_date": cfg.get("end_date"),
+                "min_warmup_bars": int(cfg.get("min_warmup_bars", 252)),
+                "script_file": cfg.get("script_file") if is_script_hm else None,
+                "script_code": cfg.get("script_code") if is_script_hm else None,
+            }
+            if is_script_hm:
+                for opt_k in (
+                    "initial_capital",
+                    "fee_model",
+                    "cost_bps",
+                    "share_rounding",
+                    "slippage_mode",
+                    "slippage_bps",
+                    "use_dtb3_rf",
+                    "cash_interest",
+                    "qty_step",
+                    "custom_commission_bps",
+                    "custom_min_fee",
+                    "custom_sell_stamp_bps",
+                    "custom_per_share_fee",
+                    "custom_fee",
+                    "session_mode",
+                ):
+                    if opt_k in fields_set and getattr(req, opt_k) is not None:
+                        hm_kwargs[opt_k] = getattr(req, opt_k)
+            else:
+                hm_kwargs.update(
+                    cost_bps=float(cfg.get("cost_bps", 10.0)),
+                    initial_capital=float(cfg.get("initial_capital", DEFAULT_INITIAL_CAPITAL)),
+                    fee_model=cfg.get("fee_model", DEFAULT_FEE_MODEL),
+                    share_rounding=cfg.get("share_rounding", DEFAULT_SHARE_ROUNDING),
+                    slippage_mode=cfg.get("slippage_mode", "none"),
+                    slippage_bps=float(cfg.get("slippage_bps", 0.0)),
+                    use_dtb3_rf=bool(cfg.get("use_dtb3_rf", False)),
+                    cash_interest=bool(cfg.get("cash_interest", False)),
+                )
+            hm_req = HorizonMatrixRequest(**hm_kwargs)
             res = await self.run_horizon_matrix_job(hm_req)
             action_result = res
             if res.get("available"):
@@ -4847,27 +4909,39 @@ class Monitor:
 
         elif req.action == "run_python_script":
             target_view = "scripts"
-            py_req = PythonStrategyRunRequest(
-                script_file=cfg.get("script_file"),
-                script_code=cfg.get("script_code"),
-                name=str(req.name or cfg.get("name") or ""),
-                hypothesis=str(req.hypothesis or req.note or ""),
-                actor=req.actor.strip() or "Agent",
-                symbols=sym_list if ("symbols" in fields_set or "items" in fields_set) else [],
-                benchmark=cfg.get("benchmark", "SPY.US"),
-                start_date=cfg.get("start_date"),
-                end_date=cfg.get("end_date"),
-                initial_capital=float(cfg.get("initial_capital", 100_000.0)),
-                fee_model=cfg.get("fee_model", "fixed_bps"),
-                cost_bps=float(cfg.get("cost_bps", 10.0)),
-                share_rounding=cfg.get("share_rounding", "fractional"),
-                slippage_mode=cfg.get("slippage_mode", "none"),
-                slippage_bps=float(cfg.get("slippage_bps", 0.0)),
-                use_dtb3_rf=bool(cfg.get("use_dtb3_rf", False)),
-                cash_interest=bool(cfg.get("cash_interest", False)),
-                check_causality=bool(req.check_causality if req.check_causality is not None else True),
-                save_experiment=bool(req.save_experiment if req.save_experiment is not None else True),
-            )
+            py_kwargs: dict[str, object] = {
+                "script_file": cfg.get("script_file"),
+                "script_code": cfg.get("script_code"),
+                "name": str(req.name or cfg.get("name") or ""),
+                "hypothesis": str(req.hypothesis or req.note or ""),
+                "actor": req.actor.strip() or "Agent",
+                "symbols": sym_list if ("symbols" in fields_set or "items" in fields_set) else [],
+                "start_date": cfg.get("start_date"),
+                "end_date": cfg.get("end_date"),
+                "check_causality": bool(req.check_causality if req.check_causality is not None else True),
+                "save_experiment": bool(req.save_experiment if req.save_experiment is not None else True),
+            }
+            for opt_k in (
+                "benchmark",
+                "initial_capital",
+                "fee_model",
+                "cost_bps",
+                "share_rounding",
+                "slippage_mode",
+                "slippage_bps",
+                "use_dtb3_rf",
+                "cash_interest",
+                "qty_step",
+                "custom_commission_bps",
+                "custom_min_fee",
+                "custom_sell_stamp_bps",
+                "custom_per_share_fee",
+                "custom_fee",
+                "session_mode",
+            ):
+                if opt_k in fields_set and getattr(req, opt_k) is not None:
+                    py_kwargs[opt_k] = getattr(req, opt_k)
+            py_req = PythonStrategyRunRequest(**py_kwargs)
             res = await self.run_python_strategy_job(py_req)
             action_result = res
             if res.get("available"):

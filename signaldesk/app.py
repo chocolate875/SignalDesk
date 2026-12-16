@@ -841,6 +841,17 @@ def create_app(
     async def backtest_strategies():
         return _sanitize_json(monitor.backtest_catalog())
 
+    @app.get("/api/backtest/docs/python-guide")
+    async def python_strategy_guide_doc():
+        guide_path = Path(__file__).resolve().parent.parent / "docs" / "python-strategy-guide.md"
+        if not guide_path.is_file():
+            raise HTTPException(404, "未找到离线 Python 策略开发手册")
+        return {
+            "title": "SignalDesk Python 策略开发手册",
+            "path": "docs/python-strategy-guide.md",
+            "content": guide_path.read_text(encoding="utf-8"),
+        }
+
     @app.get("/api/strategy-portfolios")
     async def list_strategy_portfolios():
         return _sanitize_json({"portfolios": monitor.strategy_portfolios()})

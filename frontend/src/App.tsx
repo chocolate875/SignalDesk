@@ -26,6 +26,7 @@ import {
   X,
 } from "lucide-react";
 import Chart from "./Chart";
+import { BufferedNumberInput, NumericFieldRegistry } from "./BufferedNumberInput";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { MacroStripWithGuide } from "./GuidePopover";
 import { MacroRegimeModal, MacroRegimeTrigger } from "./MacroRegimePanel";
@@ -71,6 +72,7 @@ function AllocationEditor({
   const [name, setName] = useState(stock?.name ?? "");
   const [long, setLong] = useState(stock?.long_quantity ?? 0);
   const [short, setShort] = useState(stock?.short_quantity ?? 0);
+  const numRegistryRef = useRef<NumericFieldRegistry>(new NumericFieldRegistry());
   const [watchSleeve, setWatchSleeve] = useState(stock?.watch_sleeve ?? "long");
   const [stop, setStop] = useState(
     (presetStop ?? stock?.long_plan?.stop)?.toString() ?? "",
@@ -137,22 +139,24 @@ function AllocationEditor({
               <div className="field-grid">
                 <label className="field">
                   长期底仓 / 股
-                  <input
-                    type="number"
-                    min="0"
-                    step="any"
+                  <BufferedNumberInput
+                    fieldId="long_qty"
+                    registry={numRegistryRef.current}
+                    min={0}
                     value={long}
-                    onChange={(e) => setLong(Number(e.target.value))}
+                    ariaLabel="长期底仓股数"
+                    onCommit={setLong}
                   />
                 </label>
                 <label className="field">
                   其他仓位 / 股（仅核对）
-                  <input
-                    type="number"
-                    min="0"
-                    step="any"
+                  <BufferedNumberInput
+                    fieldId="short_qty"
+                    registry={numRegistryRef.current}
+                    min={0}
                     value={short}
-                    onChange={(e) => setShort(Number(e.target.value))}
+                    ariaLabel="其他仓位股数"
+                    onCommit={setShort}
                   />
                 </label>
               </div>
@@ -248,6 +252,11 @@ function AllocationEditor({
             className="button primary"
             disabled={busy || !symbol}
             onClick={async () => {
+              const commitRes = numRegistryRef.current.commitAll();
+              if (!commitRes.ok) {
+                notify(commitRes.firstError || "请先修正无效的数值输入");
+                return;
+              }
               setBusy(true);
               try {
                 await api("/allocations", {
@@ -255,8 +264,8 @@ function AllocationEditor({
                   body: JSON.stringify({
                     symbol,
                     name,
-                    long_quantity: long,
-                    short_quantity: short,
+                    long_quantity: commitRes.values.long_qty ?? long,
+                    short_quantity: commitRes.values.short_qty ?? short,
                     watch_only: !held,
                     watch_sleeve: watchSleeve,
                     stop_price: stock?.stop_price ?? null,

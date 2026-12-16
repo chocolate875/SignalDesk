@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  BookOpen,
   CheckCircle2,
   Code2,
   FileCode2,
@@ -9,8 +10,14 @@ import {
   ShieldAlert,
   ShieldCheck,
   Trash2,
+  X,
 } from "lucide-react";
-import type { CausalityCheckResult, LocalScriptsList, ScriptDeclaredConfig } from "./types";
+import type {
+  CausalityCheckResult,
+  LocalScriptsList,
+  ScriptConfigError,
+  ScriptDeclaredConfig,
+} from "./types";
 
 type ApiFn = <T = unknown>(path: string, init?: RequestInit & { timeoutMs?: number }) => Promise<T>;
 
@@ -19,6 +26,7 @@ export type ScriptLoadedEvent = {
   code: string;
   declared_universe?: string[];
   declared_config?: ScriptDeclaredConfig;
+  declared_config_errors?: ScriptConfigError[];
   source: "init" | "select" | "template" | "external" | "save";
 };
 
@@ -28,6 +36,7 @@ type LocalScriptReadResponse = {
   code_hash?: string;
   declared_universe?: string[];
   declared_config?: ScriptDeclaredConfig;
+  declared_config_errors?: ScriptConfigError[];
 };
 
 type Props = {
@@ -70,6 +79,24 @@ export default function PythonScriptPanel({
   const [list, setList] = useState<LocalScriptsList | null>(null);
   const [saving, setSaving] = useState(false);
   const [pendingExternal, setPendingExternal] = useState<LocalScriptReadResponse | null>(null);
+  const [docsOpen, setDocsOpen] = useState(false);
+  const [docsLoading, setDocsLoading] = useState(false);
+  const [docsContent, setDocsContent] = useState("");
+  const [docsQuery, setDocsQuery] = useState("");
+
+  const openOfflineDocs = useCallback(async () => {
+    setDocsOpen(true);
+    if (docsContent) return;
+    setDocsLoading(true);
+    try {
+      const res = await api<{ title: string; content: string }>("/backtest/docs/python-guide");
+      setDocsContent(res.content || "");
+    } catch (err) {
+      setDocsContent(`加载离线开发手册失败：${err instanceof Error ? err.message : "请检查本地 docs/python-strategy-guide.md"}`);
+    } finally {
+      setDocsLoading(false);
+    }
+  }, [api, docsContent]);
 
   const codeRef = useRef(code);
   codeRef.current = code;
@@ -109,6 +136,7 @@ export default function PythonScriptPanel({
               code: first.code,
               declared_universe: first.declared_universe,
               declared_config: first.declared_config,
+              declared_config_errors: first.declared_config_errors,
               source: "init",
             });
           }
@@ -159,6 +187,7 @@ export default function PythonScriptPanel({
             code: fresh.code,
             declared_universe: fresh.declared_universe,
             declared_config: fresh.declared_config,
+            declared_config_errors: fresh.declared_config_errors,
             source: "external",
           },
           fresh.code_hash || matched.code_hash,
@@ -213,6 +242,7 @@ export default function PythonScriptPanel({
           code: res.code,
           declared_universe: res.declared_universe,
           declared_config: res.declared_config,
+          declared_config_errors: res.declared_config_errors,
           source: "select",
         },
         res.code_hash || "",
@@ -234,6 +264,7 @@ export default function PythonScriptPanel({
           code_hash?: string;
           declared_universe?: string[];
           declared_config?: ScriptDeclaredConfig;
+          declared_config_errors?: ScriptConfigError[];
         };
         scripts: LocalScriptsList;
       }>("/backtest/scripts", {
@@ -247,6 +278,7 @@ export default function PythonScriptPanel({
           code,
           declared_universe: res.script.declared_universe,
           declared_config: res.script.declared_config,
+          declared_config_errors: res.script.declared_config_errors,
           source: "save",
         },
         res.script.code_hash || "",
@@ -365,6 +397,7 @@ export default function PythonScriptPanel({
                     code: st.code,
                     declared_universe: st.declared_universe,
                     declared_config: st.declared_config,
+                    declared_config_errors: st.declared_config_errors,
                     source: "template",
                   });
                   onNotice(`已载入示范模板「${st.title}」`);
@@ -409,9 +442,17 @@ export default function PythonScriptPanel({
       <div className="py-editor-wrap">
         <div className="py-editor-bar">
           <span>
-            <Code2 size={12} aria-hidden="true" /> def on_bar(ctx) → <code>{"{symbol: weight}"}</code>
+            <Code2 size={12} aria-hidden="true" /> def on_bar(ctx) → <code>weights / orders</code>
           </span>
-          <span className="py-editor-hint">支持 UNIVERSE / CONFIG</span>
+          <button
+            type="button"
+            className="bt-link-btn py-docs-btn"
+            onClick={() => void openOfflineDocs()}
+            title="离线查阅 Python 策略开发手册（Context API、费率、分批建仓与示例）"
+          >
+            <BookOpen size={12} aria-hidden="true" />
+            <span>开发文档</span>
+          </button>
         </div>
         <textarea
           className="py-editor"
@@ -454,6 +495,57 @@ export default function PythonScriptPanel({
           <span>{running ? "沙箱运行中…" : "运行 Python 策略"}</span>
         </button>
       </div>
+
+      {docsOpen && (
+        <div
+          className="modal-shade"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setDocsOpen(false);
+          }}
+        >
+          <section className="small-modal py-docs-modal" role="dialog" aria-modal="true" aria-label="Python 策略开发手册">
+            <header className="modal-header">
+              <div>
+                <span className="eyebrow">OFFLINE STRATEGY GUIDE</span>
+                <h2>Python 策略开发手册</h2>
+              </div>
+              <button
+                type="button"
+                className="icon-button"
+                onClick={() => setDocsOpen(false)}
+                aria-label="关闭开发文档"
+              >
+                <X size={20} />
+              </button>
+            </header>
+            <div className="py-docs-toolbar">
+              <input
+                type="text"
+                className="py-input"
+                value={docsQuery}
+                onChange={(e) => setDocsQuery(e.target.value)}
+                placeholder="筛选关键字（如 orders / tranches / custom_fee / ctx.cash / longbridge）"
+                aria-label="搜索开发文档关键字"
+              />
+              <span className="muted">本地离线文档 · docs/python-strategy-guide.md</span>
+            </div>
+            <div className="py-docs-body">
+              {docsLoading ? (
+                <p className="muted">正在载入离线开发手册…</p>
+              ) : (
+                <pre className="py-docs-pre">
+                  {docsQuery.trim()
+                    ? docsContent
+                        .split(/\n(?=## )/)
+                        .filter((sec) => sec.toLowerCase().includes(docsQuery.trim().toLowerCase()))
+                        .join("\n\n") || "未匹配到包含该关键字的章节。"
+                    : docsContent}
+                </pre>
+              )}
+            </div>
+          </section>
+        </div>
+      )}
     </div>
   );
 }

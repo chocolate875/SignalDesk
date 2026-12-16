@@ -960,9 +960,19 @@ export type StrategyId =
   | "macd_cross"
   | "donchian_20_10";
 
-export type FeeModelId = "fixed_bps" | "us_tiered" | "hk_tiered" | "cn_a_share" | "auto" | "custom";
+export type FeeModelId =
+  | "longbridge"
+  | "longbridge_promo"
+  | "fixed_bps"
+  | "us_tiered"
+  | "hk_tiered"
+  | "cn_a_share"
+  | "auto"
+  | "custom";
 export type ShareRoundingMode = "fractional" | "whole" | "lot";
 export type SlippageMode = "none" | "fixed_bps" | "amihud";
+export type SessionMode = "regular_daily" | "extended_24h";
+export type ConfigFieldSource = "override" | "script" | "default";
 
 export type HorizonWindowMode = "rolling" | "disjoint";
 export type HorizonCellStatus =
@@ -1030,10 +1040,20 @@ export type HorizonMatrixRequestPayload = {
   overlays: BacktestOverlayOptions;
   horizon_months: number;
   window_mode: HorizonWindowMode;
-  cost_bps: number;
+  cost_bps?: number;
   start_date?: string | null;
   end_date?: string | null;
   min_warmup_bars?: number;
+  script_file?: string | null;
+  script_code?: string | null;
+  initial_capital?: number;
+  fee_model?: FeeModelId;
+  share_rounding?: ShareRoundingMode;
+  slippage_mode?: SlippageMode;
+  slippage_bps?: number;
+  use_dtb3_rf?: boolean;
+  cash_interest?: boolean;
+  custom_fee?: Record<string, number> | null;
 };
 
 export type HorizonMatrixResult = {
@@ -1160,8 +1180,12 @@ export type CapitalSummary = {
   total_cost: number;
   cost_pct_of_initial: number;
   cash_interest_total: number;
+  base_currency?: string;
+  symbol_currencies?: Record<string, string>;
+  currency_note?: string;
   fee_model: FeeModelId | string;
   fee_model_label: string;
+  fee_schedule?: Record<string, unknown>;
   share_rounding: ShareRoundingMode | string;
   share_rounding_label: string;
   slippage_mode: SlippageMode | string;
@@ -1420,6 +1444,33 @@ export type BacktestResult = {
   weights_history?: WeightHistoryPoint[];
   plot_series?: Record<string, [string, number][]>;
   capital_summary?: CapitalSummary | null;
+  effective_config?: ScriptDeclaredConfig;
+  config_sources?: Record<string, ConfigFieldSource>;
+  tranches?: {
+    tranche_id?: string | null;
+    symbol: string;
+    side: string;
+    signal_date: string;
+    exec_date: string;
+    trigger: string;
+    requested_qty: number | null;
+    requested_amount: number | null;
+    filled_qty: number;
+    remaining_qty: number | null;
+    fill_price: number | null;
+    notional: number;
+    fee: number;
+    slippage: number;
+    status: string;
+    unfilled_reason: string;
+  }[];
+  unfilled_orders?: {
+    tranche_id?: string | null;
+    symbol: string;
+    side: string;
+    exec_date: string;
+    unfilled_reason: string;
+  }[];
   macro_vintage_note: string;
   disclaimer: string;
 };
@@ -1530,16 +1581,28 @@ export type FactorAuditResult = {
   trailing_stop_comparison?: Record<string, Record<string, number | null>>;
 };
 
+export type ScriptConfigError = {
+  field: string;
+  message: string;
+};
+
 export type ScriptDeclaredConfig = {
   initial_capital?: number;
   fee_model?: FeeModelId;
   cost_bps?: number;
   share_rounding?: ShareRoundingMode;
+  qty_step?: number;
   slippage_mode?: SlippageMode;
   slippage_bps?: number;
   benchmark?: BenchmarkId;
   use_dtb3_rf?: boolean;
   cash_interest?: boolean;
+  custom_fee?: Record<string, number> | null;
+  custom_commission_bps?: number;
+  custom_min_fee?: number;
+  custom_sell_stamp_bps?: number;
+  custom_per_share_fee?: number;
+  session_mode?: SessionMode;
 };
 
 export type LocalScriptFile = {
@@ -1550,6 +1613,7 @@ export type LocalScriptFile = {
   summary: string;
   declared_universe?: string[];
   declared_config?: ScriptDeclaredConfig;
+  declared_config_errors?: ScriptConfigError[];
 };
 
 export type StarterScript = {
@@ -1559,6 +1623,7 @@ export type StarterScript = {
   code: string;
   declared_universe?: string[];
   declared_config?: ScriptDeclaredConfig;
+  declared_config_errors?: ScriptConfigError[];
 };
 
 export type LocalScriptsList = {

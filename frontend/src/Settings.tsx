@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { BufferedNumberInput, NumericFieldRegistry } from "./BufferedNumberInput";
 import {
   X,
   ShieldCheck,
@@ -43,6 +44,7 @@ export default function SettingsPanel({
   first: boolean;
 }) {
   const [data, setData] = useState<any>(null);
+  const numRegistryRef = useRef<NumericFieldRegistry>(new NumericFieldRegistry());
   const [tab, setTab] = useState("general");
   const [busy, setBusy] = useState(false);
   const [qqSecret, setQQSecret] = useState("");
@@ -263,6 +265,11 @@ export default function SettingsPanel({
         : { ...old.settings, [field]: value },
     }));
   async function save() {
+    const commitRes = numRegistryRef.current.commitAll();
+    if (!commitRes.ok) {
+      notify(commitRes.firstError || "请先修正无效的数值输入");
+      return false;
+    }
     setBusy(true);
     try {
       if (qqSecret) {
@@ -288,8 +295,26 @@ export default function SettingsPanel({
         setBroker({ app_key: "", app_secret: "", access_token: "" });
         setBrokerPlatform(null);
       }
+      const mergedHistory = {
+        ...(data.settings.history ?? {}),
+        ...(commitRes.values.hot_top_n != null ? { hot_top_n: commitRes.values.hot_top_n } : {}),
+        ...(commitRes.values.monthly_new_soft_limit != null
+          ? { monthly_new_soft_limit: commitRes.values.monthly_new_soft_limit }
+          : {}),
+      };
+      const mergedRules = {
+        ...(data.settings.rules ?? {}),
+        ...(commitRes.values.trend_weight != null ? { trend_weight: commitRes.values.trend_weight } : {}),
+        ...(commitRes.values.momentum_weight != null ? { momentum_weight: commitRes.values.momentum_weight } : {}),
+        ...(commitRes.values.volume_weight != null ? { volume_weight: commitRes.values.volume_weight } : {}),
+        ...(commitRes.values.strong_threshold != null ? { strong_threshold: commitRes.values.strong_threshold } : {}),
+        ...(commitRes.values.weak_threshold != null ? { weak_threshold: commitRes.values.weak_threshold } : {}),
+        ...(commitRes.values.cooldown_minutes != null ? { cooldown_minutes: commitRes.values.cooldown_minutes } : {}),
+      };
       const payloadSettings = {
         ...data.settings,
+        history: mergedHistory,
+        rules: mergedRules,
         agent_api: {
           enabled: data.settings.agent_api?.enabled ?? true,
         },
@@ -1048,30 +1073,28 @@ export default function SettingsPanel({
                     <div className="field-grid">
                       <label className="field">
                         常看层上限（只）
-                        <input
-                          type="number"
+                        <BufferedNumberInput
+                          fieldId="hot_top_n"
+                          registry={numRegistryRef.current}
+                          integer
                           min={5}
                           max={100}
                           value={histCfg.hot_top_n}
-                          onChange={(e) =>
-                            patch("history", "hot_top_n", Number(e.target.value))
-                          }
+                          ariaLabel="常看层上限"
+                          onCommit={(v) => patch("history", "hot_top_n", v)}
                         />
                       </label>
                       <label className="field">
                         月度自动拉新上限（只）
-                        <input
-                          type="number"
+                        <BufferedNumberInput
+                          fieldId="monthly_new_soft_limit"
+                          registry={numRegistryRef.current}
+                          integer
                           min={10}
                           max={500}
                           value={histCfg.monthly_new_soft_limit}
-                          onChange={(e) =>
-                            patch(
-                              "history",
-                              "monthly_new_soft_limit",
-                              Number(e.target.value),
-                            )
-                          }
+                          ariaLabel="月度自动拉新上限"
+                          onCommit={(v) => patch("history", "monthly_new_soft_limit", v)}
                         />
                       </label>
                     </div>
@@ -1453,23 +1476,28 @@ with httpx.Client(base_url="${baseOrigin}", trust_env=False) as c:
                       分数描述技术结构，不是上涨概率。风险与流动性独立判断。
                     </p>
                     <div className="field-grid">
-                      {[
-                        ["trend_weight", "趋势权重"],
-                        ["momentum_weight", "动量权重"],
-                        ["volume_weight", "量价权重"],
-                        ["strong_threshold", "偏强阈值"],
-                        ["weak_threshold", "偏弱阈值"],
-                        ["cooldown_minutes", "普通提醒冷却 / 分钟"],
-                      ].map(([key, label]) => (
+                      {(
+                        [
+                          ["trend_weight", "趋势权重", 0, 1, 2, false],
+                          ["momentum_weight", "动量权重", 0, 1, 2, false],
+                          ["volume_weight", "量价权重", 0, 1, 2, false],
+                          ["strong_threshold", "偏强阈值", 50.1, 100, 1, false],
+                          ["weak_threshold", "偏弱阈值", 0, 49.9, 1, false],
+                          ["cooldown_minutes", "普通提醒冷却 / 分钟", 1, 1440, 0, true],
+                        ] as const
+                      ).map(([key, label, lo, hi, prec, isInt]) => (
                         <label className="field" key={key}>
                           {label}
-                          <input
-                            type="number"
-                            step="any"
+                          <BufferedNumberInput
+                            fieldId={key}
+                            registry={numRegistryRef.current}
+                            min={lo}
+                            max={hi}
+                            precision={prec}
+                            integer={isInt}
                             value={data.settings.rules[key]}
-                            onChange={(e) =>
-                              patch("rules", key, Number(e.target.value))
-                            }
+                            ariaLabel={label}
+                            onCommit={(v) => patch("rules", key, v)}
                           />
                         </label>
                       ))}
