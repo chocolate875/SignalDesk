@@ -38,14 +38,16 @@ export default function SettingsPanel({
   onClose,
   notify,
   first,
+  initialTab = "general",
 }: {
   onClose: () => void;
   notify: (s: string) => void;
   first: boolean;
+  initialTab?: string;
 }) {
   const [data, setData] = useState<any>(null);
   const numRegistryRef = useRef<NumericFieldRegistry>(new NumericFieldRegistry());
-  const [tab, setTab] = useState("general");
+  const [tab, setTab] = useState(initialTab);
   const [busy, setBusy] = useState(false);
   const [qqSecret, setQQSecret] = useState("");
   const [brokerPlatform, setBrokerPlatform] = useState<string | null>(null);
@@ -525,17 +527,13 @@ export default function SettingsPanel({
                       <input
                         type="text"
                         value={data.settings.strategies_dir ?? ""}
-                        placeholder={
-                          data.default_strategies_directory
-                            ? `默认：${data.default_strategies_directory}`
-                            : "留空默认放在项目根目录 strategies/（已被 .gitignore 忽略）"
-                        }
+                        placeholder="默认：<项目安装目录>/strategies（留空自动跟随项目安装目录）"
                         onChange={(e) =>
                           patch(null, "strategies_dir", e.target.value)
                         }
                       />
                       <small className="muted">
-                        当前生效目录：
+                        当前生效目录（自动跟随项目安装目录）：
                         <code>
                           {data.settings.strategies_dir?.trim()
                             ? data.settings.strategies_dir.trim()
@@ -543,7 +541,7 @@ export default function SettingsPanel({
                               data.default_strategies_directory ||
                               "strategies/"}
                         </code>
-                        （默认放在项目目录且已被 <code>.gitignore</code> 忽略，支持绝对路径或相对项目根目录的路径，方便 IDE / Agent 直接读写）
+                        （已被 <code>.gitignore</code> 忽略，支持绝对路径或相对项目安装目录的路径，方便 IDE / Agent 直接读写）
                       </small>
                     </div>
                     <div className="notice">

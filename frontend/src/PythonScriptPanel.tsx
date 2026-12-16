@@ -12,6 +12,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import MarkdownView from "./MarkdownView";
 import type {
   CausalityCheckResult,
   LocalScriptsList,
@@ -83,6 +84,13 @@ export default function PythonScriptPanel({
   const [docsLoading, setDocsLoading] = useState(false);
   const [docsContent, setDocsContent] = useState("");
   const [docsQuery, setDocsQuery] = useState("");
+  const [confirmDeleteFile, setConfirmDeleteFile] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!confirmDeleteFile) return;
+    const t = window.setTimeout(() => setConfirmDeleteFile(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [confirmDeleteFile]);
 
   const openOfflineDocs = useCallback(async () => {
     setDocsOpen(true);
@@ -358,7 +366,10 @@ export default function PythonScriptPanel({
           <span className="py-sub-label">本地 .py 文件（可直接由 IDE / Agent 编辑）</span>
           <div className="py-chip-list">
             {list.files.map((f) => (
-              <span key={f.filename} className="py-file-pill">
+              <span
+                key={f.filename}
+                className={`py-file-pill ${confirmDeleteFile === f.filename ? "confirming" : ""}`}
+              >
                 <button
                   type="button"
                   className={filename === f.filename ? "active" : ""}
@@ -367,14 +378,37 @@ export default function PythonScriptPanel({
                 >
                   {f.filename}
                 </button>
-                <button
-                  type="button"
-                  className="py-del-x"
-                  aria-label={`删除 ${f.filename}`}
-                  onClick={() => handleDelete(f.filename)}
-                >
-                  <Trash2 size={11} aria-hidden="true" />
-                </button>
+                {confirmDeleteFile === f.filename ? (
+                  <span className="py-del-inline-confirm" role="group" aria-label={`确认删除 ${f.filename}`}>
+                    <button
+                      type="button"
+                      className="py-del-yes"
+                      onClick={() => {
+                        setConfirmDeleteFile(null);
+                        void handleDelete(f.filename);
+                      }}
+                    >
+                      确认删
+                    </button>
+                    <button
+                      type="button"
+                      className="py-del-no"
+                      onClick={() => setConfirmDeleteFile(null)}
+                    >
+                      取消
+                    </button>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="py-del-x"
+                    aria-label={`删除 ${f.filename}`}
+                    title={`删除本地脚本 ${f.filename}（需二次确认）`}
+                    onClick={() => setConfirmDeleteFile(f.filename)}
+                  >
+                    <Trash2 size={11} aria-hidden="true" />
+                  </button>
+                )}
               </span>
             ))}
           </div>
@@ -533,14 +567,25 @@ export default function PythonScriptPanel({
               {docsLoading ? (
                 <p className="muted">正在载入离线开发手册…</p>
               ) : (
-                <pre className="py-docs-pre">
-                  {docsQuery.trim()
-                    ? docsContent
-                        .split(/\n(?=## )/)
-                        .filter((sec) => sec.toLowerCase().includes(docsQuery.trim().toLowerCase()))
-                        .join("\n\n") || "未匹配到包含该关键字的章节。"
-                    : docsContent}
-                </pre>
+                <MarkdownView
+                  markdown={
+                    docsQuery.trim()
+                      ? docsContent
+                          .split(/\n(?=## )/)
+                          .filter((sec) => sec.toLowerCase().includes(docsQuery.trim().toLowerCase()))
+                          .join("\n\n") || "未匹配到包含该关键字的章节。"
+                      : docsContent
+                  }
+                  onUseExampleCode={(exCode, exName) => {
+                    applyLoadedScript({
+                      filename: exName,
+                      code: exCode,
+                      source: "template",
+                    });
+                    setDocsOpen(false);
+                    onNotice(`已从开发手册载入示例「${exName}」`);
+                  }}
+                />
               )}
             </div>
           </section>

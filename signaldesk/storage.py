@@ -333,7 +333,29 @@ class Store:
     def delete_experiment(self, exp_id: str) -> bool:
         with self.lock, self.db:
             cur = self.db.execute("DELETE FROM backtest_experiments WHERE id=?", (exp_id,))
+            self.db.execute("DELETE FROM kv WHERE key=?", (f"exp-result:{exp_id}",))
             return cur.rowcount > 0
+
+    def save_experiment_result(self, exp_id: str, result: dict) -> None:
+        """持久化实验完整回测快照，供「回看结果」与相同仿真缓存零重算直读。"""
+        self.set(f"exp-result:{exp_id}", result)
+
+    def get_experiment_result(self, exp_id: str) -> dict | None:
+        val = self.get(f"exp-result:{exp_id}")
+        return val if isinstance(val, dict) else None
+
+    def has_experiment_result_ids(self, exp_ids: list[str]) -> set[str]:
+        if not exp_ids:
+            return set()
+        keys = [f"exp-result:{eid}" for eid in exp_ids]
+        placeholders = ",".join("?" for _ in keys)
+        with self.lock:
+            rows = self.db.execute(
+                f"SELECT key FROM kv WHERE key IN ({placeholders})",
+                keys,
+            ).fetchall()
+        prefix_len = len("exp-result:")
+        return {str(r[0])[prefix_len:] for r in rows}
 
     def count_experiments_by_universe(self, universe_key: str) -> int:
         with self.lock:

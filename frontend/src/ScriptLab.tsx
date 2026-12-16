@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   BarChart3,
+  Bot,
   Calendar,
   Code2,
   GitCompareArrows,
@@ -71,6 +72,8 @@ type Props = {
   computeJobs?: ComputeJobsController;
   notify?: (msg: string) => void;
   jumpSignal?: { seq: number; stageTab?: string } | null;
+  agentApiEnabled?: boolean;
+  onOpenAgentSettings?: () => void;
 };
 
 const EMPTY_SYMBOLS: string[] = [];
@@ -333,10 +336,9 @@ function fmtNum(v: number | null | undefined, digits = 2): string {
   return v.toFixed(digits);
 }
 
-function pctToneClass(v: number | null | undefined, reverse: boolean): string {
-  if (v == null || !Number.isFinite(v) || Math.abs(v) < 1e-9) return "";
-  const up = v > 0;
-  return up ? (reverse ? "down" : "up") : reverse ? "up" : "down";
+function pctToneClass(v: number | null | undefined): string {
+  if (v == null || !Number.isFinite(v) || Math.abs(v) < 1e-6) return "";
+  return v > 0 ? "quote-up" : "quote-down";
 }
 
 function sourceBadgeLabel(src: ConfigFieldSource): string {
@@ -355,6 +357,8 @@ export function ScriptLab({
   computeJobs,
   notify,
   jumpSignal = null,
+  agentApiEnabled = true,
+  onOpenAgentSettings,
 }: Props) {
   const [pyFilename, setPyFilename] = useState("dual_momentum_rotation.py");
   const [pyCode, setPyCode] = useState("");
@@ -779,6 +783,31 @@ export function ScriptLab({
     [pushNotice],
   );
 
+  const handleViewExperiment = useCallback(
+    (exp: ExperimentRecord, res: BacktestResult) => {
+      const targetFile = exp.script_file || pyFilename || "inline_strategy.py";
+      const key = targetFile.trim() || "__inline__";
+      if (exp.script_file) setPyFilename(exp.script_file);
+      if (exp.script_code) {
+        setPyCode(exp.script_code);
+        setLastRunCodeByScript((prev) => ({ ...prev, [key]: exp.script_code! }));
+      }
+      if (exp.hypothesis) setPyHypothesis(exp.hypothesis);
+      if (exp.start_date) setStartDate(exp.start_date);
+      if (exp.end_date) setEndDate(exp.end_date);
+      if (exp.start_date || exp.end_date) setDatePreset("custom");
+      setResultsByScript((prev) => ({ ...prev, [key]: res }));
+      if (res.causality_check) {
+        setCausalityByScript((prev) => ({ ...prev, [key]: res.causality_check! }));
+      }
+      setStageTab("curve");
+      const rangeTxt =
+        exp.start_date && exp.end_date ? `（${exp.start_date} ~ ${exp.end_date}）` : "";
+      pushNotice(`已直接回看第 ${exp.trial_count} 轮实验结果${rangeTxt}`);
+    },
+    [pushNotice, pyFilename],
+  );
+
   const headline = result?.headline;
   const metrics = result?.metrics;
   const tradeStats = result?.trade_stats;
@@ -800,6 +829,17 @@ export function ScriptLab({
             <Code2 size={14} aria-hidden="true" />
             <span>Python 自由脚本</span>
           </span>
+          {onOpenAgentSettings && (
+            <button
+              type="button"
+              className={`bt-agent-pill ${agentApiEnabled ? "enabled" : "disabled"}`}
+              onClick={onOpenAgentSettings}
+              title="本机外部 Agent 可通过脱敏接口编写并运行脚本、驱动本画布（点击前往「设置 → Agent 接口」）"
+            >
+              <Bot size={13} aria-hidden="true" />
+              <span>{agentApiEnabled ? "支持 Agent 操控" : "Agent 接口已关闭"}</span>
+            </button>
+          )}
         </div>
         <div className="bt-cmd-dates" aria-label="脚本回测时间区间">
           <div className="bt-date-presets" role="group" aria-label="快捷回测时间区间">
@@ -1456,6 +1496,11 @@ export function ScriptLab({
                           )}
                         </span>
                       )}
+                      {result.cached_hit && (
+                        <span className="bt-meta-pill tone-cache" title="参数、脚本与行情均未变化，已直接读取本地缓存结果免重复计算">
+                          相同仿真直读 · 免重算
+                        </span>
+                      )}
                       {codeChangedSinceRun && (
                         <span className="bt-meta-pill tone-warn">代码已编辑 · 点「重跑脚本」刷新</span>
                       )}
@@ -1465,21 +1510,36 @@ export function ScriptLab({
                   <div className="bt-kpi-grid">
                     <article className="bt-kpi-card">
                       <div className="bt-kpi-label">脚本累计收益</div>
-                      <div className={`bt-kpi-value tabular ${pctToneClass(headline?.total_return_pct, reverse)}`}>
+                      <div className={`bt-kpi-value tabular ${pctToneClass(headline?.total_return_pct)}`}>
                         {fmtPct(headline?.total_return_pct, 1)}
                       </div>
                       <div className="bt-kpi-sub tabular">
-                        <span>年化 {fmtPct(headline?.cagr_pct, 1)}</span>
+                        <span>
+                          年化{" "}
+                          <b className={pctToneClass(headline?.cagr_pct)}>
+                            {fmtPct(headline?.cagr_pct, 1)}
+                          </b>
+                        </span>
                         <span>·</span>
-                        <span>一直持有 {fmtPct(headline?.buy_hold_total_return_pct, 1)}</span>
+                        <span>
+                          一直持有{" "}
+                          <b className={pctToneClass(headline?.buy_hold_total_return_pct)}>
+                            {fmtPct(headline?.buy_hold_total_return_pct, 1)}
+                          </b>
+                        </span>
                       </div>
                       <div className="bt-kpi-foot tabular">
-                        同期 {result.benchmark_label} {fmtPct(headline?.benchmark_total_return_pct, 1)}
+                        同期 {result.benchmark_label}{" "}
+                        <b className={pctToneClass(headline?.benchmark_total_return_pct)}>
+                          {fmtPct(headline?.benchmark_total_return_pct, 1)}
+                        </b>
                       </div>
                     </article>
                     <article className="bt-kpi-card">
                       <div className="bt-kpi-label">最大回撤</div>
-                      <div className="bt-kpi-value tabular">{fmtPct(headline?.max_drawdown_pct, 1, false)}</div>
+                      <div className="bt-kpi-value tabular tone-text-danger">
+                        {fmtPct(headline?.max_drawdown_pct, 1, false)}
+                      </div>
                       <div className="bt-kpi-sub tabular">
                         最长套牢 {headline?.max_underwater_days ?? "—"} 个交易日
                       </div>
@@ -1506,8 +1566,14 @@ export function ScriptLab({
                         </span>
                       </div>
                       <div className="bt-kpi-sub tabular">
-                        前段年化 {fmtPct(splitDiag?.in_sample?.cagr_pct, 1)} → 近段{" "}
-                        {fmtPct(splitDiag?.out_sample?.cagr_pct, 1)}
+                        前段年化{" "}
+                        <b className={pctToneClass(splitDiag?.in_sample?.cagr_pct)}>
+                          {fmtPct(splitDiag?.in_sample?.cagr_pct, 1)}
+                        </b>{" "}
+                        → 近段{" "}
+                        <b className={pctToneClass(splitDiag?.out_sample?.cagr_pct)}>
+                          {fmtPct(splitDiag?.out_sample?.cagr_pct, 1)}
+                        </b>
                       </div>
                       <div className="bt-kpi-foot tabular">
                         {splitDiag?.split_date ? `近段：${splitDiag.split_date} 起` : "需更长历史评估"}
@@ -1587,7 +1653,9 @@ export function ScriptLab({
                                 <td><code>{tr.tranche_id || "—"}</code></td>
                                 <td>{tr.exec_date}</td>
                                 <td>{tr.symbol.replace(/\.US$/, "")}</td>
-                                <td>{tr.side === "BUY" ? "买入" : "卖出"}</td>
+                                <td className={tr.side === "BUY" ? "quote-up" : "quote-down"}>
+                                  <b>{tr.side === "BUY" ? "买入" : "卖出"}</b>
+                                </td>
                                 <td>{tr.filled_qty}</td>
                                 <td>{tr.fill_price != null ? tr.fill_price.toFixed(2) : "—"}</td>
                                 <td>{tr.fee.toFixed(2)}</td>
@@ -1639,6 +1707,7 @@ export function ScriptLab({
               refreshToken={expRefreshToken}
               onCompareResult={handleCompareExperimentsResult}
               onRollbackCode={handleRollbackExperiment}
+              onViewExperiment={handleViewExperiment}
             />
           )}
 
@@ -1686,11 +1755,11 @@ export function ScriptLab({
                         {(compareResult.series ?? []).map((s) => (
                           <tr key={s.label}>
                             <td>{s.label}</td>
-                            <td className={pctToneClass(s.total_return_pct, reverse)}>
+                            <td className={pctToneClass(s.total_return_pct)}>
                               {fmtPct(s.total_return_pct, 1)}
                             </td>
-                            <td className={pctToneClass(s.cagr_pct, reverse)}>{fmtPct(s.cagr_pct, 1)}</td>
-                            <td>{fmtPct(s.max_drawdown_pct, 1, false)}</td>
+                            <td className={pctToneClass(s.cagr_pct)}>{fmtPct(s.cagr_pct, 1)}</td>
+                            <td className="tone-text-danger">{fmtPct(s.max_drawdown_pct, 1, false)}</td>
                             <td>{fmtNum(s.sharpe, 2)}</td>
                             <td>{s.split_label || "—"}</td>
                           </tr>
@@ -1718,13 +1787,22 @@ export function ScriptLab({
               ) : (
                 <div className="bt-report-body">
                   <div className="bt-metrics-grid tabular">
-                    <div><span>年化收益 (CAGR)</span><b>{fmtPct(metrics?.cagr_pct, 2)}</b></div>
+                    <div>
+                      <span>年化收益 (CAGR)</span>
+                      <b className={pctToneClass(metrics?.cagr_pct)}>{fmtPct(metrics?.cagr_pct, 2)}</b>
+                    </div>
                     <div><span>年化波动率</span><b>{fmtPct(metrics?.ann_vol_pct, 2, false)}</b></div>
                     <div><span>夏普比率 (Sharpe)</span><b>{fmtNum(metrics?.sharpe, 2)}</b></div>
                     <div><span>索提诺比率 (Sortino)</span><b>{fmtNum(metrics?.sortino, 2)}</b></div>
                     <div><span>卡玛比率 (Calmar)</span><b>{fmtNum(metrics?.calmar, 2)}</b></div>
-                    <div><span>最大回撤</span><b>{fmtPct(metrics?.max_drawdown_pct, 2, false)}</b></div>
-                    <div><span>CAPM Alpha</span><b>{fmtPct(metrics?.alpha_pct, 2)}</b></div>
+                    <div>
+                      <span>最大回撤</span>
+                      <b className="tone-text-danger">{fmtPct(metrics?.max_drawdown_pct, 2, false)}</b>
+                    </div>
+                    <div>
+                      <span>CAPM Alpha</span>
+                      <b className={pctToneClass(metrics?.alpha_pct)}>{fmtPct(metrics?.alpha_pct, 2)}</b>
+                    </div>
                     <div><span>CAPM Beta</span><b>{fmtNum(metrics?.beta, 2)}</b></div>
                     <div><span>95% VaR / CVaR</span><b>{fmtPct(metrics?.var95_pct, 2, false)} / {fmtPct(metrics?.cvar95_pct, 2, false)}</b></div>
                     <div><span>年化换手率</span><b>{tradeStats?.ann_turnover_pct != null ? `${tradeStats.ann_turnover_pct.toFixed(1)}%` : "—"}</b></div>
@@ -1744,7 +1822,7 @@ export function ScriptLab({
                           {yearlyRows.map((yr) => (
                             <tr key={yr.year}>
                               <td>{yr.year}</td>
-                              <td className={pctToneClass(yr.return_pct, reverse)}>{fmtPct(yr.return_pct, 1)}</td>
+                              <td className={pctToneClass(yr.return_pct)}>{fmtPct(yr.return_pct, 1)}</td>
                             </tr>
                           ))}
                         </tbody>

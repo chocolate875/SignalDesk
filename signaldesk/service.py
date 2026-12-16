@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import math
@@ -85,10 +86,10 @@ from .research import (
     research_context,
 )
 from .script_runner import (
-    apply_script_config_defaults,
     delete_local_script,
     list_local_scripts,
     read_local_script,
+    resolve_script_config_with_sources,
     resolve_script_source,
     run_causality_check,
     run_python_horizon_matrix,
@@ -144,6 +145,8 @@ class Monitor:
         self.live_eval_cache = {}
         self.horizon_prepared_cache: dict[tuple, object] = {}
         self.horizon_result_cache: dict[str, dict] = {}
+        self.backtest_result_cache: dict[str, dict] = {}
+        self.python_result_cache: dict[str, dict] = {}
         self.workbench_revision = 0
         self.workbench_state: dict[str, object] = self._initial_workbench_state()
         self.script_jobs: dict[str, dict] = {}
@@ -3340,6 +3343,35 @@ class Monitor:
         )
         names = self._names_lookup(mode)
         lot_sizes = self._lot_sizes_lookup()
+
+        # 构造严格因果仿真缓存键：同一策略/参数/标的/时间区间且底层行情与宏观未变化时直接读取，免重复计算
+        sym_sigs = {sym: self._frame_fingerprint(frames_by_symbol.get(sym)) for sym in sorted(frames_by_symbol)}
+        bm_sigs = {sym: self._frame_fingerprint(benchmark_frames.get(sym)) for sym in sorted(benchmark_frames)}
+        bt_key_payload = json.dumps(
+            {
+                "v": BACKTEST_VERSION,
+                "mode": mode,
+                "rules": self.settings.rules.model_dump(),
+                "req": resolved.model_dump(),
+                "sym_sigs": sym_sigs,
+                "bm_sigs": bm_sigs,
+                "fred_sig": (
+                    f"demo:{utcnow().strftime('%Y-%m-%d')}"
+                    if mode == "demo"
+                    else ((fred_bundle or {}).get("fetched_at") if fred_bundle else None)
+                ),
+                "lot_sizes": {s: lot_sizes.get(s) for s in sorted(frames_by_symbol)},
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        bt_cache_key = hashlib.sha256(bt_key_payload.encode("utf-8")).hexdigest()
+        with self.frame_lock:
+            cached_bt = self.backtest_result_cache.get(bt_cache_key)
+        if cached_bt is not None:
+            _emit(100, "已完成", "命中相同仿真缓存，已直接读取结果")
+            return {**copy.deepcopy(cached_bt), "cached_hit": True}
+
         _emit(62, "执行回测", f"模拟 {len(frames_by_symbol)} 只标的策略信号与资金曲线")
         result = await asyncio.to_thread(
             run_backtest,
@@ -3355,6 +3387,11 @@ class Monitor:
             if not result.get("available"):
                 details = "；".join(f"{sym}：{msg}" for sym, msg in missing_reasons.items())
                 result["reason"] = details
+        if result.get("available"):
+            with self.frame_lock:
+                if len(self.backtest_result_cache) >= 32:
+                    self.backtest_result_cache.pop(next(iter(self.backtest_result_cache)))
+                self.backtest_result_cache[bt_cache_key] = copy.deepcopy(result)
         _emit(100, "已完成", "策略回测完成")
         return result
 
@@ -3858,6 +3895,12 @@ class Monitor:
             "equity_curve": eq_compact,
         }
         self.store.save_experiment(record)
+        try:
+            snap = {k: v for k, v in result.items() if k != "experiment"}
+            snap["experiment_id"] = exp_id
+            self.store.save_experiment_result(exp_id, snap)
+        except Exception:
+            pass
         return record
 
     async def run_python_strategy_job(
@@ -3883,7 +3926,9 @@ class Monitor:
             strategies_root=s_root,
         )
         ast_info = validate_python_script_ast(code)
-        eff_req = apply_script_config_defaults(req, ast_info.get("declared_config") or {})
+        eff_req, eff_cfg_preview, eff_sources_preview = resolve_script_config_with_sources(
+            req, ast_info.get("declared_config") or {}
+        )
         raw_syms = [normalize_symbol(s) for s in (req.symbols or ast_info["declared_universe"])]
         symbols = list(dict.fromkeys(s for s in raw_syms if s))[:30]
         if not symbols:
@@ -3916,6 +3961,59 @@ class Monitor:
                     benchmark_frames[bm_sym] = bm_df
 
         fred_bundle = demo_fred_bundle(utcnow()) if mode == "demo" else self.store.get("macro-fred:live")
+        lot_sizes = self._lot_sizes_lookup()
+
+        # 相同脚本 + 相同生效参数 + 相同时间区间 + 相同底层行情：直接命中仿真缓存，免重复跑沙箱与因果体检
+        py_sim_key: str | None = None
+        if not (ast_info.get("declared_config_errors") or []):
+            py_key_payload = json.dumps(
+                {
+                    "v": BACKTEST_VERSION,
+                    "mode": mode,
+                    "code_hash": ast_info.get("code_hash") or "",
+                    "symbols": symbols,
+                    "start_date": req.start_date,
+                    "end_date": req.end_date,
+                    "effective_config": eff_cfg_preview,
+                    "config_sources": eff_sources_preview,
+                    "check_causality": bool(req.check_causality),
+                    "sym_sigs": {s: self._frame_fingerprint(frames_by_symbol.get(s)) for s in sorted(frames_by_symbol)},
+                    "bm_sigs": {s: self._frame_fingerprint(benchmark_frames.get(s)) for s in sorted(benchmark_frames)},
+                    "fred_sig": (
+                        f"demo:{utcnow().strftime('%Y-%m-%d')}"
+                        if mode == "demo"
+                        else ((fred_bundle or {}).get("fetched_at") if fred_bundle else None)
+                    ),
+                    "lot_sizes": {s: lot_sizes.get(s) for s in sorted(frames_by_symbol)},
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+            py_sim_key = hashlib.sha256(py_key_payload.encode("utf-8")).hexdigest()
+            cached_py: dict | None = None
+            with self.frame_lock:
+                cached_py = self.python_result_cache.get(py_sim_key)
+            if cached_py is None:
+                persisted_map = self.store.get("python-sim-cache-index") or {}
+                if isinstance(persisted_map, dict):
+                    mapped_exp_id = persisted_map.get(py_sim_key)
+                    if isinstance(mapped_exp_id, str) and mapped_exp_id:
+                        snap_disk = self.store.get_experiment_result(mapped_exp_id)
+                        exp_meta = self.store.get_experiment(mapped_exp_id)
+                        if isinstance(snap_disk, dict) and snap_disk.get("available"):
+                            cached_py = copy.deepcopy(snap_disk)
+                            if exp_meta:
+                                cached_py["experiment"] = {
+                                    k: v for k, v in exp_meta.items() if k not in {"equity_curve", "script_code"}
+                                }
+            if cached_py is not None:
+                _emit(100, "已完成", "命中相同仿真缓存，已直接读取结果")
+                out_cached = copy.deepcopy(cached_py)
+                out_cached["cached_hit"] = True
+                if missing_reasons:
+                    out_cached["missing_reasons"] = missing_reasons
+                return out_cached
+
         result = await asyncio.to_thread(
             run_python_strategy,
             req,
@@ -3925,7 +4023,7 @@ class Monitor:
             benchmark_frames=benchmark_frames,
             fred_bundle=fred_bundle,
             names_by_symbol=self._names_lookup(mode),
-            lot_sizes=self._lot_sizes_lookup(),
+            lot_sizes=lot_sizes,
             progress_cb=progress_cb,
         )
         if missing_reasons:
@@ -3953,6 +4051,23 @@ class Monitor:
                 capital_config=eff_cfg_save,
             )
             result["experiment"] = {k: v for k, v in exp.items() if k not in {"equity_curve", "script_code"}}
+            if py_sim_key:
+                try:
+                    idx_map = self.store.get("python-sim-cache-index") or {}
+                    if not isinstance(idx_map, dict):
+                        idx_map = {}
+                    idx_map[py_sim_key] = exp["id"]
+                    if len(idx_map) > 60:
+                        for old_k in list(idx_map.keys())[: len(idx_map) - 60]:
+                            idx_map.pop(old_k, None)
+                    self.store.set("python-sim-cache-index", idx_map)
+                except Exception:
+                    pass
+        if result.get("available") and py_sim_key:
+            with self.frame_lock:
+                if len(self.python_result_cache) >= 32:
+                    self.python_result_cache.pop(next(iter(self.python_result_cache)))
+                self.python_result_cache[py_sim_key] = copy.deepcopy(result)
         _emit(100, "已完成", "脚本回测完成")
         return result
 
@@ -4297,9 +4412,10 @@ class Monitor:
 
     def list_experiments(self, limit: int = 80) -> dict:
         rows = self.store.list_experiments(limit=limit)
-        # 列表接口省略大净值曲线，保留代码供前端一键回滚查看
+        snap_ids = self.store.has_experiment_result_ids([str(r.get("id") or "") for r in rows])
+        # 列表接口省略大净值曲线，保留代码与快照状态供前端一键回看与代码回滚
         slim = [
-            {k: v for k, v in r.items() if k != "equity_curve"}
+            {**{k: v for k, v in r.items() if k != "equity_curve"}, "has_snapshot": str(r.get("id") or "") in snap_ids}
             for r in rows
         ]
         universe_counts: dict[str, int] = {}
@@ -4313,8 +4429,38 @@ class Monitor:
             "max_universe_trials": max(universe_counts.values()) if universe_counts else 0,
         }
 
+    def get_experiment_result(self, exp_id: str) -> dict | None:
+        exp = self.store.get_experiment(exp_id)
+        if exp is None:
+            return None
+        snap = self.store.get_experiment_result(exp_id)
+        if snap is None:
+            return {
+                "available": False,
+                "reason": "该历史实验记录早于快照归档版本，无完整回放结果；可点击「回滚载入代码」重新运行。",
+                "experiment": {k: v for k, v in exp.items() if k != "equity_curve"},
+            }
+        return {
+            **snap,
+            "cached_hit": True,
+            "experiment": {k: v for k, v in exp.items() if k != "equity_curve"},
+        }
+
     def delete_experiment(self, exp_id: str) -> bool:
-        return self.store.delete_experiment(exp_id)
+        deleted = self.store.delete_experiment(exp_id)
+        if deleted:
+            with self.frame_lock:
+                self.python_result_cache = {
+                    k: v
+                    for k, v in self.python_result_cache.items()
+                    if (v.get("experiment") or {}).get("id") != exp_id
+                }
+            idx_map = self.store.get("python-sim-cache-index")
+            if isinstance(idx_map, dict):
+                cleaned = {k: v for k, v in idx_map.items() if v != exp_id}
+                if len(cleaned) != len(idx_map):
+                    self.store.set("python-sim-cache-index", cleaned)
+        return deleted
 
     def compare_experiments_job(self, req: ExperimentCompareRequest) -> dict:
         """直接基于实验账本持久化净值曲线构建多方案同屏 PK 对比。"""

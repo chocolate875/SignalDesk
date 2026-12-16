@@ -669,3 +669,63 @@ def test_docs_agent_workbench_api_examples_execute_against_live_app(tmp_path, mo
         assert d_follow["config_sources"]["fee_model"] == "script"
         assert d_follow["config_sources"]["share_rounding"] == "script"
         assert d_follow["config_sources"]["benchmark"] == "default"
+
+        # 端到端校验：相同时间区间相同仿真直读缓存（免重算 + 不重复入账）+ 实验账本回看快照与清理
+        py_body = {
+            "script_code": (
+                'UNIVERSE = ["NVDA.US"]\n'
+                'CONFIG = {"initial_capital": 5000, "fee_model": "longbridge", "share_rounding": "lot"}\n'
+                'def on_bar(ctx):\n    return {"NVDA.US": 0.8}\n'
+            ),
+            "start_date": "2025-01-02",
+            "end_date": "2026-06-30",
+            "check_causality": False,
+            "save_experiment": True,
+        }
+        r1 = admin_client.post("/api/backtest/run-python", json=py_body)
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["available"] is True
+        assert not d1.get("cached_hit")
+        exp_id = d1["experiment"]["id"]
+
+        # 第二次相同仿真直接命中缓存且不新增重复实验记录
+        r2 = admin_client.post("/api/backtest/run-python", json=py_body)
+        assert r2.status_code == 200
+        d2 = r2.json()
+        assert d2["available"] is True
+        assert d2.get("cached_hit") is True
+        assert d2["headline"]["total_return_pct"] == d1["headline"]["total_return_pct"]
+        assert d2["experiment"]["id"] == exp_id
+
+        # 实验账本标记 has_snapshot 并支持 GET /api/backtest/experiments/{id}/result 直接回看
+        exp_list = admin_client.get("/api/backtest/experiments").json()["experiments"]
+        matched = [e for e in exp_list if e["id"] == exp_id]
+        assert len(matched) == 1
+        assert matched[0]["has_snapshot"] is True
+        assert matched[0]["start_date"] == d1["start_date"]
+        assert matched[0]["end_date"] == d1["end_date"]
+
+        r_view = admin_client.get(f"/api/backtest/experiments/{exp_id}/result")
+        assert r_view.status_code == 200
+        d_view = r_view.json()
+        assert d_view["available"] is True
+        assert d_view["cached_hit"] is True
+        assert d_view["headline"]["total_return_pct"] == d1["headline"]["total_return_pct"]
+
+        # 删除实验同步清理归档快照
+        assert admin_client.delete(f"/api/backtest/experiments/{exp_id}").status_code == 200
+        assert admin_client.get(f"/api/backtest/experiments/{exp_id}/result").status_code == 404
+
+        # 内置策略相同仿真同样命中缓存直读
+        bt_body = {
+            "strategy_id": "ma200_trend",
+            "items": [{"symbol": "NVDA.US", "weight": 1.0}],
+            "start_date": "2025-01-02",
+            "end_date": "2026-06-30",
+        }
+        b1 = admin_client.post("/api/backtest", json=bt_body).json()
+        assert b1["available"] is True and not b1.get("cached_hit")
+        b2 = admin_client.post("/api/backtest", json=bt_body).json()
+        assert b2["available"] is True and b2.get("cached_hit") is True
+        assert b2["headline"]["total_return_pct"] == b1["headline"]["total_return_pct"]

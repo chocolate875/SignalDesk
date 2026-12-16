@@ -233,7 +233,12 @@ export default function WeightStackChart({
   if (!capitalSummary && !hasWeights && !hasPlot) return null;
 
   const netPos = (capitalSummary?.net_profit ?? 0) >= 0;
-  const pnlClass = netPos ? (reverse ? "down" : "up") : reverse ? "up" : "down";
+  const pnlClass =
+    Math.abs(capitalSummary?.net_profit ?? 0) < 1e-6
+      ? ""
+      : netPos
+        ? "quote-up"
+        : "quote-down";
 
   return (
     <div className="bt-exec-extras">
@@ -269,7 +274,7 @@ export default function WeightStackChart({
             </div>
             <div className="bt-cap-cell">
               <span>净盈亏</span>
-              <b className={pnlClass === "up" ? "quote-up" : "quote-down"}>
+              <b className={pnlClass}>
                 {capitalSummary.net_profit >= 0 ? "+" : ""}
                 {fmtMoney(capitalSummary.net_profit)}
               </b>

@@ -652,6 +652,7 @@ export default function App() {
   const [selected, setSelected] = useState("NVDA.US");
   const [detail, setDetail] = useState<Detail | null>(null);
   const [settings, setSettings] = useState(false);
+  const [settingsTab, setSettingsTab] = useState("general");
   const [first, setFirst] = useState(!localStorage.getItem("sd-onboarded"));
   const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
   const [dockJumpSignal, setDockJumpSignal] = useState<{
@@ -822,7 +823,12 @@ export default function App() {
     if (lanView) notify("局域网看板为只读，请在主机上操作");
     else action();
   };
-  const openSettings = () => runLocal(() => setSettings(true));
+  const openSettingsTab = (initialTab: string) =>
+    runLocal(() => {
+      setSettingsTab(initialTab);
+      setSettings(true);
+    });
+  const openSettings = () => openSettingsTab("general");
   const openEditor = (value: NonNullable<typeof editor>) => runLocal(() => setEditor(value));
 
   useEffect(() => {
@@ -2061,6 +2067,8 @@ export default function App() {
                     switchWorkspaceView("monitor");
                     if (isMobile) setMobileTab("chart");
                   }}
+                  agentApiEnabled={data?.channels?.agent_api?.enabled !== false}
+                  onOpenAgentSettings={() => openSettingsTab("agent_api")}
                 />
               </ErrorBoundary>
             </div>
@@ -2085,6 +2093,8 @@ export default function App() {
                   jumpSignal={
                     dockJumpSignal?.subView === "scripts" ? dockJumpSignal : null
                   }
+                  agentApiEnabled={data?.channels?.agent_api?.enabled !== false}
+                  onOpenAgentSettings={() => openSettingsTab("agent_api")}
                 />
               </ErrorBoundary>
             </div>
@@ -2163,7 +2173,12 @@ export default function App() {
       </nav>
 
       {settings && (
-        <SettingsPanel onClose={closeSettings} notify={notify} first={first} />
+        <SettingsPanel
+          onClose={closeSettings}
+          notify={notify}
+          first={first}
+          initialTab={settingsTab}
+        />
       )}
 
       {editor && (

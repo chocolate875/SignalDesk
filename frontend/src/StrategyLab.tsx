@@ -9,8 +9,6 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
-  Code2,
-  Copy,
   GitCompareArrows,
   Grid2x2,
   Layers,
@@ -21,7 +19,6 @@ import {
   Search,
   ShieldCheck,
   SlidersHorizontal,
-  Terminal,
   Trash2,
   TrendingUp,
   X,
@@ -79,6 +76,8 @@ type Props = {
   notify?: (msg: string) => void;
   jumpSignal?: { seq: number; stageTab?: string } | null;
   onJumpMonitor?: (symbol: string) => void;
+  agentApiEnabled?: boolean;
+  onOpenAgentSettings?: () => void;
 };
 
 const WORKBENCH_ACTION_LABELS: Record<string, string> = {
@@ -345,6 +344,8 @@ export function StrategyLab({
   notify,
   jumpSignal = null,
   onJumpMonitor,
+  agentApiEnabled = true,
+  onOpenAgentSettings,
 }: Props) {
   const [catalog, setCatalog] = useState<BacktestCatalog | null>(null);
   const [portfolios, setPortfolios] = useState<StrategyPortfolio[]>([]);
@@ -424,8 +425,6 @@ export function StrategyLab({
   // 本机 Agent 操控工作台联动状态与操作时间线
   const [agentActions, setAgentActions] = useState<WorkbenchActionRecord[]>([]);
   const [agentBarExpanded, setAgentBarExpanded] = useState(false);
-  const [agentApiOpen, setAgentApiOpen] = useState(false);
-  const [agentCopied, setAgentCopied] = useState<"" | "url" | "python" | "curl">("");
   const [externalHorizonSync, setExternalHorizonSync] = useState<{
     revision: number;
     matrix: HorizonMatrixResult | null;
@@ -913,41 +912,6 @@ export function StrategyLab({
     }
   }, [api]);
 
-  const copyAgentSnippet = useCallback(async (kind: "url" | "python" | "curl") => {
-    const base = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8765";
-    const text =
-      kind === "url"
-        ? `${base}/api/backtest/workbench/action`
-        : kind === "python"
-          ? [
-              "import httpx",
-              `c = httpx.Client(base_url="${base}", timeout=60, trust_env=False)`,
-              'c.get("/api/bootstrap").raise_for_status()',
-              'r = c.post("/api/backtest/workbench/action", json={',
-              '    "action": "run_backtest",',
-              '    "actor": "Agent",',
-              '    "note": "回测 NVDA 波浪回踩并展示 K 线复盘",',
-              '    "symbols": ["NVDA.US"],',
-              '    "strategy_id": "wave_pullback",',
-              '    "active_tab": "replay",',
-              "})",
-              "print(r.json()['action_record'])",
-            ].join("\n")
-          : [
-              `curl -s --noproxy 127.0.0.1 -c sd.cookie "${base}/api/bootstrap" > /dev/null`,
-              `curl -s --noproxy 127.0.0.1 -b sd.cookie -X POST "${base}/api/backtest/workbench/action" \\`,
-              '  -H "Content-Type: application/json" \\',
-              `  -d '{"action":"run_horizons","actor":"Agent","symbols":["NVDA.US","MSFT.US"],"strategy_id":"wave_pullback","horizon_months":12,"horizon_window_mode":"rolling"}'`,
-            ].join("\n");
-    try {
-      await navigator.clipboard.writeText(text);
-      setAgentCopied(kind);
-      window.setTimeout(() => setAgentCopied((cur) => (cur === kind ? "" : cur)), 2000);
-    } catch {
-      setNotice("复制失败，请手动选中文本复制");
-    }
-  }, []);
-
   // 首次进入策略页自动以默认策略 + 当前标的跑一次，避免空白屏
   useEffect(() => {
     if (!catalog || initialAutoRan.current || !items.length) return;
@@ -1412,7 +1376,18 @@ export function StrategyLab({
         <div className="bt-cmd-left">
           <div className="bt-cmd-brand">
             <h1>策略与回测</h1>
-            <span className="bt-version-pill">{catalog?.version ?? "bt-1.1.0"}</span>
+            <span className="bt-version-pill">{catalog?.version ?? "bt-2.0.0"}</span>
+            {onOpenAgentSettings && (
+              <button
+                type="button"
+                className={`bt-agent-pill ${agentApiEnabled ? "enabled" : "disabled"}`}
+                onClick={onOpenAgentSettings}
+                title="本机外部 Agent 可通过脱敏接口操控本工作台（点击前往「设置 → Agent 接口」）"
+              >
+                <Bot size={13} aria-hidden="true" />
+                <span>{agentApiEnabled ? "支持 Agent 操控" : "Agent 接口已关闭"}</span>
+              </button>
+            )}
           </div>
           {portfolios.length > 0 && (
             <select
@@ -1456,15 +1431,6 @@ export function StrategyLab({
           >
             <BookmarkPlus size={14} aria-hidden="true" />
             <span>保存组合</span>
-          </button>
-          <button
-            type="button"
-            className={`bt-link-btn ${agentApiOpen ? "active" : ""}`}
-            onClick={() => setAgentApiOpen((v) => !v)}
-            title="查看本机 Agent 操控策略工作台的本地 HTTP 接口"
-          >
-            <Terminal size={14} aria-hidden="true" />
-            <span>Agent 接口</span>
           </button>
         </div>
 
@@ -1541,77 +1507,6 @@ export function StrategyLab({
           </button>
         </div>
       </header>
-
-      {agentApiOpen && (
-        <section className="bt-agent-api-drawer" aria-label="本机 Agent 工作台操控接口说明">
-          <div className="bt-agent-api-head">
-            <div className="bt-agent-api-title">
-              <Bot size={15} aria-hidden="true" />
-              <strong>本机 Agent 策略工作台接口（实时联动界面）</strong>
-              <span className="bt-meta-pill">仅限 127.0.0.1 本机 · 局域网 403 · 与实盘隔离</span>
-            </div>
-            <button
-              type="button"
-              className="bt-icon-del"
-              aria-label="关闭 Agent 接口说明"
-              onClick={() => setAgentApiOpen(false)}
-            >
-              <X size={14} aria-hidden="true" />
-            </button>
-          </div>
-          <div className="bt-agent-api-body">
-            <div className="bt-agent-api-endpoints">
-              <div>
-                <span className="bt-http-tag get">GET</span>
-                <code>/api/backtest/workbench/schema</code>
-                <span>读取完整动作清单、因子目录与 JSON 示例</span>
-              </div>
-              <div>
-                <span className="bt-http-tag get">GET</span>
-                <code>/api/backtest/workbench</code>
-                <span>读取当前配置、最新回测 / 多起点结果与操作日志</span>
-              </div>
-              <div>
-                <span className="bt-http-tag post">POST</span>
-                <code>/api/backtest/workbench/action</code>
-                <span>
-                  执行 <code>configure</code> / <code>run_backtest</code> / <code>run_horizons</code> /{" "}
-                  <code>add_to_compare</code> / <code>switch_tab</code> 等并即时推送页面
-                </span>
-              </div>
-            </div>
-            <div className="bt-agent-api-actions">
-              <button
-                type="button"
-                className="bt-link-btn"
-                onClick={() => void copyAgentSnippet("url")}
-              >
-                <Copy size={13} aria-hidden="true" />
-                <span>{agentCopied === "url" ? "已复制地址" : "复制动作 URL"}</span>
-              </button>
-              <button
-                type="button"
-                className="bt-link-btn"
-                onClick={() => void copyAgentSnippet("python")}
-              >
-                <Code2 size={13} aria-hidden="true" />
-                <span>{agentCopied === "python" ? "已复制 Python" : "复制 Python 示例"}</span>
-              </button>
-              <button
-                type="button"
-                className="bt-link-btn"
-                onClick={() => void copyAgentSnippet("curl")}
-              >
-                <Terminal size={13} aria-hidden="true" />
-                <span>{agentCopied === "curl" ? "已复制 curl" : "复制 curl 示例"}</span>
-              </button>
-              <span className="bt-agent-api-hint">
-                调用前先 <code>GET /api/bootstrap</code> 获取本机 <code>signaldesk_session</code> Cookie。
-              </span>
-            </div>
-          </div>
-        </section>
-      )}
 
       {/* 双栏主体：左侧紧凑配置轨道 + 右侧分析画布 */}
       <div className="bt-workbench">
@@ -2596,6 +2491,11 @@ export function StrategyLab({
                         {result.cash_reserve_pct > 0 && (
                           <span className="bt-meta-pill">现金留存 {result.cash_reserve_pct}%</span>
                         )}
+                        {result.cached_hit && (
+                          <span className="bt-meta-pill tone-cache" title="相同策略、参数、时间区间与行情，已直接读取缓存免重复计算">
+                            相同仿真直读 · 免重算
+                          </span>
+                        )}
                         {result.overlays_enabled.map((ovName) => (
                           <span className="bt-meta-pill accent" key={ovName}>
                             <Check size={12} aria-hidden="true" />
@@ -2695,13 +2595,25 @@ export function StrategyLab({
                           {fmtPct(result.headline.total_return_pct, 1)}
                         </div>
                         <div className="bt-kpi-sub tabular">
-                          <span>年化 {fmtPct(result.headline.cagr_pct, 1)}</span>
+                          <span>
+                            年化{" "}
+                            <b className={toneClass(result.headline.cagr_pct)}>
+                              {fmtPct(result.headline.cagr_pct, 1)}
+                            </b>
+                          </span>
                           <span>·</span>
-                          <span>一直持有 {fmtPct(result.headline.buy_hold_total_return_pct, 1)}</span>
+                          <span>
+                            一直持有{" "}
+                            <b className={toneClass(result.headline.buy_hold_total_return_pct)}>
+                              {fmtPct(result.headline.buy_hold_total_return_pct, 1)}
+                            </b>
+                          </span>
                         </div>
                         <div className="bt-kpi-foot tabular">
                           同期{shortBenchmarkName(result.benchmark_label)}{" "}
-                          {fmtPct(result.headline.benchmark_total_return_pct, 1)}
+                          <b className={toneClass(result.headline.benchmark_total_return_pct)}>
+                            {fmtPct(result.headline.benchmark_total_return_pct, 1)}
+                          </b>
                         </div>
                       </article>
 
@@ -2758,8 +2670,14 @@ export function StrategyLab({
                         <div className="bt-kpi-sub">
                           {result.split_diagnosis.in_sample && result.split_diagnosis.out_sample ? (
                             <span className="tabular">
-                              前段年化 {fmtPct(result.split_diagnosis.in_sample.cagr_pct, 1)} → 近段{" "}
-                              {fmtPct(result.split_diagnosis.out_sample.cagr_pct, 1)}
+                              前段年化{" "}
+                              <b className={toneClass(result.split_diagnosis.in_sample.cagr_pct)}>
+                                {fmtPct(result.split_diagnosis.in_sample.cagr_pct, 1)}
+                              </b>{" "}
+                              → 近段{" "}
+                              <b className={toneClass(result.split_diagnosis.out_sample.cagr_pct)}>
+                                {fmtPct(result.split_diagnosis.out_sample.cagr_pct, 1)}
+                              </b>
                             </span>
                           ) : (
                             <span>需满 90 个交易日才拆段对比</span>
@@ -3065,7 +2983,10 @@ export function StrategyLab({
                                   </b>
                                 </span>
                                 <span>
-                                  年化 <b>{fmtPct(row.cagr_pct, 1)}</b>
+                                  年化{" "}
+                                  <b className={toneClass(row.cagr_pct)}>
+                                    {fmtPct(row.cagr_pct, 1)}
+                                  </b>
                                 </span>
                                 <span>
                                   回撤 <b className="tone-text-danger">{fmtPct(row.max_drawdown_pct, 1, false)}</b>
@@ -3320,8 +3241,10 @@ export function StrategyLab({
                           <div>
                             <dt>年化 Alpha / Beta / R²</dt>
                             <dd>
-                              {fmtPct(result.metrics.alpha_pct, 2)} / {fmtNum(result.metrics.beta)} /{" "}
-                              {fmtNum(result.metrics.r_squared, 3)}
+                              <b className={toneClass(result.metrics.alpha_pct)}>
+                                {fmtPct(result.metrics.alpha_pct, 2)}
+                              </b>{" "}
+                              / {fmtNum(result.metrics.beta)} / {fmtNum(result.metrics.r_squared, 3)}
                             </dd>
                           </div>
                           <div>

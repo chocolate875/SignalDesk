@@ -1471,6 +1471,7 @@ export type BacktestResult = {
     exec_date: string;
     unfilled_reason: string;
   }[];
+  cached_hit?: boolean;
   macro_vintage_note: string;
   disclaimer: string;
 };
@@ -1663,6 +1664,7 @@ export type ExperimentRecord = {
     cash_interest?: boolean;
   };
   causality_check: CausalityCheckResult;
+  has_snapshot?: boolean;
   metrics: {
     total_return_pct: number | null;
     cagr_pct: number | null;

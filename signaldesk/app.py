@@ -1006,6 +1006,13 @@ def create_app(
     async def list_experiments_endpoint():
         return _sanitize_json(monitor.list_experiments())
 
+    @app.get("/api/backtest/experiments/{exp_id}/result")
+    async def get_experiment_result_endpoint(exp_id: str):
+        res = monitor.get_experiment_result(exp_id)
+        if res is None:
+            raise HTTPException(404, "未找到指定的实验记录")
+        return _sanitize_json(res)
+
     @app.delete("/api/backtest/experiments/{exp_id}")
     async def delete_experiment_endpoint(exp_id: str):
         if not monitor.delete_experiment(exp_id):
