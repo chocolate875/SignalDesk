@@ -5,6 +5,7 @@ import {
   CandlestickChart as CandleIcon,
   Grid2x2,
   Loader2,
+  Play,
   RefreshCw,
 } from "lucide-react";
 import type {
@@ -137,11 +138,12 @@ export function HorizonMatrixView({
   });
   const reqIdRef = useRef(0);
   const lastExternalRevRef = useRef<number>(externalMatrix ? externalRevision : 0);
-  const skipFirstFetchRef = useRef<boolean>(Boolean(externalMatrix));
-  const skipSigRef = useRef<string>("");
+  const [lastRunSig, setLastRunSig] = useState<string>("");
 
   const activeCostBps =
     costChoice === "10" ? 10 : costChoice === "25" ? 25 : defaultCostBps;
+
+  const isScriptMode = Boolean(scriptCode?.trim() || scriptFile?.trim());
 
   const configSig = useMemo(
     () =>
@@ -155,21 +157,40 @@ export function HorizonMatrixView({
         activeCostBps,
         startDate,
         endDate,
+        scriptFile: isScriptMode ? scriptFile : null,
+        scriptCode: isScriptMode ? scriptCode : null,
+        initialCapital: isScriptMode ? initialCapital : null,
+        feeModel: isScriptMode ? feeModel : null,
+        shareRounding: isScriptMode ? shareRounding : null,
+        slippageMode: isScriptMode ? slippageMode : null,
+        slippageBps: isScriptMode ? slippageBps : null,
+        useDtb3Rf: isScriptMode ? useDtb3Rf : null,
+        cashInterest: isScriptMode ? cashInterest : null,
       }),
     [
       activeCostBps,
+      cashInterest,
       endDate,
+      feeModel,
       horizonMonths,
+      initialCapital,
+      isScriptMode,
       overlays,
+      scriptCode,
+      scriptFile,
+      shareRounding,
+      slippageBps,
+      slippageMode,
       startDate,
       strategyId,
       strategyParams,
       symbols,
+      useDtb3Rf,
       windowMode,
     ],
   );
 
-  const isScriptMode = Boolean(scriptCode?.trim() || scriptFile?.trim());
+  const isDirty = Boolean(matrix && lastRunSig && lastRunSig !== configSig);
 
   const runMatrix = useCallback(async () => {
     if (!isScriptMode && !symbols.length) {
@@ -181,6 +202,7 @@ export function HorizonMatrixView({
       return;
     }
     const myId = ++reqIdRef.current;
+    const runSig = configSig;
     setLoading(true);
     setError("");
     const payload: HorizonMatrixRequestPayload = {
@@ -222,6 +244,7 @@ export function HorizonMatrixView({
         return;
       }
       setMatrix(res);
+      setLastRunSig(runSig);
       // 默认选中首个非缺失格，若全缺失则选首格
       const allCells = (res.rows ?? []).flatMap((r) => r.cells);
       const firstValid =
@@ -238,17 +261,28 @@ export function HorizonMatrixView({
   }, [
     activeCostBps,
     api,
+    cashInterest,
+    configSig,
     endDate,
+    feeModel,
     horizonMonths,
+    initialCapital,
+    isScriptMode,
     overlays,
+    scriptCode,
+    scriptFile,
+    shareRounding,
+    slippageBps,
+    slippageMode,
     startDate,
     strategyId,
     strategyParams,
     symbols,
+    useDtb3Rf,
     windowMode,
   ]);
 
-  // 当本机 Agent 通过工作台接口更新多起点矩阵时，直接采用推送结果，避免重复计算
+  // 当本机 Agent 通过工作台接口更新多起点矩阵时，直接采用推送结果（不自动触发前端重算）
   useEffect(() => {
     if (!externalMatrix || !externalRevision || externalRevision <= lastExternalRevRef.current) {
       return;
@@ -256,51 +290,22 @@ export function HorizonMatrixView({
     lastExternalRevRef.current = externalRevision;
     const nextMonths = externalHorizonMonths ?? externalMatrix.horizon_months ?? 12;
     const nextMode = externalWindowMode ?? externalMatrix.window_mode ?? "rolling";
-    skipSigRef.current = JSON.stringify({
-      symbols,
-      strategyId,
-      strategyParams,
-      overlays,
-      horizonMonths: nextMonths,
-      windowMode: nextMode,
-      activeCostBps: defaultCostBps,
-      startDate,
-      endDate,
-    });
     setHorizonMonths(nextMonths);
     setWindowMode(nextMode);
     setCostChoice("sync");
     setMatrix(externalMatrix);
+    setLastRunSig(configSig);
     setError("");
     setLoading(false);
     const allCells = (externalMatrix.rows ?? []).flatMap((r) => r.cells);
     setSelectedCell(allCells.find((c) => c.status !== "missing") ?? allCells[0] ?? null);
   }, [
-    defaultCostBps,
-    endDate,
+    configSig,
     externalHorizonMonths,
     externalMatrix,
     externalRevision,
     externalWindowMode,
-    overlays,
-    startDate,
-    strategyId,
-    strategyParams,
-    symbols,
   ]);
-
-  // 配置变更时自动刷新矩阵（复用后端本机缓存，切换期限毫秒响应）
-  useEffect(() => {
-    if (skipFirstFetchRef.current) {
-      skipFirstFetchRef.current = false;
-      return;
-    }
-    if (skipSigRef.current && skipSigRef.current === configSig) {
-      skipSigRef.current = "";
-      return;
-    }
-    void runMatrix();
-  }, [configSig, runMatrix]);
 
   const summary = matrix?.summary;
   const rows = matrix?.rows ?? [];
@@ -375,19 +380,34 @@ export function HorizonMatrixView({
 
           <button
             type="button"
-            className="button secondary hm-refresh-btn"
+            className={`button ${!matrix || isDirty ? "primary" : "secondary"} hm-refresh-btn`}
             disabled={loading}
             onClick={() => void runMatrix()}
           >
             {loading ? (
               <Loader2 size={14} className="spin" aria-hidden="true" />
+            ) : !matrix ? (
+              <Play size={14} aria-hidden="true" />
             ) : (
               <RefreshCw size={14} aria-hidden="true" />
             )}
-            <span>{loading ? "计算中…" : "重算"}</span>
+            <span>{loading ? "计算中…" : !matrix ? "开始计算" : isDirty ? "重新计算" : "重算"}</span>
           </button>
         </div>
       </div>
+
+      {isDirty && !loading && (
+        <div className="bt-dirty-banner" role="status">
+          <span>策略、标的或窗口参数已变更，当前仍显示上次计算的多起点矩阵（不再自动重算以避免卡顿）。</span>
+          <button
+            type="button"
+            className="bt-link-btn"
+            onClick={() => void runMatrix()}
+          >
+            立即重新计算
+          </button>
+        </div>
+      )}
 
       {error && (
         <div className="bt-warn-inline" role="status">
@@ -644,7 +664,26 @@ export function HorizonMatrixView({
             {matrix.overlapping_warning} 按 T 日收盘决策、T+1 开盘执行、期末收盘净值结算，现金不计息。
           </p>
         </>
-      ) : null}
+      ) : (
+        <div className="bt-chart-card sl-empty-stage">
+          <Grid2x2 size={28} aria-hidden="true" />
+          <h3>按需运行多起点回测矩阵</h3>
+          <p>
+            为避免切换页签或修改参数时造成卡顿，多起点回测改为手动触发。选好上方评价期限、切分方式与单边成本后，点击按钮开始逐月独立模拟。
+          </p>
+          <div className="sl-empty-actions">
+            <button
+              type="button"
+              className="button primary"
+              disabled={loading}
+              onClick={() => void runMatrix()}
+            >
+              <Play size={14} aria-hidden="true" />
+              <span>开始计算多起点矩阵</span>
+            </button>
+          </div>
+        </div>
+      )}
     </section>
   );
 }
