@@ -341,7 +341,9 @@ export function ScriptLab({
         target: { subView: "scripts", stageTab: "curve" },
         onDone: (res) => {
           setCausalityByScript((prev) => ({ ...prev, [key]: res }));
-          pushNotice(res.passed ? "未来函数体检通过" : `检测到未来函数风险：${res.reason}`);
+          if (!res.passed) {
+            setError(`检测到未来函数风险：${res.reason}`);
+          }
         },
         onError: (reason) => {
           setError(reason || "未来函数体检失败");
@@ -779,66 +781,43 @@ export function ScriptLab({
             </button>
           </div>
 
-          {activeScriptJob && (
-            <div className="sl-progress-card" role="status" aria-live="polite">
-              <div className="sl-progress-top">
-                <div className="sl-progress-title">
-                  <Loader2 size={15} className="spin" aria-hidden="true" />
-                  <strong>正在运行「{activeScriptJob.title}」</strong>
-                  <span className="sl-progress-stage">{activeScriptJob.stage}</span>
-                </div>
-                <div className="sl-progress-meta tabular">
-                  <strong>{activeScriptJob.progress}%</strong>
-                  <span>已耗时 {activeScriptJob.elapsed_sec.toFixed(1)}s</span>
-                </div>
-              </div>
-              <div
-                className="sl-progress-track"
-                role="progressbar"
-                aria-valuenow={activeScriptJob.progress}
-                aria-valuemin={0}
-                aria-valuemax={100}
-              >
-                <div className="sl-progress-fill" style={{ width: `${Math.max(4, activeScriptJob.progress)}%` }} />
-              </div>
-              <div className="sl-progress-foot">
-                <span>{activeScriptJob.detail}</span>
-                <span className="sl-progress-bg-hint">后台运行中，可自由切换页面</span>
-              </div>
-            </div>
-          )}
-
           {stageTab === "curve" && (
             <>
               {!result ? (
-                activeScriptJob ? null : (
-                  <div className="bt-chart-card sl-empty-stage">
-                    <Code2 size={28} aria-hidden="true" />
-                    <h3>尚未运行「{pyFilename || "未命名脚本"}」</h3>
-                    <p>
-                      按 <code>Ctrl+Enter</code> 或点击下方按钮开始回测。
-                    </p>
-                    <div className="sl-empty-actions">
-                      <button
-                        type="button"
-                        className="button primary"
-                        disabled={running || !pyCode.trim()}
-                        onClick={() => void handleRunScript()}
-                      >
+                <div className="bt-chart-card sl-empty-stage">
+                  <Code2 size={28} aria-hidden="true" />
+                  <h3>尚未运行「{pyFilename || "未命名脚本"}」</h3>
+                  <p>
+                    按 <code>Ctrl+Enter</code> 或点击下方按钮开始回测。
+                  </p>
+                  <div className="sl-empty-actions">
+                    <button
+                      type="button"
+                      className="button primary"
+                      disabled={running || !pyCode.trim()}
+                      onClick={() => void handleRunScript()}
+                    >
+                      {running ? (
+                        <Loader2 size={14} className="spin" aria-hidden="true" />
+                      ) : (
                         <Play size={14} aria-hidden="true" />
-                        <span>立即运行</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="button secondary"
-                        onClick={() => setStageTab("experiments")}
-                      >
-                        <History size={14} aria-hidden="true" />
-                        <span>实验账本</span>
-                      </button>
-                    </div>
+                      )}
+                      <span className="tabular">
+                        {running
+                          ? `运行中${activeScriptJob ? ` ${activeScriptJob.progress}%` : "…"}`
+                          : "立即运行"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="button secondary"
+                      onClick={() => setStageTab("experiments")}
+                    >
+                      <History size={14} aria-hidden="true" />
+                      <span>实验账本</span>
+                    </button>
                   </div>
-                )
+                </div>
               ) : (
                 <>
                   <div className="bt-result-banner">

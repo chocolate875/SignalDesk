@@ -1348,11 +1348,7 @@ export default function App() {
                   ) : (
                     <FlaskConical size={13} aria-hidden="true" />
                   )}
-                  <span>
-                    {leadRunningJob
-                      ? `计算中 ${leadRunningJob.progress}%`
-                      : "策略与回测"}
-                  </span>
+                  <span>策略与回测</span>
                 </button>
               )}
             </nav>

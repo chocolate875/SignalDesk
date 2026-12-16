@@ -1220,7 +1220,9 @@ export function StrategyLab({
         : `${activeStrategy?.style ?? payload.strategy_id} · ${symTag}${ovTag}`;
     const nextList = [...pkRuns.slice(-3), { label, payload: { ...payload, name: label } }];
     setPkRuns(nextList);
-    notify?.(`已加入同屏 PK 队列（共 ${nextList.length} 套方案）`);
+    if (nextList.length < 2) {
+      notify?.("已加入 PK 队列（再加 1 套即可对比）");
+    }
     if (nextList.length >= 2) {
       setComparing(true);
       const cmpPayload = { runs: nextList.map((r) => r.payload) };
