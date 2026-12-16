@@ -242,3 +242,213 @@ def test_volume_profile_detects_chip_clusters_and_honest_fallback():
     zero_vol["volume"] = 0.0
     assert compute_volume_profile(zero_vol)["available"] is False
     assert compute_volume_profile(frame.tail(20))["available"] is False
+
+
+def test_unprofitable_tiered_valuation_and_growth_switch():
+    from signaldesk.security import safe_snapshot
+
+    now = datetime(2026, 11, 19, 22, 0, tzinfo=timezone.utc)
+    bars = make_bars("NVDA.US", "day", now)
+    _, frame, summary, research, plan = _build_context(bars, "NVDA.US", pe_ttm=25.0)
+    strong_summary = {
+        **summary,
+        "score": 90.0,
+        "state": "strong",
+        "dimensions": {**summary["dimensions"], "trend": 84.0, "momentum": 82.0},
+    }
+    calm_factors = {
+        "available": True,
+        "high_52w_ratio": 0.92,
+        "yang_zhang_hv60_pct": 38.0,
+        "residual_mom_z": 1.15,
+        "lottery_overheated": False,
+        "avg_dollar_vol_20d": 120_000_000.0,
+    }
+
+    # 1) 大市值、强趋势、非负净资产的未盈利成长股：默认封顶 hold
+    growth_val = {
+        "symbol": "GROW.US",
+        "pe_ttm": -32.0,
+        "pb": 8.5,
+        "dividend_yield_pct": 0.0,
+        "market_cap": 25_000_000_000.0,
+        "fetched_at": now.isoformat(),
+    }
+    growth_research = research_context(growth_val, research["curve"], now, demo=True)
+    fc_default = compute_forecast(
+        frame,
+        strong_summary,
+        growth_research,
+        plan,
+        factors=calm_factors,
+        allow_unprofitable_growth_buy=False,
+    )
+    lp_default = fc_default["rating"]["loss_profile"]
+    assert lp_default["is_unprofitable"] is True
+    assert lp_default["tier"] == "growth_observing"
+    assert lp_default["label"] == "未盈利·趋势观察"
+    assert TIER_ORDER.index(fc_default["rating"]["code"]) <= TIER_ORDER.index("hold")
+    assert any("市盈率为负" in g for g in fc_default["rating"]["guardrails"])
+    val_factor = next(f for f in fc_default["rating"]["factors"] if f["key"] == "valuation")
+    assert val_factor["weight"] < 0.20
+
+    # 2) 开启进阶开关 allow_unprofitable_growth_buy：最高开放至 buy，永不 strong_buy
+    fc_growth_buy = compute_forecast(
+        frame,
+        strong_summary,
+        growth_research,
+        plan,
+        factors=calm_factors,
+        allow_unprofitable_growth_buy=True,
+    )
+    assert fc_growth_buy["rating"]["code"] == "buy"
+    assert fc_growth_buy["rating"]["code"] != "strong_buy"
+    assert any("永不" in g or "强烈买入" in g for g in fc_growth_buy["rating"]["guardrails"])
+
+    # 3) 困境亏损股（负净资产 + 小市值）：即使开启进阶开关也不得放宽，且严重困境封顶 <= reduce
+    distressed_val = {
+        "symbol": "DIST.US",
+        "pe_ttm": -8.0,
+        "pb": -1.5,
+        "dividend_yield_pct": 0.0,
+        "market_cap": 300_000_000.0,
+        "fetched_at": now.isoformat(),
+    }
+    distressed_research = research_context(distressed_val, research["curve"], now, demo=True)
+    fc_distressed = compute_forecast(
+        frame,
+        strong_summary,
+        distressed_research,
+        plan,
+        factors={**calm_factors, "avg_dollar_vol_20d": 1_200_000.0, "high_52w_ratio": 0.48},
+        allow_unprofitable_growth_buy=True,
+    )
+    lp_dist = fc_distressed["rating"]["loss_profile"]
+    assert lp_dist["tier"] == "distressed"
+    assert lp_dist["label"] == "困境亏损警示"
+    assert lp_dist["severe"] is True
+    assert TIER_ORDER.index(fc_distressed["rating"]["code"]) <= TIER_ORDER.index("reduce")
+
+    # 4) 白名单脱敏快照透传 loss_profile 且不泄露隐私
+    snap = safe_snapshot(
+        {
+            "symbol": "GROW.US",
+            "name": "Growth Co",
+            "broker_quantity": 500,
+            "cost_price": 42.0,
+            "market": {"code": "US", "name": "美股"},
+            "forecast": fc_default,
+        },
+        "demo",
+    )
+    assert snap["forecast"]["rating"]["loss_profile"]["tier"] == "growth_observing"
+    assert "broker_quantity" not in snap and "cost_price" not in snap
+
+
+def test_cooling_off_guardrail_for_atr_shock_vol_shift_and_liquidity_crunch():
+    from signaldesk.security import safe_snapshot
+
+    now = datetime(2026, 11, 19, 22, 0, tzinfo=timezone.utc)
+    bars = make_bars("NVDA.US", "day", now)
+    _, frame, summary, research, plan = _build_context(bars, "NVDA.US", pe_ttm=22.0)
+    strong_summary = {
+        **summary,
+        "score": 88.0,
+        "state": "strong",
+        "dimensions": {**summary["dimensions"], "trend": 85.0, "momentum": 84.0},
+    }
+    calm_factors = {
+        "available": True,
+        "yang_zhang_hv10_pct": 28.0,
+        "yang_zhang_hv60_pct": 30.0,
+        "vol_accel_ratio": 0.93,
+        "vol_regime_shift": False,
+        "ret_5d_pct": 2.4,
+        "high_52w_ratio": 0.94,
+        "residual_mom_z": 1.1,
+    }
+
+    # 基线：无极端冲击时正常给出买入类评级
+    fc_base = compute_forecast(frame, strong_summary, research, plan, factors=calm_factors)
+    assert fc_base["rating"]["cooling_off"]["active"] is False
+    assert TIER_ORDER.index(fc_base["rating"]["code"]) >= TIER_ORDER.index("buy")
+
+    # 1) 宏观触发全面流动性挤兑：冷静期封顶 hold，但区分 macro_only vs stock_shock，绝不篡改客观 score 与买卖价位
+    crunch_macro = {"risk_gauge": {"red_count": 4}, "cross_asset": {"shock": {"code": "liquidity_crunch"}}}
+    fc_crunch = compute_forecast(frame, strong_summary, research, plan, factors=calm_factors, macro=crunch_macro)
+    assert fc_crunch["rating"]["cooling_off"]["active"] is True
+    assert fc_crunch["rating"]["cooling_off"]["stock_shock"] is False
+    assert fc_crunch["rating"]["cooling_off"]["macro_only"] is True
+    assert fc_crunch["rating"]["cooling_off"]["macro_shock_code"] == "liquidity_crunch"
+    assert TIER_ORDER.index(fc_crunch["rating"]["code"]) <= TIER_ORDER.index("hold")
+    assert fc_crunch["rating"]["score"] == fc_base["rating"]["score"]
+    assert fc_crunch["levels"]["buy_low"] == fc_base["levels"]["buy_low"]
+
+    # 2) 短长波动率跃升切换 + 近 5 日急跌 <= -4%：触发个股级冷静期封顶 hold
+    shift_factors = {**calm_factors, "vol_accel_ratio": 1.85, "vol_regime_shift": True, "ret_5d_pct": -6.2}
+    fc_shift = compute_forecast(frame, strong_summary, research, plan, factors=shift_factors)
+    assert fc_shift["rating"]["cooling_off"]["active"] is True
+    assert fc_shift["rating"]["cooling_off"]["stock_shock"] is True
+    assert fc_shift["rating"]["cooling_off"]["macro_only"] is False
+    assert TIER_ORDER.index(fc_shift["rating"]["code"]) <= TIER_ORDER.index("hold")
+    assert any("HV10/HV60" in g for g in fc_shift["rating"]["guardrails"])
+
+    # 3) 近 3 日单日暴跌 >= 3.0×ATR14 且尚未反包：触发个股级防接飞刀冷静期封顶 hold
+    shock_bars = [dict(b) for b in bars]
+    atr_est = float(frame["atr"].iloc[-2])
+    prev_c = float(shock_bars[-2]["close"])
+    crash_c = round(max(1.0, prev_c - 3.6 * atr_est), 2)
+    shock_bars[-1] = {
+        **shock_bars[-1],
+        "open": round(prev_c * 0.99, 2),
+        "high": round(prev_c * 0.995, 2),
+        "low": round(crash_c * 0.99, 2),
+        "close": crash_c,
+    }
+    shock_frame = enrich(shock_bars, "day", now, RuleSettings())
+    shock_plan = {**plan, "close": crash_c}
+    fc_atr = compute_forecast(shock_frame, {**strong_summary, "close": crash_c}, research, shock_plan, factors=calm_factors)
+    assert fc_atr["rating"]["cooling_off"]["active"] is True
+    assert fc_atr["rating"]["cooling_off"]["stock_shock"] is True
+    assert fc_atr["rating"]["cooling_off"]["macro_only"] is False
+    assert (fc_atr["rating"]["cooling_off"]["max_drop_atr_3d"] or 0.0) >= 3.0
+    assert TIER_ORDER.index(fc_atr["rating"]["code"]) <= TIER_ORDER.index("hold")
+
+    # 3.5) 左栏行动标签分层：仅宏观挤兑红灯不把全列表覆盖为「巨震冷静」，仅强趋势观察股转「暂缓低吸」；个股自身巨震才标「巨震冷静」
+    from signaldesk.models import Allocation
+    from signaldesk.service import Monitor
+
+    watch_alloc = Allocation(symbol="NVDA.US", name="英伟达", watch_only=True)
+    watch_plan = {**plan, "watch_only": True, "in_long": False}
+    v_macro_strong = Monitor._build_verdict(watch_alloc, {**strong_summary, "risks": []}, research, watch_plan, factors=calm_factors, forecast=fc_crunch)
+    v_macro_weak = Monitor._build_verdict(watch_alloc, {**strong_summary, "state": "weak", "risks": []}, research, watch_plan, factors=calm_factors, forecast=fc_crunch)
+    v_macro_neutral = Monitor._build_verdict(watch_alloc, {**strong_summary, "state": "neutral", "risks": []}, research, watch_plan, factors=calm_factors, forecast=fc_crunch)
+    v_stock_shock = Monitor._build_verdict(watch_alloc, {**strong_summary, "state": "weak", "risks": []}, research, watch_plan, factors=shift_factors, forecast=fc_shift)
+    assert v_macro_strong["action"] == "暂缓低吸"
+    assert v_macro_weak["action"] == "弱势观望"
+    assert v_macro_neutral["action"] == "震荡观望"
+    assert v_stock_shock["action"] == "巨震冷静"
+
+    # 4) 白名单脱敏透传与 Agent 事件归因提示词校验
+    snap = safe_snapshot(
+        {
+            "symbol": "NVDA.US",
+            "name": "英伟达",
+            "broker_quantity": 200,
+            "cost_price": 120.5,
+            "market": {"code": "US", "name": "美股"},
+            "academic_factors": shift_factors,
+            "forecast": fc_crunch,
+        },
+        "live",
+        macro={
+            "available": True,
+            "vix_term": {"ratio": 1.08, "inverted": True, "label": "倒挂·近月恐慌"},
+            "cross_asset": {"available": True, "shock": {"code": "liquidity_crunch", "label": "全面流动性挤兑"}},
+        },
+    )
+    assert snap["forecast"]["rating"]["cooling_off"]["active"] is True
+    assert snap["academic_factors"]["vol_accel_ratio"] == 1.85
+    assert snap["macro_regime"]["vix_term"]["inverted"] is True
+    assert snap["macro_regime"]["cross_asset"]["shock"]["code"] == "liquidity_crunch"
+    assert "120.5" not in str(snap) and "broker_quantity" not in str(snap)

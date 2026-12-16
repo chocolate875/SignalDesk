@@ -1,6 +1,6 @@
 # 算子、因子与提醒口径
 
-本文适用于 SignalDesk v1.0.0。
+本文适用于 SignalDesk v1.7.1。
 
 CI 触发时机、分支保护及协作流程调整不改变本文的指标、因子或提醒口径。
 
@@ -12,7 +12,7 @@ CI 触发时机、分支保护及协作流程调整不改变本文的指标、�
 
 - 港股数字代码内部以五位存储，例如 `00700.HK`。长桥请求转换成其使用的 `700.HK`，返回数据再归一。升级时一次性清理港股与沪深 K 线缓存，并在实盘同步时重新拉取。
 - 港股及沪深名称优先使用长桥静态资料的中文字段。标的类型结合券商板块、交易所代码范围和名称识别。指数、衍生品与类型待确认的证券提供行情与技术结构观察。基金类使用基金指标，杠杆和反向类型启用相应评级护栏。[长桥证券基本信息](https://open.longbridge.com/zh-CN/docs/quote/pull/static) · [港交所代码分配](https://www.hkex.com.hk/-/media/HKEX-Market/Products/Securities/Stock-Code-Allocation-Plan/scap.pdf) · [深交所 ETF 代码区间](https://www.szse.cn/marketServices/technicalservice/notice/t20230825_602945.html)
-- 左栏代码旁的标签显示美股状态或港股及沪深证券类型，次行的评级字段显示买卖评级。标签过长时显示省略号，悬停可查看全文。
+- 左栏代码旁的首行标签在美股、港股与沪深 A 股三市场统一显示同源行动状态标签（如「关注买点」「未盈利·观察」「亏损警示」等），次行保留市场徽章、非正股证券类型标记、名称、涨跌幅与买卖评级。标签过长时显示省略号，悬停可查看全文。
 
 - OHLCV按UTC时间排序并去重；只使用明确已确认且结束时间不晚于当前时刻的K线。
 - 实盘标的当地常规交易时段，图表接口（`detail_for`）及前端 K 线会在末尾附加一根标记为 `intraday_forming = True` 的**当日盘中实时 K 线**（由实时常规报价与推送中的当日 `open/high/low/last/volume/turnover` 实时合成，图面以半透明虚线与 `盘中` 胶囊区分）；该未收盘 K 线**仅用于实时视觉看图**，绝不进入 MA/EMA/MACD/RSI/ATR、日线评分、波浪拐点或 5 级买卖评级计算。
@@ -72,20 +72,24 @@ RVOL日线基准为此前20个已完成交易日的成交量均值；分时基�
 
 同步接入免 API Key 的 **COMEX 黄金主力公开双源行情**（`signaldesk/research.py`：`fetch_comex_gold` / `gold_context`）：主源为 Yahoo Finance `GC=F`（`query1`/`query2` 主备节点，近 2 个月日线与最新价；昨收严格取 `previousClose` 或倒数第二根有效收盘价，绝不误用 2 个月前的 `chartPreviousClose`），热备源为东方财富 `101.GC00Y`（`COMEX黄金` 日线回退）。实盘每 5 分钟异步更新并缓存至 `comex_gold:live`（失败保留缓存并标 `refresh_failed = True`），结合 10Y TIPS 实际利率与近 21 日金价变动输出客观联动标签，并在 `snapshot()["gold"]` 与 `safe_snapshot()["research"]["gold"]` 脱敏透传。
 
-### 宏观水位、流动性与「市场大势」（`macro-1.0.0`）
+### 宏观水位、流动性、板块轮动与跨资产黑天鹅冲击诊断（`macro-1.2.0`）
 
-`signaldesk/macro.py` 定位为**市场整体的风险环境底色**，不做择时信号、不输出 0–100 黑箱总分、不预测指数点位；当前第一阶段仅做展示与脱敏背景透传，**不自动干预个股买卖评级**。
+`signaldesk/macro.py` 定位为**市场整体的风险环境底色**，不做择时信号、不输出 0–100 黑箱总分、不预测指数点位；常规宏观红灯不自动篡改个股客观评分，仅在极端跨资产「全面流动性挤兑」时联动触发防接飞刀冷静期评级封顶。
 
-1. **数据源与发布时间严格对齐**：免 API Key 拉取 14 条 FRED 公开序列（`WALCL`、`WTREGEN`、`RRPONTSYD`、`WRESBAL`、`SOFR`、`IORB`、`NFCI`、`ANFCI`、`BAMLH0A0HYM2`、`BAA10Y`、`VIXCLS`、`DTWEXBGS`、`DFII10`、`T10Y3M`），所有缺失标记（`.`）直接剔除、绝不前向填充。每条观测按官方发布时刻截断（`release_at <= now`）：H.4.1（`WALCL`/`WTREGEN`/`WRESBAL`）周三观测于周四 16:30 ET 才可见；`NFCI`/`ANFCI` 周五观测于次周周三 09:30 ET 才可见；`IORB` 当日 09:00 ET；其余日频序列次日 09:00 ET。10 年历史分位仅使用截至当日的因果滚动窗口，样本不足返回空值。
+1. **数据源与发布时间严格对齐**：免 API Key 拉取 16 条 FRED 公开序列（`WALCL`、`WTREGEN`、`RRPONTSYD`、`WRESBAL`、`SOFR`、`IORB`、`NFCI`、`ANFCI`、`BAMLH0A0HYM2`、`BAA10Y`、`VIXCLS`、`VXVCLS`、`DTWEXBGS`、`DFII10`、`T10Y3M`、`DTB3`），所有缺失标记（`.`）直接剔除、绝不前向填充。每条观测按官方发布时刻截断（`release_at <= now`）：H.4.1（`WALCL`/`WTREGEN`/`WRESBAL`）周三观测于周四 16:30 ET 才可见；`NFCI`/`ANFCI` 周五观测于次周周三 09:30 ET 才可见；`IORB` 当日 09:00 ET；其余日频序列（含 `VXVCLS` 3 个月波动率 `VIX3M` 与 `DTB3` 3 个月美债二级市场收益率）次日 09:00 ET。10 年历史分位仅使用截至当日的因果滚动窗口，样本不足返回空值；`dtb3_daily_rate_map()` 按严格发布时刻对齐输出逐日无风险利率，供回测引擎超额指标与可选闲置现金计息使用。
 2. **六分项指示灯与阈值**：
    - **① 央行与财政水位**：按周三同日合成 `净流动性 = WALCL/1000 − WTREGEN/1000 − RRPONTSYD`（十亿美元，实测单位：`WALCL`/`WTREGEN` 为百万美元，`RRPONTSYD` 为十亿美元，不跨周前向填充；页面明确标注为「从业者经验口径」），配合银行准备金（`WRESBAL`）与货币市场管道利差（`SOFR − IORB`）。`SOFR > IORB` 或净流动性 13 周收缩超历史滚动 `-1σ` 亮红灯，13 周回升且管道平稳亮绿灯，其余标黄。
    - **② 金融条件（NFCI / ANFCI）**：`NFCI > 0` 且 13 周上行 `>= +0.15` 亮红灯；`NFCI > 0` 或 13 周快速上行标黄；`NFCI <= 0` 且 13 周平稳/转松亮绿灯。
    - **③ 信用利差（ICE 高收益 OAS + Moody's BAA10Y）**：因 FRED 上 `BAMLH0A0HYM2` 授权窗口仅近 3 年，样本不足 2,200 日时自动以 40 年完整的 `BAA10Y` 计算 10 年因果分位并透明标注。13 周走阔 `>= +100bp` 或 10 年分位 `>= 80%` 亮红灯；10 年分位 `< 10%` 标黄警示信用过热（López-Salido et al. 2017）；其余亮绿灯。
    - **④ 利率与曲线**：10Y 实际利率 `DFII10` 近 21 日急升 `>= +50bp` 亮红灯；`10Y − 3M < 0` 或近 6 个月内曾倒挂（提醒「倒挂解除≠风险解除」）或实际利率 21 日上行 `>= +25bp` 标黄；其余亮绿灯。
-   - **⑤ 趋势与广度（全市场基准 ETF）**：通过 LongPort 只读获取 `SPY`/`QQQ`/`RSP`/`IWM`/`HYG`/`IEF` 日线并独立存于 `macro-live` 缓存分区（绝不混入用户 `portfolio:live`，也不拿自选池冒充全市场广度）。`SPY` 跌破 MA200 且 `HYG/IEF` 13 周下行或 `QQQ` 同步跌破 MA200 亮红灯；`SPY >= MA200` 且 `RSP/SPY`、`IWM/SPY`、`HYG/IEF` 未显著背离亮绿灯；其余标黄。
-   - **⑥ 波动与美元**：`VIX > 25` 或方差风险溢价 `VRP = VIX² − (SPY HV20)² < 0` 亮红灯；广义美元 `DTWEXBGS` 13 周急涨 `>= +5%` 或 `VIX >= 20` 标黄；其余亮绿灯。当信用利差与波动双红灯时额外触发流动性螺旋提示（Brunnermeier & Pedersen 2009）。
-3. **四象限与红灯水位**：由「流动性轴（①+②+③ 任一红灯或净得分为负判定偏紧）× 趋势轴（⑤ SPY 相对 MA200）」合成「顺风 / 背离 · 警惕见顶 / 修复 · 观察见底 / 逆风」四象限，并以「红灯数 / 6」展示下行风险水位。刻意不纳入 2020 年口径断点的 M2 与滞后近 1 个月的 FINRA 融资余额。
-4. **脱敏边界**：`safe_snapshot()` 白名单仅透传脱敏 `macro_regime`（版本、来源、观测日、四象限、红灯计数、警报、实际利率与六分项灯色/主指标/分位），不含账户与持仓隐私；Codex 保持纯手动触发。
+   - **⑤ 趋势与广度（全市场基准与 11 大 GICS 板块 ETF）**：通过 LongPort 只读获取 6 只核心基准（`SPY`/`QQQ`/`RSP`/`IWM`/`HYG`/`IEF`）以及美股 11 大标普一级行业 ETF（`XLK`/`XLY`/`XLC`/`XLF`/`XLI`/`XLE`/`XLB`/`XLRE`/`XLV`/`XLP`/`XLU`）与 `SOXX` 半导体前瞻日线，统一独立存于 `macro-live-fwd-v3` 缓存分区（绝不混入用户 `portfolio:live`，也不拿自选池冒充全市场广度）。将 **11 大板块站上 MA50/MA200 与跑赢 SPY 广度**（大盘多头但 `<= 40%` 板块站上 MA50 时判定「窄幅抱团背离」触发黄灯与警报）及 **进攻/防御风格比值**（`XLY/XLP`、`XLK/XLU` 与 `HYG/IEF` 共振判定「进攻扩散 / 结构分化 / 防御避险」）严格因果并入本项。`SPY` 跌破 MA200 且 `HYG/IEF` 13 周下行或 `QQQ` 同步跌破 MA200 亮红灯；`SPY >= MA200` 且广度与风险偏好无显著背离亮绿灯；其余标黄。
+   - **⑥ 波动与美元**：除 `VIX > 25` 或方差风险溢价 `VRP = VIX² − (SPY HV20)² < 0` 外，新增期权波动率期限结构比值 `VIX / VIX3M`（`VIXCLS / VXVCLS`）：`VIX / VIX3M > 1.0`（近月恐慌倒挂）直接亮红灯并触发警报，`>= 0.95`（趋平警戒）或广义美元 `DTWEXBGS` 13 周急涨 `>= +5%` 或 `VIX >= 20` 标黄，其余亮绿灯。当信用利差与波动双红灯时额外触发流动性螺旋提示（Brunnermeier & Pedersen 2009）。
+3. **跨资产共振雷达与黑天鹅冲击诊断（`compute_cross_asset_shock`）**：
+   - 在独立分区 `macro-live-fwd-v3` 扩展 `IBIT.US`（比特币现货 ETF）、`TLT.US`（长期美债）、`GLD.US`（黄金 ETF）与 `COPX.US`（铜矿/工业金属参照），与 `SPY`/`SOXX`/`HYG`/`DTWEXBGS` 按共同交易日交集严格对齐（绝不前向填充，绝不混入自选池）。
+   - 计算 **Kritzman et al. (2011) 跨资产主成分吸收率（Absorption Ratio）**（20 日 vs 60 日标准化相关矩阵前 2 主成分方差解释占比；`>= 80%` 或 20 日较 60 日骤升 `>= +12pp` 且 `>= 72%` 标为高脆弱共振）、4 组关键跨资产 20/60 日滚动相关性突变及 BTC / AI / 黄金专属叙事锚（净流动性、`SOXX/SPY`、实际利率、金股比 `GLD/SPY`、金铜比 `GLD/COPX` 与黄金-实际利率背离）。
+   - 按客观跨资产方向指纹将剧烈波动定性为 4 种冲击场景：`liquidity_crunch`（全面流动性挤兑：股/币/金同跌）、`risk_off_flight`（避险/地缘衰退：金债同涨而风险资产回撤）、`reflation_rate_shock`（再通胀利率杀估值：实际利率急升或长债抛售压制长久期成长）与 `crowded_unwind`（局部拥挤度踩踏：仅 AI 或 BTC 急跌且信用与市场广度未失控），其余为 `calm` 平稳态。
+4. **四象限与红灯水位**：由「流动性轴（①+②+③ 任一红灯或净得分为负判定偏紧）× 趋势轴（⑤ SPY 相对 MA200）」合成「顺风 / 背离 · 警惕见顶 / 修复 · 观察见底 / 逆风」四象限，并以「红灯数 / 6」展示下行风险水位。刻意不纳入 2020 年口径断点的 M2 与滞后近 1 个月的 FINRA 融资余额。
+5. **脱敏边界**：`safe_snapshot()` 白名单仅透传脱敏 `macro_regime`（版本、来源、观测日、四象限、红灯计数、警报、实际利率、`vix_term` 期限结构、`sectors` 板块摘要、`cross_asset` 冲击诊断与六分项灯色/主指标/分位），不含账户与持仓隐私；官方本地 Agent 保持纯手动触发。
 
 ### 夜盘、盘前与盘后独立行情及跳空预警（`ext-1.0.0`）
 
@@ -107,7 +111,7 @@ RVOL日线基准为此前20个已完成交易日的成交量均值；分时基�
 1. **残差动量信息比（`residual_mom_z`）**：对齐近 `60–252` 个共同交易日，采用 Blitz et al. (2011) 扣市场 `Beta` 不扣自身 `Alpha` 的特质超额收益口径，剔除近 `21` 日短期反转窗口后输出标准化信息比（$\sum (r_i - \hat{\beta} r_m) / (\sigma_e \sqrt{L})$）。
 2. **蛙跳动量 / 信息离散度（`info_discreteness` / `id_label`）**：按 Da, Gurun & Warachka (2014) 计算 $ID = \text{sign}(R) \times (\%\text{下跌日} - \%\text{上涨日})$，在正收益时区分「连续慢牛」（`ID <= -0.10`）、「节奏均衡」与「脉冲跳涨」（`ID >= +0.05`），负收益且 `ID <= -0.10` 标为「持续阴跌」。
 3. **52 周高点比（`high_52w_ratio`）**：George & Hwang (2004) `close / high_52w` 锚定比，统一覆盖个股与 ETF。
-4. **三维尾部与摩擦画像**：融合隔夜跳空与日内振幅的 **Yang-Zhang 20/60 日无偏年化波动率**（`yang_zhang_hv20_pct` / `yang_zhang_hv60_pct`）、`SPY` 下跌日条件敏感度 **下行 Beta**（`downside_beta`）、近 21 日最大 5 日均值涨幅 **`MAX5` 彩票过热**（`max5_21d_pct` / `lottery_overheated`）、**近 60 日已实现偏度**（`realized_skew_60d`）与 **20 日 `Amihud` 非流动性冲击**（`amihud_20d`）。
+4. **三维尾部、波动跃升与组合隐形同源风险**：融合隔夜跳空与日内振幅的 **Yang-Zhang 10/20/60 日无偏年化波动率**（`yang_zhang_hv10_pct` / `yang_zhang_hv20_pct` / `yang_zhang_hv60_pct`）及 **短长波动加速比 `vol_accel_ratio = HV10 / HV60`**（`>= 1.6` 标记 `vol_regime_shift` 波动状态切换）、`SPY` 下跌日条件敏感度 **下行 Beta**（`downside_beta`）、近 21 日最大 5 日均值涨幅 **`MAX5` 彩票过热**（`max5_21d_pct` / `lottery_overheated`）、**近 60 日已实现偏度**（`realized_skew_60d`）与 **20 日 `Amihud` 非流动性冲击**（`amihud_20d`）。另提供 `compute_portfolio_correlation_risk()` 基于看板内标的（前 24 只）近 60 个交易日前复权收益率相关性矩阵特征值计算**有效独立风险因子数**（Participation Ratio，$(\sum \lambda_i)^2 / \sum \lambda_i^2$）与高相关聚簇配对（`r >= 0.72`），严格零持仓股数与成本隐私输入。
 
 日线图、评分及发给模型的技术证据共用同一条**前复权（`AdjustType.ForwardAdjust`）**计算序列：最新收盘价与真实市场价、持仓成本、计划止损/目标价完全同口径，同时历史拆股、合股与除息自动平滑回溯，消除虚假断崖跳空。增量拉取如检测到重叠交易日收盘价变动超过 `0.5%`（发生新拆股/合股/大额除权），系统自动触发全量前复权重写并重建指标。盘口报价可能比最近的日线收盘更新，两者分别标时。
 
@@ -142,7 +146,7 @@ RVOL日线基准为此前20个已完成交易日的成交量均值；分时基�
    - 仅采用**官方公开支持的本地调用协议**，严禁使用任何非官方包装器、屏幕抓取或未公开接口：
      - **Google Antigravity CLI（`antigravity`）**：通过官方 `agy acp` 子命令启动 **Agent Client Protocol (ACP)** JSON-RPC 2.0 over stdio 会话（`initialize` → `session/new` → `session/prompt`），握手时显式声明 `clientCapabilities.fs = {readTextFile: false, writeTextFile: false}` 与 `terminal: false`，并对任何 `session/request_permission` 请求自动返回 `reject_once` / `cancelled`，确保 100% 零副作用只读运行。
      - **OpenAI Codex CLI（`codex`）**：通过官方非交互 `codex exec` 子命令配合 `--ignore-user-config --ephemeral --output-schema` 与最小隔离只读目录权限运行（不使用第三方社区 `codex-acp` 适配器）。
-   - 所有 Agent 复核均强制为**纯手动触发**（`automatic = False`），仅在用户主动点击「生成复核」时发送经 `safe_snapshot()` 白名单过滤的脱敏快照。
+   - 所有 Agent 复核均强制为**纯手动触发**（`automatic = False`），仅在用户主动点击「生成复核」时发送经 `safe_snapshot()` 白名单过滤的脱敏快照。自阶段 3 起 AI 复核严格采用**持仓无关（`position_agnostic: true`）精简标准化输出**（`stance_tag` 立场标签 + `<= 95` 字精炼结论 + 2–3 条关键价格锚位 `key_levels` + 3 条量化证据 + 2–3 条核心风险 + 2–3 条可验证确认条件），不再向模型传入或讨论持仓仓位比例与模拟账户持仓状态，且通过 `AnalysisResult.strict_output_schema()` 兼容 OpenAI Structured Outputs 严格模式。
 
 ## 波浪理论与趋势交易结构（wave_trend）
 
@@ -168,13 +172,92 @@ RVOL日线基准为此前20个已完成交易日的成交量均值；分时基�
    - 五级映射：`>= 78` `strong_buy`（强烈买入，5 星）、`>= 64` `buy`（建议买入，4 星）、`>= 46` `hold`（中性观望，3 星）、`>= 32` `reduce`（谨慎减持，2 星）、`< 32` `sell`（建议卖出，1 星），并依估值/利率新鲜度与独立风险数给出置信度（`高` / `中` / `低`）。
 4. **保守风控护栏（评级上限封顶）**：
    - 跌破个人计划失效价（`close <= long_plan.stop`）：评级上限封顶为 `reduce`（谨慎减持）。
-   - 有效滚动市盈率为负（`pe_ttm <= 0`）：评级上限封顶为 `hold`（中性观望），暂停给出买入评级。
+   - 有效滚动市盈率为负（`pe_ttm <= 0`）：停用失真的负 PE 盈利收益率与股债利差算式，执行严格因果分层（`classify_unprofitable_profile`）：
+     - **困境亏损警示（`distressed`）**：负净资产、弱势趋势、小市值/低流动性或高尾部波动，估值分保持低位，行动标签标为红色 `亏损警示`；一般封顶 `hold`，严重困境（负净资产或空头弱势）封顶收紧至 `reduce`。
+     - **未盈利·趋势观察（`growth_observing`）**：净资产为正、大市值或高流动性、日线趋势偏强且无彩票过热，估值切换至低权替代口径（PB/总市值/52W 高点比/波动/残差动量），行动标签细化为琥珀色 `未盈利·观察`；默认保持 `hold` 上限，仅在「设置 → 融合规则」手动开启 `allow_unprofitable_growth_buy` 后最高评至 `buy`，且任何未盈利公司**永不输出 `strong_buy`**，并在估值卡与 `safe_snapshot()` 中显式提示核对财报营收增速、现金跑道与稀释风险。
    - 技术处于空头弱势结构（`state == "weak"` 且 `trend < 25`）：评级上限封顶为 `hold`（中性观望），暂停给出买入提示。
    - 近月单日急涨彩票过热（`lottery_overheated == True` 且 `close > MA20 + 2 × ATR14`）：评级上限封顶为 `hold`（中性观望），防止追高回落。
+   - **极端波动「防接飞刀」冷静期护栏（`cooling_off`）**：近 3 个交易日出现单日跌幅 `>= 3.0 × 前一日ATR14` 且尚未反包暴跌日最高价、`vol_regime_shift == True` 叠加近 5 日跌 `<= -4%`，或全市场触发 `liquidity_crunch`（全面流动性挤兑）时，均将评级上限封顶至 `hold` 并追加冷静期警示（绝不篡改客观 `rating.score` 与参考买卖价位），并引导用户手动触发官方本地 Agent 辨析一次性流动性错杀还是长期基本面范式拐点；其中 `cooling_off` 显式区分个股级冲击（`stock_shock`）与仅宏观红灯（`macro_only`）——左栏仅对 `stock_shock == True` 的观察标的标为 `巨震冷静`，仅宏观挤兑红灯时保留各标的原本的 `弱势观望`/`震荡观望`/`持有观察` 结构差异，仅将原本 `关注买点` 的强趋势观察股转为 `暂缓低吸`。
 5. **波动率参考敞口与 60 日峰值移动保护（`risk_budget`）**：
    - 基于目标 `20%` 年化波动率与个股 Yang-Zhang 波动率测算波动率缩放系数 `vol_scale = clip(20% / YangZhangHV, 0.25, 1.25)`，联动 `macro-1.0.0` 红灯计数（红灯 `>= 4/6` 乘 `0.70`、红灯 `3/6` 乘 `0.85`）输出纯参考性的建议敞口系数 `suggested_exposure_ratio`（绝不篡改客观买卖点或方向）。
    - 同时输出近 60 日客观峰值 `peak_60d` 与 `2.5 × ATR14` 动态回撤保护位 `trailing_stop = max(0.01, peak_60d - 2.5 × ATR14)`，仅作防盈利回吐参考，不替代个人长期固定失效价。
 6. **脱敏边界与参考属性**：`safe_snapshot()` 白名单透传脱敏的 `academic_factors`、`rating`、`levels` 与 `risk_budget`，严禁包含股数、成本、资产净值与账户标识。输出均带免责说明，仅供复核参考，不构成投资建议。
+
+## 策略与回测引擎口径（`bt-2.0.0`，含 `bt-1.2.0` 横截面轮动与开放式 Python 策略引擎）
+
+`signaldesk/backtest.py`、`signaldesk/execution.py`、`signaldesk/script_runner.py`、`signaldesk/_script_worker.py` 与 `signaldesk/factor_eval.py` 协同提供彻底独立于看盘页的纯只读历史策略回测与因子体检引擎（模拟组合存储于 `strategy_portfolios:{mode}`，回测临时历史日线独立缓存于 `backtest-live-fwd-v3` / `backtest-demo`，实验记录存于 SQLite `backtest_experiments`，绝不污染实盘持仓、自选与告警）。
+
+### 1. 内置 10 套策略与 7 项学术/宏观增强层
+
+- 内置 6 套精选实战策略（`wave_pullback`、`level_band`、`wave_breakout`、`fusion_score`、`ma200_trend`、`rsi_bb_pullback`）+ **进阶横截面轮动策略 `cross_section_rotation`**（按月/季/周期以 `mom_12_1` 12-1 动量 / `low_vol_60d` 60 日低波动 / `residual_mom` 残差动量对标的池横截面排名持有前 `top_n` 只，可选 Antonacci 双动量绝对趋势过滤）+ 基线 `buy_and_hold` + 2 套经典对照（`macd_cross`、`donchian_20_10`），配套 7 项默认关闭的学术/宏观增强层。
+
+### 2. 逐日成交反馈账本、真实资金与长桥官方费率/滑点（`execution.py`）
+
+- **撮合与逐日反馈规则（`PortfolioLedger`）**：支持全组合目标权重 `{symbol: weight}`（纯多头零杠杆：`0 <= w <= 1`、`sum(w) <= 1.0`，非调仓日传 `None` 保持自然漂移）与显式单标的分批建仓/退出指令 `{"orders": [...]}`（未提及标的保持原有股数不动）；统一在 **`T` 日开盘**撮合 `T-1` 日收盘指令（先卖后买），收盘后向脚本 `BarContext` 暴露截至当日的模拟现金、持仓、均价、实际权重、`last_fills`、`unfilled_orders` 与 `tranches`；
+- **默认资金与股数取整**：新回测统一默认 **`initial_capital = 5,000` 美元** 与 **`share_rounding = "lot"`**（美股 1 股、港/A 股整手，**默认不买碎股**；扣费后不足 1 股/1 手保留现金并记录未成交原因，绝不自动切换碎股）；显式启用 `fractional` 时支持 `Decimal` 精确 `qty_step` 向下量化；常规盘日线为默认且唯一支持的 `session_mode = "regular_daily"`（免代理免费源缺少历史 23h 分时数据，`extended_24h` 诚实返回不可用）；
+- **长桥香港官方费率与自定义费率**：默认采用 `longbridge`（长桥香港官方标准费率 `lb-hk-2026.1`：美股 `$0.0049/股` 最低 `$0.99` + 平台 `$0.005/股` 最低 `$1.00` + 交收 `$0.003/股` + 卖出 SEC/TAF；港股 0.03% 最低 `HK$3` + 平台 `HK$15` + 双边 0.10% 向上取整印花税 + 结算/监管费；A 股 0.03% + 平台 `¥15` + 卖出 0.05% 印花税 + 过户/经手证管费）与 `longbridge_promo`（终生免佣档，佣金 `0`、平台费与第三方规费照常），同时保留 `fixed_bps` / `us_tiered` / `hk_tiered` / `cn_a_share` / `auto` 及脚本/面板非对称 `custom_fee`；滑点支持 `none` / `fixed_bps` / `amihud`；
+- **FRED `DTB3` 无风险利率**：启用 `use_dtb3_rf` 后，Sharpe / Sortino / CAPM Alpha 使用按官方发布时间严格因果对齐的 `DTB3` 3 个月美债日化利率作为无风险基准；启用 `cash_interest` 后闲置现金按 `DTB3` 计息（默认关闭以保持纯价格对比）。
+
+### 3. 16 因子横截面体检与板块集中度归因（`factor_eval.py`）
+
+- 剔除早期 `fusion-1.1.0` 已淘汰的 4 项冗余指标（`zscore20`、`rank20`、`corr20`、`volume_v1_1d`），统一归类为 `技术:`（3 项）、`学术:`（8 项）与 `经典:`（5 项：`mom_12_1`、`rev_1m`、`neg_low_vol_60d`、`neg_beta_126d`、`ma200_dist_pct`）共 16 项因子，采用纯 NumPy 矩阵化与 SQLite 批量读取加速计算，对每项因子输出 5/10/20/40/60 日 RankIC 衰减曲线、20 日 ICIR / t 统计量 / 胜率、Q1–Q5 五分位年化收益与 Q5−Q1 多空价差、20 日秩自相关与换手率；
+- 结合 `instruments.py` 的 GICS 板块映射（`SYMBOL_SECTOR_MAP` / `sector_for_symbol`）输出**按板块拆解的板块内 RankIC** 及 **Top-20% 高分池板块集中度（HHI、主导板块占比、相对全池超配倍数 `overweight_ratio` 与扎堆告警）**。
+
+### 4. 开放式本地 Python 策略引擎、三层安全沙箱与零未来函数体检（`script_runner.py` / `_script_worker.py`）
+
+- **脚本目录与协议**：默认位于**项目根目录 `strategies/*.py`**（已被 `.gitignore` 忽略，不入 Git），支持在「设置 → 运行方式」或 `SIGNALDESK_STRATEGIES_DIR` 自定义本地目录（使用 `SIGNALDESK_DATA_DIR` 或测试临时目录隔离运行时自动落在 `<data_dir>/strategies/`），亦支持通过 HTTP 提交内联代码；内置 4 套模板（含 `staged_tranche_entry.py` 分批建仓/退出模板）与编辑器离线[开发手册](python-strategy-guide.md)；配置遵循逐字段优先级 `手动覆盖 > 脚本 CONFIG > 系统默认`，面板默认「根据脚本」并完整保留嵌套 `custom_fee`；两段式接口包含 `UNIVERSE` / `WARMUP_BARS` / `CONFIG`、可选 `compute_indicators(data)` 与 `on_bar(ctx)`（物理闭包切片 `BarContext` 仅暴露 `<= T` 数据与当日模拟账本，支持权重字典与显式 `orders` 分批指令）；
+- **三层隔离沙箱**：① 独立短生命周期子进程（超时强杀单次 `15s` / 多起点 `45s`），环境变量经 `strategy_worker_environment()` 彻底剥离券商/QQ/Vault、全部 LLM API Key 及 `APPDATA`/`LOCALAPPDATA`/`USERPROFILE`；② AST 白名单校验拦截所有双下划线属性、帧逃逸、`pd.io`/`np.ctypeslib`/IO 调用与非白名单导入；③ 子进程在 `exec()` 前安装不可撤销的 CPython `sys.addaudithook`，运行时阻断 `subprocess.*`/`socket.*`/`ctypes.*`/`os.system`、文件写入与非标准库文件读取；
+- **自动尾部篡改因果体检（`run_causality_check`）**：自动选取预热后截断点 `K`，将 `K` 之后未来 K 线截断/暴涨 10 倍/暴跌 90% 后重跑脚本，同时校验 `[0 : K]` 内每日 `target_weights` 与 `compute_indicators` 摘要比特级一致（`diff <= 1e-12`），精准捕获 `.shift(-N)` 等未来函数并阻断合并/标注红灯；
+- **实验台账（`backtest_experiments`）**：自动落盘脚本代码哈希、假设说明、资金费率配置、因果体检状态、全区间/样本外绩效与同标的池试错轮次（Trial Count 多重检验过拟合预警）。
+
+### 5. 六条零未来函数铁律
+
+所有内置策略、增强层与 Python 脚本均遵循以下 6 条零未来函数铁律：
+
+1. **信号与执行隔日解耦**：`T` 日收盘后仅用 `<= T` 的已确认 OHLCV 计算目标仓位，统一按 `T+1` 开盘价 `open[T+1]` 成交并扣除交易成本与滑点；跨市场节假日停市时采用生存区间掩码保留原持仓股数不误清仓。
+2. **因果滚动波浪状态机（`wave_trend.py::rolling_wave_trend_signals`）**：单遍前向扫描并记录每个拐点的实际确认交易日 `confirmed_at_idx`，`T` 日仅读取 `confirmed_at_idx <= T` 的已确认拐点与显式 `last_confirmed_low`、`O(W)` 滚动 126 日通道；末行与 `compute_wave_trend()` 完全一致。
+3. **纯价格因果点位与滚动筹码（`forecast.py::rolling_price_levels`）**：`level_band` 与 `donchian_20_10` 等区间比较门槛严格 `shift(1)`（使用 `T-1` 收盘算出的支撑/压力/止损），绝不引用券商无时间戳的当前截面基本面快照（PE/PB/市值）。
+4. **因果滚动学术因子面板（`factors.py::rolling_academic_panel`）**：仅用 `[T-W+1, T]` 窗口计算残差动量（前向分段对齐 `SPY` 收益率，免疫未来 `SPY` 缺口）、FIP、Yang-Zhang 波动率、`MAX5` 与日夜拉锯；缺日断档切断预热，严禁 `ffill`/`bfill`。
+5. **宏观发布时刻截断（`macro.py::rolling_macro_regime`）**：按官方 `release_datetime <= T 16:00 ET` 严格截断并做 `VIX/VIX3M` 同日交集对齐，透明标明 FRED 最新修订版本边界（`MACRO_VINTAGE_NOTE`）。
+6. **破坏性前缀不变量门禁（`tests/test_backtest.py` + `tests/test_bt_v2_and_factors.py`）**：对全量 10 套内置策略、7 项增强层及 Python 脚本执行尾部截断、暴涨 10 倍、暴跌 90% 扰动测试，逐日断言截断点前信号、交易记录与策略净值 100% 一致；同步输出样本内（前 2/3）与样本外（近 1/3）对照、各增强层边际贡献、CAPM、Sortino（全样本 `T` 分母）、95% VaR/CVaR、PSR 与关键参数 ±20% 稳健性体检。
+
+## 长桥历史额度治理与免代理多源底座（`hist-1.0.0`）
+
+针对长桥 OpenAPI `301607` 按自然月去重历史 K 线标的数量计费的限制，`signaldesk/history_sources.py` 与 `signaldesk/service.py` 协同实现四级预算调度与大陆免代理直连多源分流：
+
+1. **四级分层调度与 14 天半衰期查看热度**：
+   - **T0 必保层**：实盘持仓（`broker_quantity > 0` / `long_quantity > 0`）、`★ 收藏` 或已设止损/目标计划价标的，自动后台维护；
+   - **T1 常看层**：有效停留 `>= 2` 秒（前端 60 秒节流防刷分，仅实盘可见页写入 `history-views:live`）按 14 天半衰期衰减排名前 `hot_top_n`（默认 `25`）且符合自选分组白名单的观察标的，自动后台维护；
+   - **T2 普通自选懒加载层**：启动绝不自动拉取历史 K 线，仅通过实时报价展示价格/涨跌幅，用户手动点击「加载历史 K 线」按需落盘；
+   - **T3 跨月冷标的冻结层**：上月已缓存且本月未查看的普通自选跨月后自动冻结只读展示并提示「点击更新」，避免月初白耗新月长桥名额（即使用户点开停留 2 秒转为 T2，在未更新至最新应收盘日线前始终保留手动更新入口）。
+2. **自然月已用名额复用与软上限**：持久化 `history-used:{YYYY-MM}`；本月已用集合内标的增量更新 0 额外名额消耗；集合外新标的受后台自动拉新软上限（默认 `80` 只）保护，手动点击或满额时可自动降级至公开源。
+3. **大陆免代理直连前复权源与混合分流**：
+   - **主公共源**：东方财富 `push2his.eastmoney.com`（`fqt=1` 原生前复权，`trust_env=False` 直连，搜索解析 `em-secid-map` 兼容 `BRK.B`/`BF.B` 与补零港股，A 股手数 `×100` 转股，`0.9s` 串行节流）；
+   - **热备公共源**：腾讯证券 `web.ifzq.gtimg.cn`（`qfq` 原生前复权，长周期带重叠 2 年分段拼接且强制近期窗口成功才有效，A 股 `×100` 转股）；
+   - **混合职责**：默认将 **22 只宏观基准 ETF**、**沪深 A 股与港股日线** 及长桥 `301607` 满额降级分流至公开直连源；**回测临时试测标的（`backtest-live-fwd-v3`）强制锁定仅走东财/腾讯免代理源（绝不回退长桥）**；长桥专精实时报价、夜盘/盘外、持仓/自选、估值与 T0/T1 核心美股（长桥偶发 `301606` 临时限流对已有同源缓存等待冷却不震荡切源）。
+4. **两条数据一致性红线与未复权拆股断点检测**：
+   - **严禁单标跨源混拼**：按 `(resolved_source, symbol)` 持久化记录 `history_provider`（`history-providers:live`）；同源增量仅拉取增量；一旦切源强制全量拉取、校验最小有效样本数与末日不显著倒退后原子 `replace_bars()` 整段替换；
+   - **严格因果收盘门禁**：所有公开直连源日线均经 `calendar.py` 校验 `ts in cal.sessions` 与 `bar_end(open_utc, "day", market) <= now`，当日盘中未收盘 K 线与日历越界日期绝不落盘；
+   - **未复权拆股断点检测（`detect_unadjusted_split_gaps`）**：对已确认常规日线检测贴近常见拆股/合股比例（`1/2, 1/3, ..., 2, 3, ...`）且隔夜跳断平滑、盘中波幅温和（`<= 8%`）、前后 3 日中位数台阶持续的未复权断点（如 2025-12-05 `XLK/XLY/XLU/XLB` 2:1 未复权台阶，绝不误判已连续复权的 `XLE` 或盘中巨震）；拉取阶段自动跳过带断点候选源，回测与多起点矩阵对受影响窗口显式告警/标为数据不足。
+
+## 回测口径统一、多起点矩阵与 Agent 工作台接口（`bt-2.0.0`）
+
+> 注：早期受限的 3 行表达式 `custom_script` DSL 已移除（历史 SQLite 中的旧组合读取时自动回退至 `wave_pullback`），全面升级为 `bt-2.0.0` 开放式本地 Python 策略引擎与实验研究平台。
+
+1. **看板与回测核心口径统一与边界**：
+   - **波浪趋势投票**：`wave_trend.py` `compute_wave_trend()` 趋势投票仅取最后 4 个已确认拐点（与 `rolling_wave_trend_signals()` 完全一致），同时保留末端未确认拐点用于图表绘制；
+   - **宏观看板与滚动回放统一**：`rolling_macro_regime()` 与 `compute_macro_regime()` 共用同一套六分项亮灯规则（含 `WALCL−TGA−RRP` `-1σ` 与 `SOFR−IORB > 0`、`NFCI`、`HY OAS / BAA10Y` 10 年分位与 `<10%` 过热、`DFII10` 与 `T10Y3M` 倒挂、`SPY/QQQ/RSP/IWM/HYG/IEF` + 11 板块广度与进攻防御风格、`VIX/VIX3M` 与 `SPY HV20` VRP）；缺数项显式计入 `unavailable_count` 与 `missing_pillars`，禁止将缺数判为风险解除；
+   - **满 252 日预热与 `SPY` 残差说明**：`high_52w_ratio` 在看板与滚动面板均要求满 252 根连续已确认常规日线（不足诚实返回 `None`/`NaN`，绝不填零）；`SPY.US` 对自身无残差动量（`residual_mom_z` 恒缺失），开启「残差动量 > 0」过滤开关时在回测结果 `data_notes` 显式提示；
+   - **本地与第三方云端绩效隔离**：MACD 等递归 EMA 指标在区间起算预热深度不同（如 2023-01-01 截断后需等待 34 根预热），严禁混用长桥云端与本项目本地回测绩效；
+   - **仿真结果持久化缓存与 512 MB 治理**：内置策略单次回测（`bt-sim-cache:*`）、Python 脚本单次回测（`exp-result:*` + `python-sim-cache-index` + 切脚本自动零网络查回 `/api/backtest/scripts/cached-lookup`）与双方多起点矩阵（`horizon-cache:*`）均持久化至本机 SQLite `kv`（实盘宏观签名 `fred_sig` 采用观测内容摘要而非抓取时间戳 `fetched_at`）；设置页「清理缓存」与 `Clean-SignalDesk.cmd` 一并彻底清理，且总占用超过 `512 MB` 时主动提示清理。
+2. **多起点、多时间尺度回测矩阵（`run_horizon_matrix` / `run_python_horizon_matrix`）**：
+   - 同时支持内置策略与自由 Python 脚本；一次固定同一套策略与参数（切换评价期限 `3/6/12/24/36/60/120` 个月或完整样本绝不重选参），支持逐月滚动（`rolling`）与首月锚定不重叠（`disjoint`）；
+   - 每格以该月首个交易日收盘为首次决策点、次日开盘执行（同标的/同池基准次日开盘买入），仅使用窗口前历史预热指标，绝不继承前序持仓、成本、峰值或待执行指令，期末按收盘净值结算；
+   - 只展示完整窗口，预热不足（默认 `< 252` 根）、未复权拆股断点或超 18 天数据断档标记为 `missing` 排除分母并注明原因；未入场（`no_entry`）计入可比窗口分母且不算双达标；按 7 状态区分 `dual_pass`（跑赢收益且回撤不加深）、`beat_return_only`、`lower_dd_only`、`flat`、`worse`、`no_entry`、`missing`，禁止将各格最优策略拼接成单一收益曲线。
+3. **本机 Agent 脱敏接口与策略工作台操控（`agent-api-1.0.0`）**：
+   - 旧版内置「AI 复核」CLI 子系统已在阶段 6 彻底移除，全面转向统一本机 Agent 接口：通过 `GET /api/agent/bootstrap`（仅 `127.0.0.1` 同源，受「设置 → Agent 接口」开关控制，关闭即时轮换令牌作废旧会话）签发独立 `agent` 作用域 Cookie（禁止逆向访问 `/api/bootstrap` 提权）；
+   - 允许读取脱敏实盘只读端点（`/api/dashboard`、`/api/macro`、`/api/stock/{symbol}`、`/api/stock/{symbol}/live-eval`、`/api/history/status`，自动剥离持仓股数、成本、资产、现金与账户标识）并全量操控 `/api/backtest/*` 与 `/api/strategy-portfolios`（13 类动作 + 脚本管理 + 因果/因子体检 + 离线手册 `GET /api/backtest/docs/python-guide`）；设置、凭据、OAuth、局域网管理、自选/收藏写接口对 Agent 统一返回 `403`；
+   - 界面联动：每次工作台动作递增 `workbench_meta.revision` 并即时唤醒 `/api/stream`，浏览器收到递增版本号后自动切至对应策略/脚本工作台并实时刷新状态条与操作时间线。
 
 ## 回放
 

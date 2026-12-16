@@ -15,5 +15,9 @@ try {
         & npm run build
         if ($LASTEXITCODE -ne 0) { throw 'Dashboard build failed.' }
     } finally { Pop-Location }
+    $strategiesDir = Join-Path $projectRoot 'strategies'
+    if (-not (Test-Path -LiteralPath $strategiesDir)) {
+        New-Item -ItemType Directory -Path $strategiesDir -Force | Out-Null
+    }
     Write-Host 'Ready. Double-click Start-SignalDesk.cmd.'
 } finally { Pop-Location }

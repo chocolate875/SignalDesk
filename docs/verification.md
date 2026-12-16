@@ -1,5 +1,171 @@
 # 版本验收记录
 
+## 2026-12-17 `v1.7.1` 发布准备：README 界面预览截图与统一版本号
+
+- **README 界面预览与截图入库（[README.md](../README.md)、[docs/screenshots/](screenshots/)）**：将本地 `output/screenshot/{1,2,3}.png` 复制为语义文件名 `dashboard.png`（看盘与指标 QQQ 三栏研判）、`backtest.png`（策略与回测内置组合回测）、`script-lab.png`（脚本回测分批建仓脚本）存入 `docs/screenshots/` 并在 README 新增「界面预览」章节逐图配文；三张截图已逐一人工核查，仅含行情/指标与策略回测结果，不含持仓数量、成本价、资产金额或账户标识，符合零隐私泄露红线（`output/` 仍被 Git 忽略，不入仓库）。
+- **统一版本号 `1.0.0` → `1.7.1` 并同步文档口径（[pyproject.toml](../pyproject.toml)、[signaldesk/__init__.py](../signaldesk/__init__.py)、[frontend/package.json](../frontend/package.json)、[frontend/package-lock.json](../frontend/package-lock.json)、[uv.lock](../uv.lock)、[docs/signals.md](signals.md)、[TODO.md](../TODO.md)）**：阶段 1–7（`v1.1.0`–`v1.7.0`）已全部完成开发，阶段 7.6 全量持久化仿真缓存补丁按版本号规范为 `v1.7.1`；本次正式发布将 `develop`（含阶段 1–7 与 7.6）经 PR 以合并提交合入 `main` 并在验收通过的 `main` 提交上打 `v1.7.1` 标签。
+- **发布门禁全量复验**：`ruff check signaldesk tests` 0 告警、CSS 最小字号审计 **`598` 处全达标（`min=12.0px, bad=0`）**、前端 `tsc -b && vite build` 零错误构建、全量 `pytest -q` **205 passed**（1 个既有 StarletteDeprecationWarning）、`signaldesk.__version__ == "1.7.1"` 冒烟通过、README 三张截图相对路径存在性校验通过。
+
+## 2026-12-16 阶段 6（`v1.6.0` / `agent-api-1.0.0`）与阶段 7（`v1.7.0`）：本机 Agent 脱敏接口、脚本「根据脚本」与长桥官方费率、逐日分批账本及开发手册
+
+- **阶段 6：移除旧内置 AI 复核、落地本机 Agent 脱敏接口与回测零长桥补数（[app.py](../signaldesk/app.py)、[service.py](../signaldesk/service.py)、[models.py](../signaldesk/models.py)、[history_sources.py](../signaldesk/history_sources.py)、[Settings.tsx](../frontend/src/Settings.tsx)、[StockInspector.tsx](../frontend/src/StockInspector.tsx)）**：
+  - 彻底删除 `agent_bridge.py`、`codex_bridge.py`、`test_agent_bridge.py` 及 `/api/analysis/*`，`Settings` 新增 `AgentApiSettings(enabled=True)` 并兼容剥离旧库残留字段；右栏收敛为「综合研判 + 提醒动态」双页签，设置页原「Agent 复核」重构为「Agent 接口」（含一键启停、权限边界速览、核心端点与 Python/`curl` 模板复制）；
+  - 新增仅限本机同源的 `GET /api/agent/bootstrap` 独立 `agent` 作用域（关闭即轮换令牌作废、禁访 `/api/bootstrap` 提权），放行全量 `_for_agent()` 脱敏实盘只读与全部 `/api/backtest/*`、`/api/strategy-portfolios` 工作台端点，对设置/凭据/OAuth/局域网/自选写端点统一 `403`；`history_sources.py` 将 `backtest-live-fwd-v3` 锁死为 `["eastmoney", "tencent"]`，彻底不消耗长桥月度历史额度。
+- **阶段 7：数值输入、统一默认口径、长桥官方费率、逐日分批成交账本与离线开发手册（[execution.py](../signaldesk/execution.py)、[script_runner.py](../signaldesk/script_runner.py)、[_script_worker.py](../signaldesk/_script_worker.py)、[BufferedNumberInput.tsx](../frontend/src/BufferedNumberInput.tsx)、[ScriptLab.tsx](../frontend/src/ScriptLab.tsx)、[StrategyLab.tsx](../frontend/src/StrategyLab.tsx)、[docs/python-strategy-guide.md](python-strategy-guide.md)、[docs/agent-workbench-api.md](agent-workbench-api.md)）**：
+  - 统一默认执行参数为 **`5,000` 美元 / `longbridge`（长桥香港官方标准费率 `lb-hk-2026.1`，另配 `longbridge_promo` 终生免佣档）/ `lot`（整股/整手，默认不买碎股）**，并打通脚本非对称 `custom_fee` 与 `Decimal` 精确 `qty_step` 显式碎股；遵循 7.3 约束（免代理公开源缺少历史 23h 分时数据），请求 `session_mode="extended_24h"` 诚实返回不可用说明，绝不伪造盘外成交；
+  - `ScriptLab` 实现逐字段独立来源追踪（`fieldModes: "script" | "override"`）、只读透传嵌套 `custom_fee`、「全部根据脚本」与非法 `CONFIG` 阻断；全站核心数值框统一接入 `<BufferedNumberInput />` + `NumericFieldRegistry`（输入完成后校验、支持全选清空/小数 `0.`/合法 `0`/`Esc` 恢复与非法值阻断提交）；
+  - 实现 `PortfolioLedger` 逐日成交反馈账本（暴露 `ctx.cash`/`equity`/`positions`/`shares`/`avg_cost`/`actual_weight`/`last_fills`/`unfilled_orders`/`tranches`）与显式单标的分批指令 `{"orders": [...]}`（底仓零干扰、停牌不推进、部分成交续补、冲突拒绝、单次与多起点一致）；新增示范模板 `staged_tranche_entry.py`、完整离线手册 `docs/python-strategy-guide.md`（编辑器内「开发文档」一键查阅）及重写后的 `docs/agent-workbench-api.md`。
+- **全量自动化验证与多视口实机浏览器验收**：
+  - 新增 [test_agent_api.py](../tests/test_agent_api.py) 与 [test_stage7_execution_and_docs.py](../tests/test_stage7_execution_and_docs.py)（含长桥标准/免佣档美港 A 股逐项对账、分批 3 买 2 卖停牌与部分成交、显式碎股精确 `0.125 × 3 = 0.375` 对账及 **Docs-as-Tests** 自动抽取并真实执行两份文档全部策略与 Agent API 示例，期间一并捕获并修复了 worker 指标列映射 `yang_zhang_hv60_pct`/`bb_lower`/`invalidation_level` 及 `service.py` 提前合并导致 `config_sources` 误标 `override` 两项隐蔽缺陷）；
+  - 隔离演示服务完成 `1440×810`（亮色）与 `390×844`（手机深色）实机验收：去除旧 AI 复核入口、设置「Agent 接口」、`BufferedNumberInput` 清空/`Esc`/`0.25`/`0` 交互、脚本「根据脚本」覆盖与恢复、离线「开发文档」弹窗、`staged_tranche_entry.py` 分批 16 笔运行与结果渲染全部 `PASS`，并顺手修复 `.task-dock` `z-index` 压过设置弹窗的小瑕疵；
+  - 最终门禁：`ruff check signaldesk tests` 0 告警、CSS 最小字号审计 **`578` 处全达标（`min=12.0px, bad=0`）**、前端 `tsc -b && vite build` 零错误构建、全量 `pytest -q` **全部通过**、`test_no_private_runtime_files_tracked` 通过。
+
+## 2026-12-16 方案 B 独立拆分「策略回测」与「脚本回测」双工作台、16 因子提速与自定义策略目录
+
+- **独立双工作台彻底防串态（[App.tsx](../frontend/src/App.tsx)、[ScriptLab.tsx](../frontend/src/ScriptLab.tsx)、[StrategyLab.tsx](../frontend/src/StrategyLab.tsx)、[HorizonMatrixView.tsx](../frontend/src/HorizonMatrixView.tsx)、[service.py](../signaldesk/service.py)、[style.css](../frontend/src/style.css)）**：
+  - 后端 `workbench_state` / `workbench_meta` 将 `last_builtin_backtest` 与 `last_script_backtest`、`last_horizons` 与 `last_script_horizons`、`last_compare` 与 `last_script_compare` 及 `target_view`（`"builtin" | "scripts"`）解耦，Agent 动作自动跳转对应独立工作台；
+  - 前端在「策略与回测」顶部新增一级双页切换条 **`[ 策略回测 | 脚本回测 ]`**（URL hash 同步 `#/backtest/builtin` ↔ `#/backtest/scripts`，双页懒加载且切页保活状态）：`<StrategyLab />` 剥离全部脚本/实验账本代码并收敛为 6 个内置页签；新建独立 `<ScriptLab />` 按脚本文件名隔离缓存各自回测与因果体检结果，切换脚本绝不残留旧结果或串入内置策略，并补齐 3 套示范模板默认 `UNIVERSE` 与 `<HorizonMatrixView />` 脚本模式支持。
+- **因子体检向量化提速、项目内 `strategies/` 目录与 `.nexus-map/` 冷启动架构索引（[factor_eval.py](../signaldesk/factor_eval.py)、[storage.py](../signaldesk/storage.py)、[security.py](../signaldesk/security.py)、[scripts/setup.ps1](../scripts/setup.ps1)、[Settings.tsx](../frontend/src/Settings.tsx)）**：
+  - 清理 4 项淘汰旧指标并将前缀规范为 `技术:`/`学术:`/`经典:`（16 因子），纯 NumPy 矩阵化 + `Store.bars_batch()` 将 150 股 × 1,000 根日线压至 `~7.6s`（演示环境实测 `0.81s`）；
+  - 默认策略目录迁移至项目根目录被 `.gitignore` 忽略的 `strategies/`（冷启动在 `setup.ps1` 与 `Monitor.__init__` 自动建目录，并在「设置 → 运行方式」支持自定义目录），同步补全冷启动文档与 `.nexus-map/` 架构知识库。
+- **全量验证与两轮三视口浏览器实机验收**：
+  - `ruff check signaldesk tests` 0 告警、CSS 最小字号审计 **`545` 处全达标（`min=12.0px, bad=0`）**、前端 `tsc -b && vite build` 零错误构建、`test_bt_v2_and_factors.py` + `test_strategy_dsl_and_horizons.py` + `test_integrations.py` **24 passed**（含 `strategies/` Git 忽略与冷启动建目录断言）；
+  - 隔离演示服务完成 `1440×810`（浅色）、`1280×720`（深色）与 `390×844`（手机深色）两轮实机验收：首轮定位并修复了脚本页桌面双栏类名对齐、4 卡网格排布、`+ 添加` 按钮防折行/顶栏间距及 `vol_managed_trend.py` 默认 `UNIVERSE` 防 400；复测全部 **`PASS`**，全程 **Console errors = 0、HTTP >= 400 = 0、三视口零横向溢出**。
+
+## 2026-12-16 阶段 3 三期（`bt-1.2.0`）与阶段 5（`bt-2.0.0`）：多股横截面轮动、20 因子板块体检与开放式 Python 策略研究平台
+
+- **阶段 3 三期（`bt-1.2.0`）与阶段 5（`bt-2.0.0`）全栈交付**
+  - **通用目标权重撮合、真实资金与多市场费率/滑点（[execution.py](../signaldesk/execution.py)、[macro.py](../signaldesk/macro.py)、[providers.py](../signaldesk/providers.py)）**：实现 `simulate_target_weights()`（支持非调仓日 `None` 自然仓位漂移、纯多头零杠杆约束、跨市场节假日停市顺延、每日标的/现金堆叠权重 `weights_history` 与真实资金费用统计 `capital_summary`）；支持真实 `initial_capital`、碎股/整股/港A整手（`fractional`/`whole`/`lot`，缓存券商 `lot_size`）、多市场费率模板（`fixed_bps`/`us_tiered`/`hk_tiered`/`cn_a_share`/`auto`/`custom`）与 `Amihud` 动态流动性冲击滑点；FRED 扩至 16 条序列接入 `DTB3` 3 个月美债实际无风险利率（`dtb3_daily_rate_map()` 严格按发布时刻对齐，用于 Sharpe/Sortino/CAPM 及可选闲置现金生息）。
+  - **多股横截面轮动与 16 因子纯 NumPy 矩阵化板块体检（[backtest.py](../signaldesk/backtest.py)、[factor_eval.py](../signaldesk/factor_eval.py)、[storage.py](../signaldesk/storage.py)、[instruments.py](../signaldesk/instruments.py)）**：`BACKTEST_VERSION` 升至 `bt-2.0.0`，内置策略扩至 10 套，新增 `cross_section_rotation`（12-1 动量 / 60 日低波动 / 残差动量横截面排序 + 可选 Antonacci 双动量绝对趋势过滤）；[factor_eval.py](../signaldesk/factor_eval.py) 剔除早期已淘汰的 `zscore20`/`rank20`/`corr20`/`volume_v1_1d` 并将前缀规范为 `技术:`/`学术:`/`经典:`（共 16 项，含 `mom_12_1`、`rev_1m`、`neg_low_vol_60d`、`neg_beta_126d`、`ma200_dist_pct`），通过纯 NumPy 矩阵化、向量化 Wilder ATR14 / Yang-Zhang 波动率、BLAS 相关性矩阵与 `Store.bars_batch()` 批量 SQLite 读取大幅提速（60 股×1000 根 `step=5` 约 `3.5s`、150 股×1000 根约 `7.6s`，彻底消除大数据量超时），输出 5 点 IC 衰减（5/10/20/40/60d）、Q1–Q5 五分位与 Q5−Q1 多空价差、20 日秩换手，以及基于 GICS 板块映射的板块内 RankIC 与 Top-20% 板块集中度（HHI / 超配倍数）。
+  - **开放式本地 `.py` 策略引擎、三层隔离沙箱与实验账本（[script_runner.py](../signaldesk/script_runner.py)、[_script_worker.py](../signaldesk/_script_worker.py)、[security.py](../signaldesk/security.py)、[storage.py](../signaldesk/storage.py)、[service.py](../signaldesk/service.py)、[app.py](../signaldesk/app.py)）**：默认策略目录落在项目根目录被 `.gitignore` 忽略的 `strategies/*.py`（支持在「设置 → 运行方式」或 `SIGNALDESK_STRATEGIES_DIR` 自定义目录，测试/隔离模式自动隔离在 `<data_dir>/strategies/`），亦支持内联代码运行（内置 3 套模板）；子进程经 `strategy_worker_environment()` 彻底剥离券商/QQ/Vault、全部 LLM API Key 与用户目录环境变量 + AST 白名单拦截 + CPython `sys.addaudithook` 阻断系统命令/网络/写盘/非标准库读盘 + 闭包私有 `BarContext`；实现自动尾部截断/暴涨/暴跌零未来函数体检 `run_causality_check()`（同时比对每日权重与 `compute_indicators` 摘要防假绿灯）与 Python 多起点矩阵 `run_python_horizon_matrix()`；在 SQLite 新增 `backtest_experiments` 实验台账（含多重检验试错次数预警、一键 PK 与回滚）；扩展 10 个本机专用 REST 端点与 5 类新 Agent 动作（总计 13 类，全部 LAN `403`）。
+  - **前端升级与浮亏配色修复（[PythonScriptPanel.tsx](../frontend/src/PythonScriptPanel.tsx)、[WeightStackChart.tsx](../frontend/src/WeightStackChart.tsx)、[FactorAuditView.tsx](../frontend/src/FactorAuditView.tsx)、[ExperimentLedgerView.tsx](../frontend/src/ExperimentLedgerView.tsx)、[StrategyLab.tsx](../frontend/src/StrategyLab.tsx)、[App.tsx](../frontend/src/App.tsx)、[style.css](../frontend/src/style.css)）**：同步修复看板顶部负收益标签显示为绿色「浮亏」（跟随红涨绿跌配色）；策略区新增 `[ 内置 (10) | Python 脚本 ]` 切换、真实资金/市场费率/取整/滑点/`DTB3` 控件与独立「未来函数体检」徽章；右侧主画布扩展至 7 个分页（新增「因子体检」「实验账本」并在曲线页集成真实资金费用条、每日权重堆叠图与脚本 `plot_series` 副图）。
+- **独立安全/因果审计修复与三视口浏览器实机验收**
+  - 独立只读审计子智能体检出并全部修复 5 项高/中风险缺陷：沙箱防逃逸与 LLM Key/用户目录环境变量剥离 + `sys.addaudithook`、跨市场节假日停市零价格防误清仓、非调仓日 `None` 保持自然漂移与真实买入持有对照、`causality_check` 防假绿灯 + 多起点 12 个月窗口边界与独立起算重置、残差动量轮动预热开关与零波动率除零保护。
+  - 新增 [test_bt_v2_and_factors.py](../tests/test_bt_v2_and_factors.py)（5 项专项测试覆盖多市场费率/整手/Amihud/DTB3、横截面轮动零未来函数、20 因子板块体检、三层沙箱安全阻断与 `.shift(-5)` 未来函数捕获、全量 API/Agent 动作与 LAN `403`）；全量门禁通过：`ruff check signaldesk tests` 0 告警、CSS 最小字号审计 **`532` 处全达标（`min=12.0px, bad=0`）**、前端 `tsc -b && vite build` 零错误构建、全量 `pytest`（196 passed，沙箱外 `test_installed_sdk_sends_vault_bearer_without_hmac` 单独保留）及 `test_no_private_runtime_files_tracked` 通过。
+  - 在隔离演示服务完成 `1440×810`（亮色）、`1280×720`（深色）与 `390×844`（手机深色）三视口浏览器实机验收：首轮实测捕获 `/api/backtest/check-causality` 中 pandas DataFrame `or` 真值歧义 400、切页重置因子体检结果与 1280px 窄输入占位符微截断，修复并重建后复测全部 `PASS`，全程 **Console errors = 0、HTTP >= 400 = 0、三视口零横向溢出**。
+
+## 2026-12-16 左栏「巨震冷静」标签与全市场宏观挤兑红灯分层解耦
+
+- **问题根因与分层修复（[forecast.py](../signaldesk/forecast.py)、[security.py](../signaldesk/security.py)、[service.py](../signaldesk/service.py)、[types.ts](../frontend/src/types.ts)、[WatchlistRail.tsx](../frontend/src/WatchlistRail.tsx)、[StockInspector.tsx](../frontend/src/StockInspector.tsx)）**：
+  - 原逻辑在全市场触发 `liquidity_crunch`（近 20 日 `SPY`/`GLD`/`IBIT` 同跌且 `VIX >= 22`）时将所有未持仓标的左栏行动标签一刀切覆盖为 `巨震冷静`，遮蔽个股自身强弱差异；
+  - 在 `rating.cooling_off` 新增向后兼容字段 `stock_shock` 与 `macro_only`（同步加入 `safe_snapshot` 白名单）：
+    - **顶栏宏观红灯 + 右栏评级封顶至 `hold` 与警示横幅保持不变**（右栏横幅按 `macro_only` 区分「宏观流动性挤兑警戒」与「防接飞刀冷静期生效」）；
+    - **左栏行动标签解耦**：仅当个股自身触发单日跌超 `3.0×ATR14` 或 `HV10/HV60` 波动跃升急跌（`stock_shock=True`）时标为 **`巨震冷静`**；仅宏观红灯生效（`macro_only=True`）时保留每只股票原本的 `弱势观望` / `震荡观望` / `持有观察` 等状态，仅将原本 `关注买点` 的强趋势观察股转为 **`暂缓低吸`**（并在图例补充说明）。
+- **验证与文档同步**：
+  - 更新 [docs/signals.md](../docs/signals.md) 与 [test_forecast.py](../tests/test_forecast.py)（新增 `stock_shock`/`macro_only` 与 `Monitor._build_verdict()` 4 场景断言）；
+  - 全量检查通过：`ruff check signaldesk tests` 0 告警、前端 `tsc -b && vite build` 零错误构建、`test_forecast.py` + `test_macro.py` 18 passed、`test_no_private_runtime_files_tracked` 通过。
+
+## 2026-12-15 规划 `bt-2.0.0` 自由 Python 策略引擎、移除旧版 3 行表达式脚本与分股组合标题优化
+
+- **路线图升级（[TODO.md](../TODO.md)）**：
+  - 新增 **阶段 5（`v1.5.0` / `bt-2.0.0`）**：规划面向 Agent 迭代研究的自由 Python 策略脚本引擎，支持直接编写与运行本地 `.py` 策略文件（`%LOCALAPPDATA%\SignalDesk\strategies\*.py`）及 HTTP 内联代码、自由调用内置或自建因果指标、动态控制标的池与连续仓位权重（默认纯多头零杠杆）、真实资金量（`initial_capital`）与美/港/A 股真实多市场费率/印花税/整手取整/滑点建模、子进程沙箱隔离与自动尾部篡改未来函数自检（`causality_check`）、实验台账与仓位堆叠图。
+- **移除旧版 `custom_script` 3 行表达式 DSL（保持历史 SQLite 100% 兼容）**：
+  - 删除 `signaldesk/strategy_dsl.py`，清理 [models.py](../signaldesk/models.py)、[app.py](../signaldesk/app.py)、[backtest.py](../signaldesk/backtest.py)、[service.py](../signaldesk/service.py)、[types.ts](../frontend/src/types.ts)、[HorizonMatrixView.tsx](../frontend/src/HorizonMatrixView.tsx)、[StrategyLab.tsx](../frontend/src/StrategyLab.tsx) 与 [style.css](../frontend/src/style.css)（同时清理 248 行冗余脚本样式）中的 `custom_script`、`POST /api/backtest/validate-script` 及 `validate_script` 动作，内置策略收敛为 9 套，Agent 工作台动作收敛为 8 类；
+  - 在 `Monitor.strategy_portfolios()` 增加向后兼容清洗逻辑，自动剥离旧 SQLite 中残留的 `custom_script` 字段并将旧 `default_strategy_id: "custom_script"` 平滑回退至 `wave_pullback`，并补充单元测试锁定该兼容性。
+- **分股策略组合抬头标题优化（[backtest.py](../signaldesk/backtest.py)、[service.py](../signaldesk/service.py)、[StrategyLab.tsx](../frontend/src/StrategyLab.tsx)）**：
+  - 当组合中各标的分配了不同策略时，结果顶部抬头不再误显示全局主策略名称：已加载或新保存的组合优先显示**组合名称**（保存组合后抬头即刻刷新），未保存的临时分股组合统一显示 **`分股策略组合（N只）`**，多方案 PK 标签亦同步使用组合名或 `分股组合 · N股组合`。
+- **文档与自动化验证**：
+  - 同步更新 [README.md](../README.md)、[TODO.md](../TODO.md)、[docs/signals.md](../docs/signals.md)、[docs/agent-workbench-api.md](../docs/agent-workbench-api.md) 与 [docs/verification.md](../docs/verification.md)；
+  - 全量门禁通过：`ruff check signaldesk tests` 0 告警、CSS 最小字号审计 **`503` 处全达标（`min=12.0px, bad=0`）**、前端 `tsc -b && vite build` 零错误构建、`test_no_private_runtime_files_tracked` 通过；回归测试 `test_backtest.py`、`test_strategy_dsl_and_horizons.py`（7 passed，含旧版 `custom_script` SQLite 兼容与分股混合策略命名校验）、`test_api.py`、`test_lan.py`、`test_integrations.py` 全部通过（49 passed）。
+
+## 2026-12-15 策略回测方案配方速览条、主分页归属解耦与多方案 PK 卡片升级
+
+- **前端交互与可读性精修（[StrategyLab.tsx](../frontend/src/StrategyLab.tsx)、[StockInspector.tsx](../frontend/src/StockInspector.tsx)、[GuidePopover.tsx](../frontend/src/GuidePopover.tsx)、[style.css](../frontend/src/style.css)、[backtest.py](../signaldesk/backtest.py)、[forecast.py](../signaldesk/forecast.py)）**
+  - **顶部主分页归属与单次方案配方速览条（`.bt-recipe-strip`）**：将 5 个主分页签提至右侧主区顶部，单次抬头与 4 张白话成绩单卡仅在「收益曲线 / K 线复盘 / 专业报告」视角显示，彻底消除切至「多方案 PK」或「多起点回测」时上下区间与指标打架的问题；在单次方案标题下方新增「成分配方速览条」，直观展示配权方式、再平衡周期及每只标的的权重与对应策略（超 5 只可一键展开）。
+  - **多方案 PK 卡片化与一键「载入深挖」**：PK 页签顶部醒目展示共同对比起止区间与不裁切的「+ 加入当前配置 / 清空队列」按钮；折线图上方新增与曲线 1:1 同色的 `.bt-pk-card` 方案卡，支持展开查看每套方案的完整标的/权重/策略/脚本明细，并支持点击「载入深挖」一键回填左侧配置并跳回单次详情与 K 线复盘；同步更新 PK 指标对照表。
+  - **白话指标与研究对齐**：优化 4 张成绩单卡文案（第 4 卡改为「近期是否依然有效」并直出前段 → 近段年化对比）、统一 10 张策略卡片等高无折行、在看盘页补充融合分「状态分」诚实提示并放开策略实验参数滑块范围（保留稳健默认值 + 一键恢复默认）。
+- **构建、字号审计与三视口实机验收**
+  - 前端 `tsc -b && vite build` 零错误通过，CSS 最小字号审计 **`515` 处全达标（`min=12.0px, bad=0`）**；
+  - 在隔离演示服务完成 `1440×810`（亮色）、`1280×720`（深色）与 `390×844`（手机深色）三视口浏览器验收：10 套策略卡片实测等高 `285×58.45px`、3 股分股策略配方条实时联动、多方案 PK 隐藏单次 4 卡、展开成分配方与「载入深挖」回跳单次视图全部 `PASS`，全程 **Console errors = 0、HTTP >= 400 = 0、零横向溢出**。
+
+## 2026-12-15 策略与回测工作台本机 Agent 实时操控接口与界面联动展示
+
+- **本机 Agent 工作台操控接口与即时推送（[models.py](../signaldesk/models.py)、[service.py](../signaldesk/service.py)、[app.py](../signaldesk/app.py)）**
+  - 新增 `BacktestWorkbenchActionRequest(StrictModel)`，支持 `configure` / `validate_script` / `run_backtest` / `run_horizons` / `add_to_compare` / `clear_compare` / `switch_tab` / `save_portfolio` / `load_portfolio` 共 9 类操控动作，并向本机暴露 `GET /api/backtest/workbench/schema`、`GET /api/backtest/workbench`、`POST /api/backtest/workbench/action` 与 `POST /api/backtest/workbench/clear-log`（均限 `127.0.0.1` + `signaldesk_session` Cookie，局域网一律返回 `403`）。
+  - 在 `/api/stream` 新增事件唤醒机制（`socket_wake_events` + `_wake_all_sockets()`），Agent 执行动作后 `< 20 ms` 推送轻量 `workbench_meta`（仅含版本号、执行者、动作摘要、目标页签与近期记录，零大数据负载，`_for_lan()` 自动剥离），并保证对实盘/演示自选池 `portfolio:{mode}` 零修改。
+- **前端工作台双向同步、实时状态条与接口抽屉（[types.ts](../frontend/src/types.ts)、[App.tsx](../frontend/src/App.tsx)、[StrategyLab.tsx](../frontend/src/StrategyLab.tsx)、[HorizonMatrixView.tsx](../frontend/src/HorizonMatrixView.tsx)、[style.css](../frontend/src/style.css)）**
+  - `App.tsx` 监听 `data.workbench_meta.revision` 递增后自动切换至 `#/backtest` 并弹出操作提示；`StrategyLab.tsx` 拉取完整状态回填全部标的、策略、参数、自定义脚本、时间区间、增强开关、单次回测、K 线复盘、多起点矩阵与 PK 对比结果（消除首次挂载自动回测与多起点矩阵重复请求竞态）；
+  - 在工作台顶部新增「Agent 实时操控状态条（`.bt-agent-live-bar`）+ 可展开操作时间线（`.bt-agent-timeline`）+ 一键清空」以及顶栏「Agent 接口」抽屉（一键复制动作 URL / `trust_env=False` Python 示例 / `curl` 示例）。
+- **自动化验证与跨进程浏览器实机验收**
+  - 在 [test_strategy_dsl_and_horizons.py](../tests/test_strategy_dsl_and_horizons.py) 新增 `test_workbench_agent_control_api_sync_and_lan_403`（覆盖全部 9 类动作、`/api/dashboard` `workbench_meta` 递增、实盘/演示自选零污染及 4 个端点 LAN `403` + 配对后 `_for_lan` 剥离）；
+  - 全量门禁通过：`ruff check signaldesk tests` 0 告警、CSS 最小字号审计 **`502` 处全达标（`min=12.0px, bad=0`）**、前端 `tsc -b && vite build` 零错误构建、私有运行文件追踪检查通过；
+  - 在隔离演示服务完成**真实跨进程外部 Agent 操控 + 浏览器实时联动实测**：浏览器停留在 `1440×810`「看盘与指标」页、全程不点击任何按钮，外部进程依次发送 `run_backtest`（`Antigravity` · NVDA 波浪回踩 → `replay`）与 `run_horizons`（`Codex` · 3 股通道脚本 12M 滚动），页面即时自动跳转 `#/backtest`、实时渲染 `.bt-agent-live-bar` / K 线复盘 / 多起点矩阵（72 格）及 `#2` / `#1` 操作时间线，并在 `1440×810`（亮色）、`1280×720`（深色）与 `390×844`（手机深色）全部验证零横向溢出、**Console errors = 0、HTTP >= 400 = 0**。
+
+## 2026-12-15 开放因子脚本化、看板/回测口径统一修复与「多起点回测」多周期矩阵看板
+
+- **三轮回测研究结论落地与核心口径修复**
+  - **波浪未确认拐点投票修复（[wave_trend.py](../signaldesk/wave_trend.py)）**：合并 `review.patch`，将道氏结构趋势投票严格收敛至最后 4 个已确认拐点（保留末端未确认拐点用于图表绘制），消除看板 `compute_wave_trend()` 与滚动 `rolling_wave_trend_signals()` 的方向与防守位差异并新增回归单测。
+  - **宏观六分项口径统一与缺数诚实处理（[macro.py](../signaldesk/macro.py)、[strategy_dsl.py](../signaldesk/strategy_dsl.py)、[backtest.py](../signaldesk/backtest.py)）**：重构 `rolling_macro_regime()`，完整对齐 `compute_macro_regime()` 的全部六分项规则（含 `WALCL−TGA−RRP` 10 年 `-1σ` 与 `SOFR−IORB > 0`、`NFCI`、`HY OAS/BAA10Y` 10 年分位与 `<10%` 过热、`DFII10` 与 `T10Y3M` 倒挂、`SPY/QQQ/RSP/IWM/HYG/IEF` + 11 板块广度与进攻防御风格、`VIX/VIX3M` 与 `SPY HV20` VRP）；在真实 35 个月末研究样本（`2024-01` 至 `2026-11`，含 `2024-04-30`）上验证 `16:00 ET` 与 `16:30 ET` 两种截断下 **红灯差异 = `0/35`、象限差异 = `0/35`**（修复前为 `13/35` 与 `7/35`）；新增 `unavailable_count`/`missing_pillars` 及 `macro_available` 因子，宏观缺失时 `not macro_headwind` 返回 `False`，绝不把未知当成风险解除。
+  - **未复权拆股断点检测与 252 日预热收紧（[history_sources.py](../signaldesk/history_sources.py)、[service.py](../signaldesk/service.py)、[factors.py](../signaldesk/factors.py)）**：实现 `detect_unadjusted_split_gaps()` 并接入多源拉取与回测质检，实测精准捕获 2025-12-05 `XLK/XLY/XLU/XLB` 2:1 未复权台阶，对已连续复权的 `XLE`、16 只新组实盘样本及盘中暴跌零误报；`high_52w_ratio` 在看板与滚动面板均强制要求满 `252` 根连续已确认日线预热；在 `run_backtest()` 中透出 `SPY.US` 自身残差缺失差异说明与稀疏成交在场比例提示。
+- **开放因子安全脚本工作室、组合层契约预留与「多起点回测」多周期矩阵**
+  - **安全 AST 脚本引擎与前端工作室（[strategy_dsl.py](../signaldesk/strategy_dsl.py)、[models.py](../signaldesk/models.py)、[app.py](../signaldesk/app.py)、[StrategyLab.tsx](../frontend/src/StrategyLab.tsx)）**：开放 67 个严格因果因子与 13 个因果函数，支持 `POST /api/backtest/validate-script`（LAN 返回 `403`）、点击字典光标处插入、4 项低参数独立基础规则（通道回归 `30/70`、年度高点 `0.80/0.75`、波浪前高、波动加速，未经稳健性验收的多因子模板独立折叠标注为实验）；实测 MA200 / 金叉 / MACD / 唐奇安 20-10 内置策略与同规则 DSL 净值最大差 `<= 1e-12`；组合层 `StrategyPortfolioItem` 向后兼容预留 `strategy_version`、`effective_start_date`、`effective_end_date` 与 `custom_script`。
+  - **多起点多周期回测矩阵（[backtest.py](../signaldesk/backtest.py)、[service.py](../signaldesk/service.py)、[HorizonMatrixView.tsx](../frontend/src/HorizonMatrixView.tsx)、[style.css](../frontend/src/style.css)）**：新增 `run_horizon_matrix()` 与本地专用 `POST /api/backtest/horizons`（LAN `403`）及因果复用缓存；在研究新组 16 股（`2024-07` 至 `2026-11`，通道 `30/70`，单边 `10 bp`）上精确复现 **12 月滚动 `16 × 18` 双达标 `129/288`**、**12 月不重叠 `16 × 2` 双达标 `14/32`**，且与单次 `run_single_asset_strategy()` 逐格 `0.00` 误差对齐；前端提供 `3/6/12/24/36/60/120` 月与完整样本切换、逐月滚动/不重叠切换、7 状态明暗高对比度色块与图例、单格详情条、一键跳转同窗 K 线复盘与前瞻组合草稿预填。
+- **全量自动化门禁与四视口浏览器实机验收**
+  - 新增 [test_strategy_dsl_and_horizons.py](../tests/test_strategy_dsl_and_horizons.py)（8 大核心场景全覆盖）；全量门禁通过：`ruff check signaldesk tests` 0 告警、CSS 最小字号审计 **`488` 处全达标（`min=12.0px, bad=0`）**、前端 `tsc -b && vite build` 零错误构建、私有运行文件追踪检查通过、全量 `pytest -q` **193 项全部通过**（`192 passed` + 沙箱外 `test_installed_sdk_sends_vault_bearer_without_hmac` 通过）。
+  - 在隔离演示服务完成 **`1440×810`（亮色）、`1280×720`（深色）、`390×844`（深色）与 `360×640`（深色）** 四视口浏览器实机验收：脚本编辑器、67 因子/13 函数字典、语法校验、多起点矩阵滚动/不重叠与期限切换、单格详情与同窗 K 线复盘跳转、窄屏固定首列与矩阵内部横滑全部 `PASS`，全程 **Console errors = 0、Page errors = 0、HTTP >= 400 = 0**；并根据实测反馈即刻修复 `.hm-scroll` 横滑左侧 `5px` 首列漏边与窄侧栏搜索占位符微截断后重新构建审计通过。
+
+## 2026-12-15 策略与回测工作台 UX 易用性重构（自定义时间区间、智能选股与紧凑策略排版）
+
+- **参考主流专业量化平台（TradingView Strategy Tester / Portfolio Visualizer / Composer / Koyfin）完成交互重构**
+  - **后端自定义时间区间与零未来函数因果校验（[models.py](../signaldesk/models.py)、[backtest.py](../signaldesk/backtest.py)、[service.py](../signaldesk/service.py)）**：为 `BacktestRequest` 与 `StrategyPortfolio` 增加严格 `YYYY-MM-DD` 与 `start_date < end_date` 校验，在保持前置指标/MA200/波浪/筹码完整预热的前提下精确切分模拟区间；透传 `available_start_date` / `available_end_date` / `date_adjusted_note`，请求起点早于标的最早日线时自动对齐并给出透明提示；[test_backtest.py](../tests/test_backtest.py) 新增自定义区间预热、越界提示与尾部篡改零未来函数不变量回归测试（18 项全部通过）。
+  - **前端全量交互重构（[StrategyLab.tsx](../frontend/src/StrategyLab.tsx)、[BacktestChart.tsx](../frontend/src/BacktestChart.tsx)、[App.tsx](../frontend/src/App.tsx)、[types.ts](../frontend/src/types.ts)、[style.css](../frontend/src/style.css)）**：
+    - 顶部新增全宽**全局回测控制栏**：快捷时间区间胶囊（`近6月 / 近1年 / 近2年 / 近3年 / 今年 / 全部`，点击即刻重算）+ 原生双日期框自定义起止日 + 常驻 `运行回测`（支持 `Ctrl+Enter` 快捷键）与 `PK` 按钮 + 已保存模拟组合快速下拉切换；
+    - 重构「标的与组合」：新增支持中文名/代码/ETF 联想、键盘导航与逗号/空格批量粘贴的智能搜索框、一键「从自选勾选」可视化多选抽屉（支持按全部/持仓/★收藏/热门ETF/自选分组过滤及单股一键「单测」）、一键导入本人当前持仓/★收藏以及自定义权重 `均分 / 归一 100%` 与可选「分股独立策略」开关；
+    - 重构「选择策略」：由易拥挤折行的 2 列大卡片墙改为分类筛选（`全部 / 趋势波浪 / 点位/评分 / 经典对照`）+ 紧凑单列策略清单 + 可折叠「当前规则速览」；
+    - 重构右侧主画布为 **4 大主分析分页**（`收益与回撤曲线` | `K 线买卖复盘` | `多方案 PK` | `专业量化报告`），免去多屏纵向滚动；修复冷启动直达 `#/backtest` 会话建立前提前请求 401、移动端 CSS 层叠顺序及 `360px` 窄屏图例顶距细节。
+- **全量回归与四视口明暗双主题实机验收**
+  - `ruff check signaldesk tests` 0 告警、CSS 最小字号审计 **`453` 处全达标（`min=12.0px, bad=0`）**、前端 `tsc -b && vite build` 零错误构建、全量 `pytest` **184 项全部通过**（含测试提速改造后全量回归压至 ~1m25s）；
+  - 浏览器实测覆盖 `1440×810`（亮色）、`1280×720`（深色）、`390×844`（深色）与 `360×640`（深色）四视口，时间区间快选与自定义起止、中文搜索联想、自选勾选器、经典 60/40、多方案 PK、4 大主分析分页及手机单列堆叠全部 `PASS`，Console error = 0、HTTP >= 400 = 0。
+
+## 2026-12-15 阶段 4（`v1.4.0` / `hist-1.0.0`）：长桥历史 K 线额度治理与免代理直连多源历史底座
+
+- **四级分层历史预算与免代理直连多源引擎**
+  - **统一只读多源底座与四级调度（[history_sources.py](../signaldesk/history_sources.py)、[models.py](../signaldesk/models.py)、[service.py](../signaldesk/service.py)、[app.py](../signaldesk/app.py)）**：新增向后兼容的 `Settings.history`（`HistorySettings`）与 `ReadOnlyHistorySource` 协议；实现中国大陆免代理直连前复权适配器 `EastMoneyHistorySource`（`push2his.eastmoney.com`，`fqt=1`，`trust_env=False`，兼容 `BRK.B`/`BF.B` 搜索解析并持久化 `em-secid-map`，A 股手数 `×100`，`0.9s` 节流）与 `TencentHistorySource`（`web.ifzq.gtimg.cn`，`qfq`，带 10 天重叠的 2 年分段拼接且强制近期窗口成功校验，持久化 `tx-secid-map`）；全部公开源日线统一经 `calendar.py` `ts in cal.sessions` 与 `bar_end(open_utc, "day", market) <= now` 严格因果过滤。
+  - **四级分层与两条一致性红线**：实现线程安全的 `HistoryBudgetManager`（`T0` 持仓/收藏/设价必保、`T1` 14 天半衰期查看热度 Top-N + 分组白名单、`T2` 普通自选懒加载、`T3` 跨月冷标的只读冻结；持久化 `history-used:{YYYY-MM}` 实现本月已用标的 0 额外消耗复用与自动拉新软上限）；混合分流将 22 只宏观 ETF、港/A 股日线、回测临时标的（`backtest-live-fwd-v3`）及 `301607` 满额降级导入公开源，`301606` 临时限流立即冷却不切源震荡；按 `(source, symbol)` 串行拉取锁并持久化 `history-providers:live`，严格执行同源增量、切源最小样本数与末日不倒退校验后原子 `replace_bars()`，杜绝跨源混拼。
+  - **前端交互与「历史与额度」设置页（[Settings.tsx](../frontend/src/Settings.tsx)、[App.tsx](../frontend/src/App.tsx)、[types.ts](../frontend/src/types.ts)、[style.css](../frontend/src/style.css)）**：新增实盘可见页 2 秒停留上报（60 秒前端节流）、T2/T3 按需加载与跨月冻结提示条（防切股竞态、即时回写股票状态）、设置页「历史与额度」配置标签（月度额度进度条、T0–T3 与缓存来源统计、一键刷新、分层/分流开关、分组白名单芯片与回测临时缓存清理，移除「融合规则」页重复缓存块），并修复移动端 `.toast` 缺少 `transform: none` 导致的左侧裁切问题。
+- **独立代码审计、全量回归与双视口浏览器验收**
+  - 独立审计子智能体检出并一次性修复全部 18 项问题（含增量 `need_full` 恒真、日历越界 `DateOutOfBounds`、快照分层 $O(N^2)$、`HistoryBudgetManager` 线程安全、切源最小样本安全阀、腾讯近期窗口拒截断、T3 转 T2 保活更新入口等），同时修复全量回归中暴露的 `301606` 回填中止与本月已激活缓存恢复边界；
+  - 新增 [test_history_sources.py](../tests/test_history_sources.py)（9 项单测）；全量门禁全部通过：`ruff check signaldesk tests` 0 告警、CSS 最小字号审计 **`431` 处全达标（`min=12.0px, bad=0`）**、前端 `tsc -b && vite build` 零错误构建、私有运行文件追踪检查通过、全量 `pytest -q` **182 passed**（含 `test_installed_sdk_sends_vault_bearer_without_hmac` 沙箱外复核通过）。
+  - 在隔离演示服务完成 `1440×810`（亮/深色）与 `390×844`（深色）双视口实机浏览器验收：额度进度条、分层统计、一键「刷新」按钮（`GET /api/history/status` 与 `GET /api/cache/backtest` 均 `200`）、白名单分组芯片、保存设置无转圈卡死以及手机端 `.toast` 居中完整展示（`left=10, right=365 <= 390`）全部 `PASS`，全程 **Console errors = 0、Page errors = 0、HTTP >= 400 = 0**。
+
+## 2026-12-14 阶段 3（`v1.3.0` / `bt-1.1.0`）：独立「策略与回测」工作台、AI 复核持仓无关标准化与详情圆角精修
+
+- **独立策略与回测工作台（一期 + 二期核心）**
+  - **因果策略与增强引擎（[backtest.py](../signaldesk/backtest.py)、[wave_trend.py](../signaldesk/wave_trend.py)、[forecast.py](../signaldesk/forecast.py)、[factors.py](../signaldesk/factors.py)、[macro.py](../signaldesk/macro.py)、[service.py](../signaldesk/service.py)、[app.py](../signaldesk/app.py)、[demo.py](../signaldesk/demo.py)）**：扩展演示基准日线至 `1,000` 根；新增 `rolling_wave_trend_signals()`（单遍前向因果 ZigZag 状态机 + `last_confirmed_low` + 滚动 126 日通道）、`rolling_price_levels()`（纯价格因果点位与 126 日滚动筹码）、`rolling_academic_panel()`（前向分段对齐 `SPY` 残差动量等）与 `rolling_macro_regime()`（按发布时刻严格截断）；实现 9 套策略 + 7 项学术/宏观增强层 + 样本内外边际归因 + 多模拟组合管理与同屏 PK 对比（`strategy_portfolios:{mode}` 与 `backtest-live-fwd-v3` 彻底隔离实盘，全部局域网 `403`）；统一收口 `ensure_backtest_frame()` 并对长桥 `301607`/`301606` 返回可读前端提示。
+  - **独立前端页面与交互打磨（[StrategyLab.tsx](../frontend/src/StrategyLab.tsx)、[BacktestChart.tsx](../frontend/src/BacktestChart.tsx)、[SignalReplayChart.tsx](../frontend/src/SignalReplayChart.tsx)、[App.tsx](../frontend/src/App.tsx)、[style.css](../frontend/src/style.css)）**：顶栏新增 `[ 看盘与指标 | 策略与回测 ]` 保活切换（`#/monitor` ↔ `#/backtest`），手机底栏升级为 4-Tab（新增「回测」）；提供 3 步极简选策/选股/复盘、4 张白话成绩单、净值与回撤曲线、单股 K 线 B/S/X 信号复盘、配置变更脏状态提示条与二级折叠专业量化体检报告；修复主题切换瞬间按钮闪白（`html.theme-switching`）并补齐深色模式芯片/按钮高对比度样式。
+- **AI 复核标准化（持仓无关）与「详情」按钮圆润化**
+  - [models.py](../signaldesk/models.py)、[security.py](../signaldesk/security.py)、[agent_bridge.py](../signaldesk/agent_bridge.py)、[codex_bridge.py](../signaldesk/codex_bridge.py)、[StockInspector.tsx](../frontend/src/StockInspector.tsx)：新增 `stance_tag` 与 `key_levels` 字段及 `AnalysisResult.strict_output_schema()`，从 `safe_snapshot()` 移除 `position_weight_percent`/`long_position_assigned`/`long_plan.watch_only/status` 并显式标注 `position_agnostic: true`，输出压缩为立场标签 + `<= 95` 字精炼结论 + 关键价位 + 3 条量化证据；补齐 `:root` 缺失的 `--radius-controls: 8px` 并将 `.verdict-expand-btn` 调整为 `999px` 胶囊圆角。
+- **独立量化因果审计、测试与四视口浏览器实测**
+  - 独立审计子智能体查出并修复全部 6 项严重 + 7 项中等问题（含 `SPY` 前向分段对齐、跨市场休市生存掩码、部分仓位零幽灵换手、无量纲 `cost_drag` 与全样本 Sortino 分母、隔夜/日内再平衡拆分、OOS 一致性门控与手机底栏避让）；
+  - 新增 [test_backtest.py](../tests/test_backtest.py)（17 项测试，含全部 9 套策略与 7 项增强层的破坏性尾部截断/暴涨 10 倍/暴跌 90% 零未来函数不变量门禁）；完成 `1440×810`、`1280×720`、`390×844`、`360×640` 四视口明暗双主题浏览器验收与复测，全部 `PASS`。
+
+## 2026-12-07 阶段 2（`v1.2.0` / `macro-1.2.0`）：跨资产黑天鹅冲击诊断、波动率期限与状态切换、防接飞刀冷静期与组合隐形同源风险
+
+- **后端因果引擎与白名单脱敏升级**
+  - **跨资产共振雷达与 VIX 期限结构（[macro.py](../signaldesk/macro.py)、[demo.py](../signaldesk/demo.py)）**：`MACRO_RULE_VERSION` 升至 `macro-1.2.0`；FRED 序列扩至 15 条，新增 `VXVCLS`（`VIX3M`）并在第 ⑥ 项「波动与美元」接入 `VIX / VIX3M` 期权期限结构（`> 1.0` 倒挂红灯与警报、`>= 0.95` 趋平黄灯）；独立基准分区 `macro-live-fwd-v3` 扩展 `IBIT.US`、`TLT.US`、`GLD.US`、`COPX.US`（严禁混入自选池）；实现 `compute_cross_asset_shock()`（严格按共同交易日交集对齐，计算 1/5/20/60 日联动矩阵、Kritzman 20/60 日主成分吸收率 Absorption Ratio、4 组滚动相关性突变、BTC/AI/黄金专属叙事锚及 4 类黑天鹅冲击指纹定性）。
+  - **波动率跃升、防接飞刀冷静期与组合同源风险（[factors.py](../signaldesk/factors.py)、[forecast.py](../signaldesk/forecast.py)、[service.py](../signaldesk/service.py)）**：`compute_academic_factors()` 新增 `yang_zhang_hv10_pct`、`vol_accel_ratio`（`HV10/HV60`）与 `vol_regime_shift`（`>= 1.6`）；新增 `compute_portfolio_correlation_risk()` 基于 60 日前复权收益率相关性矩阵特征值测算有效独立风险因子数 $N_{\text{eff}}$ 与高相关聚簇配对（零股数/成本隐私输入）；`compute_forecast()` 新增极端波动 `cooling_off` 冷静期护栏（近 3 日单日暴跌 `>= 3.0×前日ATR14` 且未反包、`vol_regime_shift` 叠加 5 日跌 `<= -4%` 或全市场 `liquidity_crunch` 时仅封顶评级 `hold` 并追加护栏说明，绝不篡改客观 `score` 与参考买卖价位），左栏同步透出 `巨震冷静` 行动标签。
+  - **定量触发 + 官方 Agent 归因分工（[security.py](../signaldesk/security.py)、[agent_bridge.py](../signaldesk/agent_bridge.py)）**：`safe_snapshot()` 白名单透传脱敏后的 `vix_term`、`cross_asset`、`vol_accel_ratio` 与 `cooling_off`；`build_analysis_prompt()` 增加引导 Antigravity ACP / Codex exec 聚焦辨析「一次性流动性/情绪错杀 vs 破坏盈利/CapEx/货币信用假设的范式拐点」的归因提示，纯手动触发与零隐私边界不变。
+- **前端界面升级**
+  - [MacroRegimePanel.tsx](../frontend/src/MacroRegimePanel.tsx) 新增第 3 页签「跨资产冲击与共振」（顶栏危机态自动警示、冲击定性双卡、吸收率进度条与 `VIX/VIX3M` 3 格、跨资产联动矩阵可横滑表、4 组相关性突变卡、BTC/AI/黄金三列叙事锚、组合隐形同源风险卡与聚簇标的点击跳转）并完善「口径与学术依据」第三节；[StockInspector.tsx](../frontend/src/StockInspector.tsx) 新增「防接飞刀冷静期生效」警示条（附一键切至「AI 复核」归因按钮）与波动跃升角标；[WatchlistRail.tsx](../frontend/src/WatchlistRail.tsx) 补齐「巨震冷静」标签图例。
+- **自动化门禁与四视口浏览器实测（含实测缺陷即修即验）**
+  - 新增 VIX 期限结构倒挂/趋平、4 类跨资产冲击定性、吸收率、`HV10/HV60` 跃升、组合高同源 vs 独立分散、单日 `3×ATR` / 短波急跌 / 流动性挤兑冷静期（并同步修正单日暴跌 ATR 取暴跌前一日基线的因果细节）及 Agent 脱敏归因专项单测；全量门禁全部通过：`ruff check signaldesk tests` 0 告警、CSS 最小字号审计 **`366` 处全达标（`min=12.0px, bad=0`）**、前端 `tsc -b && vite build` 零错误构建、全量 `pytest -q` **156 passed**。
+  - 在隔离演示目录启动无界面服务，使用浏览器实测 **`1440×810`、`1280×720` 桌面 16:9** 与 **`390×844`、`360×640` 手机竖屏** 四种视口：首轮实测捕获 `.wt-modal-tabs` 在高受限视口下因缺少 `flex-shrink: 0` 出现垂直压缩裁切（`1280×720` 为 `22.30px`、`390×844` 为 `15.38px`），立即为 `.wt-modal-tabs` 补齐 `flex-shrink: 0; overflow-y: hidden;` 及 `.macro-modal-body` `flex: 1 1 auto; min-height: 0;` 后重建复核：`1280×720` 恢复 `49.80px`、`390×844` 恢复 `47.80px`，4 个页签按钮稳定 `38.80px` 无任何裁切，四视口零横向溢出，表格容器横滑顺畅，全程 **Console errors = 0、Page errors = 0、HTTP >= 400 = 0**。
+
+## 2026-12-02 阶段 1（`v1.1.0`）：手机竖屏适配、设置页局域网配对记忆、亏损分层估值、11 大 GICS 板块热力与三市场标签统一
+
+- **后端与安全架构升级**
+  - **局域网热启停与设备记忆（[lan.py](../signaldesk/lan.py)、[app.py](../signaldesk/app.py)、[desktop.py](../signaldesk/desktop.py)）**：新增 `Settings.lan`（默认关闭、向后兼容）与同事件循环二级私有网卡监听控制器 `LanListenerController`（主端口冲突时自动递增探测）；实现 3 分钟用完即焚的 6 位一次性短码（连续输错 5 次触发 `429` 限流）、30 天滑动有效期高熵设备令牌（`HttpOnly; SameSite=Strict` Cookie，SQLite 仅存 SHA-256 哈希，服务重启免重连）、设备改名/单踢/全吊销（WebSocket 同步感知并即时断开），保留 `--lan` CLI 参数兼容与私有 IPv4/只读脱敏硬红线。
+  - **亏损公司（`PE <= 0`）分层估值与差异化风控（[forecast.py](../signaldesk/forecast.py)、[service.py](../signaldesk/service.py)、[security.py](../signaldesk/security.py)）**：新增 `classify_unprofitable_profile()` 区分「未盈利·趋势观察（`growth_observing`）」与「困境亏损警示（`distressed`）」；停用失真负 PE 利差算式，成长观察层切换至低权替代口径（PB / 总市值 / 52W 高点比 / 波动率 / 残差动量），默认全量未盈利公司封顶 `hold` 且永不输出 `strong_buy`；在 `RuleSettings` 新增默认关闭的进阶开关 `allow_unprofitable_growth_buy`（满足大市值、非负净资产、强趋势且尾部可控时最高评至 `buy`）；严重困境（负净资产或弱势）封顶收紧至 `reduce`；`verdict` 与 `safe_snapshot()` 同步透传 `loss_profile`。
+  - **全市场 11 大 GICS 板块热力与宏观风格轮动（[macro.py](../signaldesk/macro.py)、[demo.py](../signaldesk/demo.py)、[security.py](../signaldesk/security.py)）**：扩展独立基准池至 18 只（6 只核心基准 + 11 大 GICS 一级行业 ETF + `SOXX` 半导体前瞻，独立缓存于 `macro-live-fwd-v3` 绝不混入自选）；新增 `compute_sector_rotation()` 计算 `1/5/20/60日` 表现、相对 `SPY` 超额强弱（RS）、站上 `MA50/MA200` 板块广度（`narrow_leadership` 窄幅抱团背离触发第 ⑤ 项黄灯与警报）以及 `XLY/XLP`、`XLK/XLU`、`HYG/IEF` 进攻/防御风格比值，并纳入 `safe_snapshot()` 白名单。
+- **前端界面、移动端适配与本机二维码**
+  - 新增零依赖纯 TypeScript QR Code 编码器（[qr.ts](../frontend/src/qr.ts)）；「设置 → 局域网配对」支持一键热启停、多网卡地址切换、大号短码倒计时、SVG 二维码扫码直连、设备改名与单踢/全吊销；手机配对页支持 `?pair=` 扫码自动回填并记忆设备。
+  - 「市场大势」弹窗新增「板块热力与轮动」页签（支持 `1/5/20/60日` 周期与「全市场 11 大板块 / 我的自选聚合」双视角，7 档热力色阶适配深浅双主题与红绿涨跌反转）；左栏三市场首行统一展示行动状态标签、次行保留市场与非正股类型徽章；右栏估值卡适配未盈利替代维度与风险提示条。
+  - 完整实现平板（`<= 1024px`）与手机竖屏（`<= 768px` / `<= 430px`）响应布局：`viewport-fit=cover` + `100dvh` + 安全区、底部固定 3-Tab 单栏导航（`自选` | `K线` | `研判`）、全宽 Bottom Sheet 弹层、移动端 K 线默认收起右侧筹码柱（可一键展开）并优化 `touch-action: pan-y` 与点选查价。
+- **自动化验证与四视口浏览器实测**
+  - 后端 `ruff check signaldesk tests` 零告警；全量 `pytest -q` **153 项全部通过**（含新增的局域网热启停/跨重启记忆/限流/吊销、亏损分层估值与开关、11 板块广度/窄幅抱团/风格轮动、设置差量保存防阻塞以及私有运行文件追踪检查）；CSS 最小字号审计 `334` 处全部达标（`min=12.0px, bad=0`）；前端 `tsc -b && vite build` 零错误构建通过。
+  - **保存设置防长阻塞修复**：修复 `PUT /api/settings` 原本无条件同步串行重建全池标的且与 WebSocket `snapshot()` 争抢主事件循环导致实盘大自选池下按钮长时间转圈的问题（改为精准差量重建 + 大池后台异步刷新 + `snapshot()` 移入工作线程 + 局域网多网卡并发快速停服 + 前端 `api()` 20s 超时兜底）；实测 95 股场景下切换模式/通知/未盈利开关/融合权重响应均压至 `31–57ms`。
+  - 在隔离演示目录启动无界面服务，使用浏览器实测 **`1440×810`、`1280×720` 桌面 16:9** 与 **`390×844`（9:19.5）、`360×640`（9:16）手机竖屏** 四种比例：零横向溢出、Console errors = 0、Page errors = 0、HTTP >= 400 = 0；实测通过三市场状态标签对齐、12 板块热力矩阵周期/视角切换、局域网热启停与 SVG 二维码配对、融合规则开关、手机 3-Tab 单栏切换、Bottom Sheet 弹层与 K 线默认收起筹码柱，并根据 `360×640` 实测截图顺手精修了极窄屏标的胶囊、点位换行与移动端买卖色带重叠文字后重新完成构建审计。
+
 ## 2026-11-26 精简发布 CI
 
 - 保留 `develop` 推送以及面向 `develop`、`main` 的 PR 检查，取消 `main` 推送时的重复工作流；检查任务和 `main` PR 保护不变。实际合并提交或绕过 PR 的 `main` 推送不再触发该工作流。变更须随发布 PR 合入 `main` 后，才对其后续推送生效。

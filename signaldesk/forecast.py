@@ -82,6 +82,7 @@ def _unavailable_payload(reason: str = "已确认日线窗口或波动率数据�
             "summary": "有效日线或指标窗口尚未完成，暂不出具买卖评级。",
             "factors": [],
             "guardrails": [],
+            "loss_profile": None,
             "disclaimer": DISCLAIMER,
         },
         "risk_budget": {
@@ -99,6 +100,63 @@ def _unavailable_payload(reason: str = "已确认日线窗口或波动率数据�
             "note": "",
         },
     }
+
+
+def _accumulate_volume_profile_buckets(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    volumes: np.ndarray,
+    p_min: float,
+    bin_w: float,
+    edges: np.ndarray,
+    bins_n: int,
+) -> np.ndarray:
+    """向量化 90 日半衰期三角核筹码直方图累加（与逐根日线循环数值等价）。"""
+    n = len(closes)
+    ages = np.arange(n - 1, -1, -1, dtype=float)
+    time_weights = np.power(0.5, ages / 90.0)
+    valid = np.isfinite(volumes) & (volumes > 0)
+    if not np.any(valid):
+        return np.zeros(bins_n, dtype=float)
+
+    w_vol = volumes[valid] * time_weights[valid]
+    lo = lows[valid]
+    hi = highs[valid]
+    cl = closes[valid]
+
+    bucket_vols = np.zeros(bins_n, dtype=float)
+    flat = hi <= lo + 1e-9
+    if np.any(flat):
+        flat_idx = np.clip(((cl[flat] - p_min) / bin_w).astype(int), 0, bins_n - 1)
+        np.add.at(bucket_vols, flat_idx, w_vol[flat])
+
+    span = ~flat
+    if np.any(span):
+        lo_s = lo[span][:, None]
+        hi_s = hi[span][:, None]
+        cl_s = cl[span][:, None]
+        wv_s = w_vol[span][:, None]
+
+        e_lo = edges[:-1][None, :]
+        e_hi = edges[1:][None, :]
+        ov_lo = np.maximum(lo_s, e_lo)
+        ov_hi = np.minimum(hi_s, e_hi)
+        overlap = np.maximum(0.0, ov_hi - ov_lo)
+        mid = 0.5 * (ov_lo + ov_hi)
+        tp = (hi_s + lo_s + 2.0 * cl_s) / 4.0
+        half_lo = np.maximum(tp - lo_s, 1e-6)
+        half_hi = np.maximum(hi_s - tp, 1e-6)
+        density = np.where(
+            mid <= tp,
+            0.25 + 0.75 * np.maximum(0.0, 1.0 - (tp - mid) / half_lo),
+            0.25 + 0.75 * np.maximum(0.0, 1.0 - (mid - tp) / half_hi),
+        )
+        weights = overlap * density
+        w_sum = weights.sum(axis=1, keepdims=True)
+        norm = np.divide(weights, w_sum, out=np.zeros_like(weights), where=w_sum > 0)
+        bucket_vols += (norm * wv_s).sum(axis=0)
+    return bucket_vols
 
 
 def compute_volume_profile(
@@ -140,49 +198,7 @@ def compute_volume_profile(
     centers = 0.5 * (edges[:-1] + edges[1:])
     bin_w = float(edges[1] - edges[0])
 
-    n = len(seg)
-    ages = np.arange(n - 1, -1, -1, dtype=float)
-    time_weights = np.power(0.5, ages / 90.0)
-    bucket_vols = np.zeros(bins_n, dtype=float)
-
-    for i in range(n):
-        vol = volumes[i]
-        if not math.isfinite(vol) or vol <= 0:
-            continue
-        w_vol = float(vol) * float(time_weights[i])
-        lo_i = float(lows[i])
-        hi_i = float(highs[i])
-        cl_i = float(closes[i])
-        if hi_i <= lo_i + 1e-9:
-            b_idx = int(np.clip((cl_i - p_min) / bin_w, 0, bins_n - 1))
-            bucket_vols[b_idx] += w_vol
-            continue
-        first_bin = max(0, int(math.floor((lo_i - p_min) / bin_w)))
-        last_bin = min(bins_n - 1, int(math.floor((hi_i - p_min) / bin_w)))
-        if first_bin == last_bin:
-            bucket_vols[first_bin] += w_vol
-            continue
-        tp = (hi_i + lo_i + 2.0 * cl_i) / 4.0
-        half_lo = max(tp - lo_i, 1e-6)
-        half_hi = max(hi_i - tp, 1e-6)
-        weights = np.zeros(last_bin - first_bin + 1, dtype=float)
-        for j, b_idx in enumerate(range(first_bin, last_bin + 1)):
-            ov_lo = max(lo_i, float(edges[b_idx]))
-            ov_hi = min(hi_i, float(edges[b_idx + 1]))
-            overlap = max(0.0, ov_hi - ov_lo)
-            if overlap <= 0:
-                continue
-            mid = 0.5 * (ov_lo + ov_hi)
-            # 三角密度核：收盘典型价处权重最高，向高低影线末端平滑递减至 0.25 基底
-            if mid <= tp:
-                density = 0.25 + 0.75 * max(0.0, 1.0 - (tp - mid) / half_lo)
-            else:
-                density = 0.25 + 0.75 * max(0.0, 1.0 - (mid - tp) / half_hi)
-            weights[j] = overlap * density
-        w_sum = float(weights.sum())
-        if w_sum > 0:
-            bucket_vols[first_bin : last_bin + 1] += w_vol * (weights / w_sum)
-
+    bucket_vols = _accumulate_volume_profile_buckets(highs, lows, closes, volumes, p_min, bin_w, edges, bins_n)
     total_vol = float(bucket_vols.sum())
     if total_vol <= 0 or not math.isfinite(total_vol):
         return _unavailable_volume_profile("有效筹码累计量为零")
@@ -309,7 +325,7 @@ def compute_volume_profile(
     return {
         "available": True,
         "reason": "",
-        "window_days": n,
+        "window_days": len(seg),
         "poc": poc_price,
         "vah": vah_price,
         "val": val_price,
@@ -432,6 +448,118 @@ def _resolve_key_level(
     return chosen_r, f"{primary[0]} {chosen_r:.2f}", False
 
 
+def classify_unprofitable_profile(
+    summary: dict,
+    valuation: dict | None,
+    factors: dict | None,
+) -> dict | None:
+    """对滚动 PE <= 0 的未盈利上市公司执行严格因果分层评估。
+
+    将未盈利公司区分为两层：
+    - `growth_observing`（未盈利·趋势观察）：大市值或高流动性、净资产为正、日线结构偏强、
+      无彩票脉冲过热且年化波动可控；停用失真负 PE 算式并切换为低权替代估值口径。
+    - `distressed`（困境亏损警示）：弱势趋势、小市值低流动性、负净资产或高尾部风险；
+      维持严格低分与保守风控封顶。
+    """
+    val = valuation or {}
+    if not val.get("fresh"):
+        return None
+    pe = finite(val.get("pe_ttm"))
+    if pe is None or pe > 0:
+        return None
+
+    fac = factors or {}
+    pb = finite(val.get("pb"))
+    market_cap = finite(val.get("market_cap"))
+    if market_cap is None:
+        market_cap = finite(fac.get("market_cap"))
+    avg_dv20 = finite(fac.get("avg_dollar_vol_20d"))
+    h52_ratio = finite(fac.get("high_52w_ratio"))
+    yz_hv60 = finite(fac.get("yang_zhang_hv60_pct"))
+    res_mom = finite(fac.get("residual_mom_z"))
+    trend_dim = finite((summary.get("dimensions") or {}).get("trend"))
+    state = str(summary.get("state") or "neutral")
+    illiquid = bool(fac.get("illiquid_flag"))
+    lottery = bool(fac.get("lottery_overheated"))
+
+    negative_equity = pb is not None and pb <= 0
+    liquid_and_sized = (not illiquid) and (
+        (market_cap is not None and market_cap >= 3_000_000_000.0)
+        or (market_cap is None and avg_dv20 is not None and avg_dv20 >= 50_000_000.0)
+    )
+    strong_structure = (
+        state != "weak"
+        and trend_dim is not None
+        and trend_dim >= 55.0
+        and (res_mom is None or res_mom > 0.0)
+    )
+    tail_controlled = (not lottery) and (yz_hv60 is None or yz_hv60 < 75.0)
+
+    if (not negative_equity) and liquid_and_sized and strong_structure and tail_controlled:
+        alt_score = 50.0
+        alt_parts: list[str] = []
+        if pb is not None and pb > 0:
+            alt_parts.append(f"PB {pb:.1f}x")
+            if pb <= 6.0:
+                alt_score += 4.0
+            elif pb >= 20.0:
+                alt_score -= 6.0
+        if h52_ratio is not None:
+            alt_parts.append(f"52周高点比 {h52_ratio * 100:.0f}%")
+            if 0.72 <= h52_ratio <= 0.94:
+                alt_score += 4.0
+        if yz_hv60 is not None:
+            alt_parts.append(f"波动 {yz_hv60:.1f}%")
+            if yz_hv60 <= 45.0:
+                alt_score += 3.0
+        if market_cap is not None and market_cap >= 10_000_000_000.0:
+            alt_score += 2.0
+        alt_score = round(float(np.clip(alt_score, 40.0, 62.0)), 1)
+        alt_text = " · ".join(alt_parts) if alt_parts else "体量与趋势达标"
+        return {
+            "is_unprofitable": True,
+            "tier": "growth_observing",
+            "label": "未盈利·趋势观察",
+            "short_label": "未盈利·观察",
+            "tone": "warning",
+            "severe": False,
+            "pe_ttm": pe,
+            "pb": pb,
+            "market_cap": market_cap,
+            "high_52w_ratio": h52_ratio,
+            "alt_score": alt_score,
+            "alt_weight": 0.15,
+            "detail": f"盈利为负（PE {pe:.1f}x 失效）· 替代口径（{alt_text}）",
+            "caution": "公司尚未盈利，优先核对营收增速、经营现金流与增发稀释风险",
+        }
+
+    severe = negative_equity or (state == "weak" and trend_dim is not None and trend_dim < 35.0)
+    extra_notes: list[str] = []
+    if negative_equity:
+        extra_notes.append(f"PB {pb:.1f}x 净资产为负")
+    if state == "weak":
+        extra_notes.append("趋势走弱")
+    if illiquid:
+        extra_notes.append("流动性偏弱")
+    extra_suffix = f" · {' / '.join(extra_notes)}" if extra_notes else ""
+    return {
+        "is_unprofitable": True,
+        "tier": "distressed",
+        "label": "困境亏损警示",
+        "short_label": "亏损警示",
+        "tone": "danger",
+        "severe": severe,
+        "pe_ttm": pe,
+        "pb": pb,
+        "market_cap": market_cap,
+        "high_52w_ratio": h52_ratio,
+        "alt_score": 18.0,
+        "alt_weight": 0.30,
+        "detail": f"滚动 PE {pe:.1f}x（盈利为负，估值承压{extra_suffix}）",
+        "caution": "盈利与安全边际承压，优先核对亏损原因、现金跑道与稀释风险",
+    }
+
+
 def compute_forecast(
     frame: pd.DataFrame | None,
     summary: dict,
@@ -442,6 +570,8 @@ def compute_forecast(
     factors: dict | None = None,
     wave_trend: dict | None = None,
     macro: dict | None = None,
+    *,
+    allow_unprofitable_growth_buy: bool = False,
 ) -> dict:
     """Compute causal support/resistance price levels, 5-tier rating, and risk budget."""
     if (instrument or {}).get("asset_type") in {"index", "derivative", "unknown"}:
@@ -757,7 +887,7 @@ def compute_forecast(
     )
     h52_adj = 2.5 if (not is_fund and h52_ratio is not None and h52_ratio >= 0.88) else 0.0
     tech_score = float(np.clip(base_tech_score + res_adj + id_adj + h52_adj, 5.0, 98.0))
-    tech_parts = [f"日线 {base_tech_score:.1f}（{state_label}）"]
+    tech_parts = [f"状态分 {base_tech_score:.1f}（{state_label}）"]
     if res_mom is not None:
         tech_parts.append(f"残差动量 {res_mom:+.2f}")
     if id_label:
@@ -826,6 +956,7 @@ def compute_forecast(
 
     rc_score = max(10.0, rc_score)
 
+    loss_profile: dict | None = None
     if is_fund:
         dd_high = finite(fm.get("drawdown_from_high_pct"))
         pos_52w = finite(fm.get("range_position_pct"))
@@ -882,10 +1013,15 @@ def compute_forecast(
                 {"key": "risk_control", "label": "风险控制", "base_weight": 0.10, "score": rc_score, "detail": rc_detail},
             ]
     else:
+        loss_profile = classify_unprofitable_profile(summary, val, fac)
+        val_label = "估值利率"
+        val_weight = 0.30
         if val_fresh:
-            if pe is not None and pe <= 0:
-                val_score: float | None = 18.0
-                val_detail = f"滚动 PE {pe:.1f}x（盈利为负，估值承压）"
+            if loss_profile is not None:
+                val_score: float | None = float(loss_profile["alt_score"])
+                val_weight = float(loss_profile["alt_weight"])
+                val_label = "未盈利替代" if loss_profile["tier"] == "growth_observing" else "估值利率"
+                val_detail = str(loss_profile["detail"])
             elif gap is not None and pe is not None:
                 eff_gap = 0.5 * gap + 0.5 * (real_gap - 1.5) if real_gap is not None else gap
                 val_score = float(np.clip(58.0 + eff_gap * 10.0 + (4.0 if div >= 2.0 else 0.0), 15.0, 95.0))
@@ -912,7 +1048,7 @@ def compute_forecast(
         )
         raw_factors = [
             {"key": "technical", "label": "技术结构", "base_weight": 0.40, "score": tech_score, "detail": tech_detail},
-            {"key": "valuation", "label": "估值利率", "base_weight": 0.30, "score": val_score, "detail": val_detail},
+            {"key": "valuation", "label": val_label, "base_weight": val_weight, "score": val_score, "detail": val_detail},
             {"key": "risk_reward", "label": "点位赔率", "base_weight": 0.20, "score": rr_score, "detail": rr_detail},
             {"key": "risk_control", "label": "风险控制", "base_weight": 0.10, "score": rc_score, "detail": rc_detail},
         ]
@@ -958,9 +1094,26 @@ def compute_forecast(
         cap_tier("reduce")
         guardrails.append(f"已跌破个人计划失效价 {plan_stop:.2f}，风控护栏将评级上限设为谨慎减持")
 
-    if not is_fund and val_fresh and pe is not None and pe <= 0:
-        cap_tier("hold")
-        guardrails.append(f"滚动市盈率为负（PE {pe:.1f}x），风控护栏暂不给出买入评级")
+    if not is_fund and loss_profile is not None and pe is not None:
+        if loss_profile["tier"] == "growth_observing":
+            if allow_unprofitable_growth_buy:
+                cap_tier("buy")
+                guardrails.append(
+                    f"滚动市盈率为负（PE {pe:.1f}x），已启用大市值强趋势未盈利替代口径（永不给强烈买入），须重点核对营收与现金流"
+                )
+            else:
+                cap_tier("hold")
+                guardrails.append(
+                    f"滚动市盈率为负（PE {pe:.1f}x，体量与趋势尚可并已切换替代口径），风控护栏默认暂不给出买入评级"
+                )
+        elif loss_profile.get("severe"):
+            cap_tier("reduce")
+            guardrails.append(
+                f"滚动市盈率为负（PE {pe:.1f}x）且叠加弱势结构或负净资产，风控护栏将评级上限收紧至谨慎减持"
+            )
+        else:
+            cap_tier("hold")
+            guardrails.append(f"滚动市盈率为负（PE {pe:.1f}x），风控护栏暂不给出买入评级")
 
     trend_dim = finite((summary.get("dimensions") or {}).get("trend"))
     if summary.get("state") == "weak" and trend_dim is not None and trend_dim < 25:
@@ -988,6 +1141,71 @@ def compute_forecast(
     elif is_leveraged:
         cap_tier("buy")
         guardrails.append("属于高倍杠杆交易型基金，存在每日复利波动损耗，仅适合波段跟踪并须严守止损")
+
+    # 极端波动「防接飞刀」冷静期护栏（严格因果：不修改客观 score 与买卖价位，仅封顶评级上限并标注原因）
+    cooling_reasons: list[str] = []
+    max_drop_atr_3d: float | None = None
+    shock_day_unrecovered = False
+    if len(tail) >= 5:
+        closes_tail = tail["close"].to_numpy(dtype=float)
+        highs_tail = tail["high"].to_numpy(dtype=float)
+        atr_col = tail["atr"].to_numpy(dtype=float) if "atr" in tail.columns else None
+        for idx in range(max(1, len(tail) - 3), len(tail)):
+            prev_c = finite(closes_tail[idx - 1])
+            curr_c = finite(closes_tail[idx])
+            # 严格因果：使用暴跌前一日常态 ATR14 作为分母，避免暴跌当日自身真波幅稀释倍数
+            pre_atr = finite(atr_col[idx - 1]) if atr_col is not None else None
+            day_atr = finite(atr_col[idx]) if atr_col is not None else None
+            eff_atr = (
+                pre_atr
+                if (pre_atr is not None and pre_atr > 0)
+                else (day_atr if (day_atr is not None and day_atr > 0) else atr)
+            )
+            if prev_c and curr_c and eff_atr and eff_atr > 0 and curr_c < prev_c:
+                drop_mult = (prev_c - curr_c) / eff_atr
+                if max_drop_atr_3d is None or drop_mult > max_drop_atr_3d:
+                    max_drop_atr_3d = round(drop_mult, 2)
+                if drop_mult >= 3.0:
+                    shock_hi = finite(highs_tail[idx])
+                    if shock_hi is None or close < shock_hi:
+                        shock_day_unrecovered = True
+
+    if shock_day_unrecovered and max_drop_atr_3d is not None:
+        cooling_reasons.append(
+            f"近3日出现单日巨震下跌（{max_drop_atr_3d:.1f}×ATR14 ≥ 3.0×ATR14）且尚未企稳反包，进入防接飞刀冷静期"
+        )
+
+    vol_accel_val = finite(fac.get("vol_accel_ratio"))
+    ret_5d_val = finite(fac.get("ret_5d_pct"))
+    if fac.get("vol_regime_shift") and ret_5d_val is not None and ret_5d_val <= -4.0:
+        cooling_reasons.append(
+            f"短期波动跃升切换（HV10/HV60 {vol_accel_val:.2f}x）叠加近5日下跌 {ret_5d_val:+.1f}%，原有支撑位有效率下降"
+            if vol_accel_val is not None
+            else f"短期波动状态切换叠加近5日下跌 {ret_5d_val:+.1f}%，暂缓低吸提示"
+        )
+
+    stock_cooling_reasons = list(cooling_reasons)
+    macro_shock_code = str(((macro or {}).get("cross_asset") or {}).get("shock", {}).get("code") or "")
+    if macro_shock_code == "liquidity_crunch":
+        cooling_reasons.append("全市场触发「全面流动性挤兑」红灯（股/币/金同跌），防接飞刀冷静期暂不给出买入提示")
+
+    cooling_active = bool(cooling_reasons)
+    stock_shock = bool(stock_cooling_reasons)
+    macro_only = bool(cooling_active and not stock_shock)
+    if cooling_active:
+        cap_tier("hold")
+        for reason in cooling_reasons:
+            guardrails.append(reason)
+    cooling_off = {
+        "active": cooling_active,
+        "stock_shock": stock_shock,
+        "macro_only": macro_only,
+        "reasons": cooling_reasons,
+        "vol_accel_ratio": vol_accel_val,
+        "vol_regime_shift": bool(fac.get("vol_regime_shift")),
+        "max_drop_atr_3d": max_drop_atr_3d,
+        "macro_shock_code": macro_shock_code or None,
+    }
 
     if is_fund:
         fund_ready = bool(fm.get("available") and fm.get("range_position_pct") is not None)
@@ -1071,7 +1289,455 @@ def compute_forecast(
             "summary": rating_summary,
             "factors": rating_factors,
             "guardrails": guardrails,
+            "loss_profile": loss_profile,
+            "cooling_off": cooling_off,
             "disclaimer": ETF_DISCLAIMER if is_fund else DISCLAIMER,
         },
         "risk_budget": risk_budget,
     }
+
+
+def _fast_vp_anchors(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    volumes: np.ndarray,
+    atr: float,
+    num_bins: int = 28,
+) -> tuple[float | None, float | None, float | None, float | None, float | None, float | None, float | None]:
+    """轻量级因果筹码锚点提取，供 `rolling_price_levels` 逐日批算复用。"""
+    if len(closes) < 40:
+        return (None, None, None, None, None, None, None)
+    valid_vol = np.isfinite(volumes) & (volumes > 0)
+    if int(valid_vol.sum()) < 30:
+        return (None, None, None, None, None, None, None)
+    p_min = float(np.nanmin(lows))
+    p_max = float(np.nanmax(highs))
+    close_now = float(closes[-1])
+    if not (math.isfinite(p_min) and math.isfinite(p_max) and math.isfinite(close_now)) or p_max - p_min <= 1e-6:
+        return (None, None, None, None, None, None, None)
+
+    bins_n = max(12, min(int(num_bins), 48))
+    edges = np.linspace(p_min, p_max, bins_n + 1, dtype=float)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    bin_w = float(edges[1] - edges[0])
+    bucket_vols = _accumulate_volume_profile_buckets(highs, lows, closes, volumes, p_min, bin_w, edges, bins_n)
+    total_vol = float(bucket_vols.sum())
+    if total_vol <= 0 or not math.isfinite(total_vol):
+        return (None, None, None, None, None, None, None)
+
+    poc_idx = int(np.argmax(bucket_vols))
+    poc_price = round(float(centers[poc_idx]), 2)
+
+    va_low_idx = poc_idx
+    va_high_idx = poc_idx
+    va_sum = float(bucket_vols[poc_idx])
+    target_va = total_vol * 0.70
+    while va_sum < target_va and (va_low_idx > 0 or va_high_idx < bins_n - 1):
+        left_v = float(bucket_vols[va_low_idx - 1]) if va_low_idx > 0 else -1.0
+        right_v = float(bucket_vols[va_high_idx + 1]) if va_high_idx < bins_n - 1 else -1.0
+        if right_v >= left_v and va_high_idx < bins_n - 1:
+            va_high_idx += 1
+            va_sum += float(bucket_vols[va_high_idx])
+        elif va_low_idx > 0:
+            va_low_idx -= 1
+            va_sum += float(bucket_vols[va_low_idx])
+        else:
+            break
+    val_price = round(float(edges[va_low_idx]), 2)
+    vah_price = round(float(edges[va_high_idx + 1]), 2)
+
+    kernel = np.array([0.2, 0.6, 0.2], dtype=float)
+    padded = np.pad(bucket_vols, (1, 1), mode="edge")
+    smoothed = np.convolve(padded, kernel, mode="valid")
+    mean_v = float(np.mean(smoothed))
+    hvn_indices = [
+        idx
+        for idx in range(bins_n)
+        if (idx == 0 or smoothed[idx] >= smoothed[idx - 1])
+        and (idx == bins_n - 1 or smoothed[idx] >= smoothed[idx + 1])
+        and smoothed[idx] >= mean_v * 1.12
+    ]
+    if poc_idx not in hvn_indices:
+        hvn_indices.append(poc_idx)
+
+    min_sep = max(0.15 * atr, close_now * 0.004) if atr > 0 else close_now * 0.005
+    below_hvns = [idx for idx in hvn_indices if float(centers[idx]) <= close_now - min_sep]
+    above_hvns = [idx for idx in hvn_indices if float(centers[idx]) >= close_now + min_sep]
+
+    support_hvn: float | None = None
+    support_zone_low: float | None = None
+    if below_hvns:
+        best_sup = max(
+            below_hvns,
+            key=lambda idx: float(smoothed[idx])
+            / (1.0 + abs(close_now - float(centers[idx])) / max(p_max - p_min, 1e-6)),
+        )
+        support_hvn = round(float(centers[best_sup]), 2)
+        support_zone_low = round(float(edges[max(0, best_sup)]), 2)
+    elif val_price < close_now:
+        support_zone_low = val_price
+
+    resistance_hvn: float | None = None
+    resistance_zone_high: float | None = None
+    if above_hvns:
+        best_res = max(
+            above_hvns,
+            key=lambda idx: float(smoothed[idx])
+            / (1.0 + abs(float(centers[idx]) - close_now) / max(p_max - p_min, 1e-6)),
+        )
+        resistance_hvn = round(float(centers[best_res]), 2)
+        resistance_zone_high = round(float(edges[min(bins_n, best_res + 1)]), 2)
+    elif vah_price > close_now:
+        resistance_zone_high = vah_price
+
+    return poc_price, val_price, vah_price, support_hvn, support_zone_low, resistance_hvn, resistance_zone_high
+
+
+def rolling_price_levels(
+    frame: pd.DataFrame | None,
+    wave_signals: pd.DataFrame | None = None,
+    *,
+    include_volume_profile: bool = True,
+) -> pd.DataFrame:
+    """纯价格因果点位与 126 日滚动筹码批算引擎（严禁引用任何静态基本面快照或未来数据）。
+
+    每根交易日 `T` 仅使用截至 `T` 的前复权 OHLCV、技术指标、因果波浪锚点与 `[T-125, T]`
+    筹码分布，严格保证 `0 < stop_loss < buy_low < buy_high <= close < sell_low < sell_high`。
+    回测消费方在 `T` 日判断是否落入买区或触发止盈/止损时，必须对本表显式执行 `shift(1)`。
+    """
+    cols = [
+        "levels_available",
+        "buy_low",
+        "buy_high",
+        "ideal_buy",
+        "sell_low",
+        "sell_high",
+        "stop_loss",
+        "defense_level",
+        "breakout_level",
+        "trailing_stop",
+        "peak_60d",
+        "buy_discount_pct",
+        "upside_pct",
+        "downside_pct",
+        "risk_reward_ratio",
+        "entry_risk_reward_ratio",
+    ]
+    if frame is None or frame.empty:
+        return pd.DataFrame(columns=cols)
+
+    n_total = len(frame)
+    levels_available = np.zeros(n_total, dtype=bool)
+    buy_low_arr = np.full(n_total, np.nan, dtype=float)
+    buy_high_arr = np.full(n_total, np.nan, dtype=float)
+    ideal_buy_arr = np.full(n_total, np.nan, dtype=float)
+    sell_low_arr = np.full(n_total, np.nan, dtype=float)
+    sell_high_arr = np.full(n_total, np.nan, dtype=float)
+    stop_loss_arr = np.full(n_total, np.nan, dtype=float)
+    defense_arr = np.full(n_total, np.nan, dtype=float)
+    breakout_arr = np.full(n_total, np.nan, dtype=float)
+    trailing_arr = np.full(n_total, np.nan, dtype=float)
+    peak60_arr = np.full(n_total, np.nan, dtype=float)
+    buy_disc_arr = np.full(n_total, np.nan, dtype=float)
+    upside_arr = np.full(n_total, np.nan, dtype=float)
+    downside_arr = np.full(n_total, np.nan, dtype=float)
+    rr_arr = np.full(n_total, np.nan, dtype=float)
+    entry_rr_arr = np.full(n_total, np.nan, dtype=float)
+
+    is_regular = (
+        (frame["session"] == "regular").to_numpy(dtype=bool)
+        if "session" in frame.columns
+        else np.ones(n_total, dtype=bool)
+    )
+    highs_all = pd.to_numeric(frame["high"], errors="coerce").to_numpy(dtype=float)
+    lows_all = pd.to_numeric(frame["low"], errors="coerce").to_numpy(dtype=float)
+    closes_all = pd.to_numeric(frame["close"], errors="coerce").to_numpy(dtype=float)
+    vols_all = (
+        pd.to_numeric(frame["volume"], errors="coerce").to_numpy(dtype=float)
+        if "volume" in frame.columns
+        else np.full(n_total, np.nan, dtype=float)
+    )
+    valid = (
+        is_regular
+        & np.isfinite(highs_all)
+        & np.isfinite(lows_all)
+        & np.isfinite(closes_all)
+        & (highs_all > 0)
+        & (lows_all > 0)
+        & (closes_all > 0)
+        & (highs_all >= lows_all)
+    )
+    if "open" in frame.columns:
+        opens_all = pd.to_numeric(frame["open"], errors="coerce").to_numpy(dtype=float)
+        valid = valid & np.isfinite(opens_all) & (opens_all > 0)
+
+    def _col(name: str) -> np.ndarray:
+        if name in frame.columns:
+            return pd.to_numeric(frame[name], errors="coerce").to_numpy(dtype=float)
+        return np.full(n_total, np.nan, dtype=float)
+
+    atrs_all = _col("atr")
+    ma20_all = _col("ma20")
+    ma50_all = _col("ma50")
+    ma200_all = _col("ma200")
+    bb_lo_all = _col("bb_lower")
+    bb_hi_all = _col("bb_upper")
+    rsi_all = _col("rsi")
+
+    wt_dir_all: np.ndarray | None = None
+    wt_bo_all: np.ndarray | None = None
+    wt_inv_all: np.ndarray | None = None
+    if wave_signals is not None and len(wave_signals) == n_total:
+        wt_dir_all = wave_signals["trend_direction"].to_numpy(dtype=object)
+        wt_bo_all = pd.to_numeric(wave_signals["breakout_level"], errors="coerce").to_numpy(dtype=float)
+        wt_inv_all = pd.to_numeric(wave_signals["invalidation_level"], errors="coerce").to_numpy(dtype=float)
+
+    idx = 0
+    while idx < n_total:
+        if not valid[idx]:
+            idx += 1
+            continue
+        seg_start = idx
+        while idx < n_total and valid[idx]:
+            idx += 1
+        seg_end = idx
+        seg_len = seg_end - seg_start
+        if seg_len < 60:
+            continue
+
+        seg_h = highs_all[seg_start:seg_end]
+        seg_l = lows_all[seg_start:seg_end]
+        seg_c = closes_all[seg_start:seg_end]
+        seg_v = vols_all[seg_start:seg_end]
+
+        # 单向滚动极值严格仅看过去 [k-19..k] 与 [k-59..k]
+        low20_s = pd.Series(seg_l).rolling(20, min_periods=20).min().to_numpy(dtype=float)
+        high20_s = pd.Series(seg_h).rolling(20, min_periods=20).max().to_numpy(dtype=float)
+        low60_s = pd.Series(seg_l).rolling(60, min_periods=60).min().to_numpy(dtype=float)
+        high60_s = pd.Series(seg_h).rolling(60, min_periods=60).max().to_numpy(dtype=float)
+
+        for k in range(59, seg_len):
+            pos = seg_start + k
+            close = float(seg_c[k])
+            atr = finite(atrs_all[pos])
+            if close < 0.05 or atr is None or atr <= 0:
+                continue
+
+            low_20 = float(low20_s[k])
+            high_20 = float(high20_s[k])
+            low_60 = float(low60_s[k])
+            high_60 = float(high60_s[k])
+            if not (
+                math.isfinite(low_20)
+                and math.isfinite(high_20)
+                and math.isfinite(low_60)
+                and math.isfinite(high_60)
+            ):
+                continue
+
+            ma20 = finite(ma20_all[pos])
+            ma50 = finite(ma50_all[pos])
+            ma200 = finite(ma200_all[pos])
+            bb_lower = finite(bb_lo_all[pos])
+            bb_upper = finite(bb_hi_all[pos])
+            rsi = finite(rsi_all[pos])
+
+            wt_dir = str(wt_dir_all[pos]) if wt_dir_all is not None else ""
+            wt_breakout = finite(wt_bo_all[pos]) if wt_bo_all is not None else None
+            wt_inval = finite(wt_inv_all[pos]) if wt_inv_all is not None else None
+
+            if include_volume_profile:
+                vp_start = max(0, k + 1 - 126)
+                vp_poc, vp_val, vp_vah, vp_sup_hvn, vp_sup_low, vp_res_hvn, vp_res_high = _fast_vp_anchors(
+                    seg_h[vp_start : k + 1],
+                    seg_l[vp_start : k + 1],
+                    seg_c[vp_start : k + 1],
+                    seg_v[vp_start : k + 1],
+                    atr,
+                )
+            else:
+                vp_poc = vp_val = vp_vah = vp_sup_hvn = vp_sup_low = vp_res_hvn = vp_res_high = None
+
+            pivot = (high_20 + low_20 + close) / 3.0
+            s1 = 2.0 * pivot - high_20
+            r1 = 2.0 * pivot - low_20
+
+            bh_candidates = [
+                (name, val, aff)
+                for name, val, aff in [
+                    ("主筹码峰 POC", vp_poc if vp_poc is not None and vp_poc <= close else None, 0.72),
+                    ("下方筹码峰", vp_sup_hvn, 0.74),
+                    ("筹码价值区下沿 VAL", vp_val if vp_val is not None and vp_val <= close else None, 0.76),
+                    ("波浪前低", wt_inval if wt_dir != "downtrend" else None, 0.80),
+                    ("MA20 均线", ma20, 0.92),
+                    ("MA50 均线", ma50, 0.88),
+                    ("MA200 年线", ma200, 0.88),
+                    ("枢轴支撑 S1", s1, 1.0),
+                    ("20日低点", low_20, 0.95),
+                ]
+                if val is not None
+            ]
+            bh_fallback = max(0.03, close - (0.45 * atr if rsi is not None and rsi <= 35 else 0.75 * atr))
+            bh_raw, _ = _pick_anchor(
+                bh_candidates, max(0.03, close - 1.6 * atr), close, close - 0.55 * atr, bh_fallback
+            )
+            bh_raw = min(close, max(0.03, bh_raw))
+
+            bl_candidates = [
+                (name, val, aff)
+                for name, val, aff in [
+                    ("筹码价值区下沿 VAL", vp_val if vp_val is not None and vp_val < bh_raw else None, 0.72),
+                    ("下方筹码支撑下沿", vp_sup_low if vp_sup_low is not None and vp_sup_low < bh_raw else None, 0.74),
+                    ("下方筹码峰", vp_sup_hvn if vp_sup_hvn is not None and vp_sup_hvn < bh_raw else None, 0.76),
+                    ("波浪前低", wt_inval if wt_dir != "downtrend" else None, 0.78),
+                    ("MA50 支撑", ma50, 0.88),
+                    ("MA200 支撑", ma200, 0.86),
+                    ("布林下轨", bb_lower, 0.96),
+                    ("20日低点", low_20, 0.94),
+                    ("60日低点", low_60, 0.95),
+                    ("枢轴支撑 S1", s1, 1.0),
+                ]
+                if val is not None
+            ]
+            bl_low_bound = max(0.02, min(bh_raw - 0.02, close - 3.2 * atr))
+            bl_high_bound = max(bl_low_bound, bh_raw - 0.45 * atr)
+            bl_fallback = max(0.02, min(bl_high_bound, bh_raw - 1.1 * atr))
+            bl_raw, _ = _pick_anchor(bl_candidates, bl_low_bound, bl_high_bound, bh_raw - 1.1 * atr, bl_fallback)
+
+            stop_struct_refs = [x for x in (low_20, vp_sup_low, vp_val) if x is not None and x < close]
+            stop_ref_low = min(stop_struct_refs) if stop_struct_refs else low_20
+            stop_candidate = min(bl_raw - 0.75 * atr, stop_ref_low - 0.35 * atr)
+            stop_floor = max(0.01, min(bl_raw - 0.02, bl_raw - 2.2 * atr))
+            stop_ceil = max(stop_floor, min(bl_raw - 0.01, bl_raw - 0.5 * atr))
+            stop_raw = min(stop_ceil, max(stop_floor, stop_candidate))
+
+            sl_candidates = [
+                (name, val, aff)
+                for name, val, aff in [
+                    ("上方筹码峰", vp_res_hvn, 0.74),
+                    ("筹码价值区上沿 VAH", vp_vah if vp_vah is not None and vp_vah > close else None, 0.74),
+                    ("波浪前高", wt_breakout, 0.76),
+                    ("20日高点压力", high_20, 0.88),
+                    ("布林上轨", bb_upper, 0.94),
+                    ("枢轴阻力 R1", r1, 1.0),
+                    ("MA20 压力", ma20, 0.95),
+                    ("MA50 压力", ma50, 0.92),
+                    ("MA200 压力", ma200, 0.90),
+                ]
+                if val is not None
+            ]
+            sl_raw, _ = _pick_anchor(
+                sl_candidates, close + 0.85 * atr, close + 3.2 * atr, close + 1.8 * atr, close + 1.8 * atr
+            )
+
+            sh_candidates = [
+                (name, val, aff)
+                for name, val, aff in [
+                    ("筹码压力上沿", vp_res_high if vp_res_high is not None and vp_res_high > sl_raw else None, 0.74),
+                    ("筹码价值区上沿 VAH", vp_vah if vp_vah is not None and vp_vah > sl_raw else None, 0.76),
+                    ("60日高点阻力", high_60, 0.85),
+                    ("空头反转前高", wt_inval if wt_dir == "downtrend" else None, 0.80),
+                    ("布林上轨", bb_upper, 0.96),
+                    ("枢轴阻力 R1", r1, 1.0),
+                    ("MA200 压力", ma200, 0.92),
+                ]
+                if val is not None
+            ]
+            sh_raw, _ = _pick_anchor(
+                sh_candidates, sl_raw + 0.8 * atr, close + 5.8 * atr, sl_raw + 1.6 * atr, sl_raw + 1.6 * atr
+            )
+
+            close_floor = math.floor(close * 100.0 + 1e-9) / 100.0
+            buy_high = min(close_floor, max(0.03, round(bh_raw, 2)))
+            buy_low = min(round(buy_high - 0.01, 2), max(0.02, round(bl_raw, 2)))
+            if buy_low >= buy_high:
+                buy_low = round(max(0.02, buy_high - 0.01), 2)
+            stop_loss = min(round(buy_low - 0.01, 2), max(0.01, round(stop_raw, 2)))
+            if stop_loss >= buy_low:
+                stop_loss = round(max(0.01, buy_low - 0.01), 2)
+
+            sell_low = max(round(close_floor + 0.01, 2), round(sl_raw, 2))
+            if sell_low <= close:
+                sell_low = round(sell_low + 0.01, 2)
+            sell_high = max(round(sell_low + 0.01, 2), round(sh_raw, 2))
+            ideal_buy = round((buy_low + buy_high) / 2.0, 2)
+
+            peak_60d = round(high_60, 2)
+            trailing_stop = round(max(0.01, peak_60d - 2.5 * atr), 2)
+
+            def _in_band(val: float | None, lo_mult: float, hi_mult: float, above: bool) -> float | None:
+                if val is None or not math.isfinite(val) or val <= 0:
+                    return None
+                dist = (val - close) if above else (close - val)
+                return val if lo_mult * atr <= dist <= hi_mult * atr else None
+
+            def_cands = [
+                (label, val, prio)
+                for label, val, prio in [
+                    ("筹码价值区下沿 VAL", _in_band(vp_val, 0.45, 4.5, False), 1.35),
+                    ("下方筹码支撑下沿", _in_band(vp_sup_low, 0.45, 4.5, False), 1.25),
+                    ("波浪前低", _in_band(wt_inval if wt_dir != "downtrend" else None, 0.45, 4.8, False), 1.35),
+                    ("60日移动保护", _in_band(trailing_stop, 0.45, 4.2, False), 1.05),
+                    ("20日箱体下沿", _in_band(low_20, 0.45, 4.2, False), 0.95),
+                    ("MA200 年线", _in_band(ma200, 0.5, 4.0, False), 0.90),
+                ]
+                if val is not None
+            ]
+            defense_lvl, _, _ = _resolve_key_level(
+                def_cands, close=close, atr=atr, direction="defense", fallback_val=stop_loss, fallback_label="ATR 防守止损"
+            )
+            bo_cands = [
+                (label, val, prio)
+                for label, val, prio in [
+                    ("波浪前高", _in_band(wt_breakout, 0.35, 5.2, True), 1.35),
+                    ("空头反转前高", _in_band(wt_inval if wt_dir == "downtrend" else None, 0.35, 5.5, True), 1.35),
+                    ("筹码价值区上沿 VAH", _in_band(vp_vah, 0.35, 5.0, True), 1.35),
+                    ("上方筹码压力上沿", _in_band(vp_res_high, 0.35, 5.2, True), 1.25),
+                    ("20日箱体上沿", _in_band(high_20, 0.35, 4.8, True), 1.05),
+                    ("60日高点阻力", _in_band(high_60, 0.5, 5.5, True), 1.0),
+                ]
+                if val is not None
+            ]
+            breakout_lvl, _, _ = _resolve_key_level(
+                bo_cands, close=close, atr=atr, direction="breakout", fallback_val=sell_low, fallback_label="第一阻力参考"
+            )
+
+            levels_available[pos] = True
+            buy_low_arr[pos] = buy_low
+            buy_high_arr[pos] = buy_high
+            ideal_buy_arr[pos] = ideal_buy
+            sell_low_arr[pos] = sell_low
+            sell_high_arr[pos] = sell_high
+            stop_loss_arr[pos] = stop_loss
+            defense_arr[pos] = defense_lvl
+            breakout_arr[pos] = breakout_lvl
+            trailing_arr[pos] = trailing_stop
+            peak60_arr[pos] = peak_60d
+            buy_disc_arr[pos] = round((buy_high / close - 1.0) * 100.0, 2)
+            upside_arr[pos] = round((sell_low / close - 1.0) * 100.0, 2)
+            downside_arr[pos] = round((stop_loss / close - 1.0) * 100.0, 2)
+            rr_arr[pos] = round((sell_low - close) / max(close - stop_loss, 1e-6), 2)
+            entry_rr_arr[pos] = round((sell_low - buy_high) / max(buy_high - stop_loss, 1e-6), 2)
+
+    return pd.DataFrame(
+        {
+            "levels_available": levels_available,
+            "buy_low": buy_low_arr,
+            "buy_high": buy_high_arr,
+            "ideal_buy": ideal_buy_arr,
+            "sell_low": sell_low_arr,
+            "sell_high": sell_high_arr,
+            "stop_loss": stop_loss_arr,
+            "defense_level": defense_arr,
+            "breakout_level": breakout_arr,
+            "trailing_stop": trailing_arr,
+            "peak_60d": peak60_arr,
+            "buy_discount_pct": buy_disc_arr,
+            "upside_pct": upside_arr,
+            "downside_pct": downside_arr,
+            "risk_reward_ratio": rr_arr,
+            "entry_risk_reward_ratio": entry_rr_arr,
+        },
+        index=frame.index,
+    )

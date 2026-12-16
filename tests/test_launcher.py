@@ -57,13 +57,30 @@ def test_headless_stop_shuts_down_server_and_releases_port(tmp_path, monkeypatch
         [sys.executable, "-m", "signaldesk.desktop", "--headless", "--port", str(port)], cwd=project,
     )
     try:
+        import os
+
         launcher.wait_for_desktop(tmp_path, port, True, child=process)
         assert launcher.already_running(port)
+        recorded_pid = launcher.active_instance_pid(tmp_path)
+        assert isinstance(recorded_pid, int) and recorded_pid > 0 and recorded_pid != os.getpid()
         launcher.stop_desktop(tmp_path)
         assert process.wait(timeout=15) == 0
         assert launcher.active_instance(tmp_path) is None
         assert not launcher.already_running(port)
+        assert list(tmp_path.glob("desktop-*.stop")) == []
     finally:
         if process.poll() is None:
             process.kill()
             process.wait()
+
+
+def test_lock_records_pid_and_parses_legacy_lock_format(tmp_path):
+    """验证新版 instance.lock 记录 PID 且兼容旧版无 PID 格式。"""
+    import os
+
+    with launcher.claim_instance(tmp_path, 9123) as (owner, mark_ready):
+        assert launcher.active_instance(tmp_path) == owner
+        assert launcher.active_instance_pid(tmp_path) == os.getpid()
+        mark_ready()
+        assert launcher.active_instance(tmp_path) == launcher.Instance(owner.generation, 9123, True)
+        assert launcher.active_instance_pid(tmp_path) == os.getpid()

@@ -161,19 +161,41 @@ def test_treasury_3m_probit_and_real_yield_gap():
     assert legacy_curve["spread_10y_3m_bp"] is None
 
 
+_MACRO_BENCH_CACHE: dict[str, tuple[dict[str, list[dict]], dict[str, pd.DataFrame]]] = {}
+
+
+def _base_macro_benchmarks(now: datetime) -> tuple[dict[str, list[dict]], dict[str, pd.DataFrame]]:
+    """按日期缓存 22 只宏观基准的尾部 300 根日线与富化帧（覆盖 MA200 与 60 日相关性），避免多场景重复富化。"""
+    key = now.isoformat()
+    cached = _MACRO_BENCH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    rules = Settings().rules
+    bars_map: dict[str, list[dict]] = {}
+    frames_map: dict[str, pd.DataFrame] = {}
+    for sym in MACRO_BENCHMARK_SYMBOLS:
+        bars = make_benchmark_bars(sym, now)[-300:]
+        bars_map[sym] = bars
+        frames_map[sym] = enrich(bars, "day", now, rules)
+    _MACRO_BENCH_CACHE[key] = (bars_map, frames_map)
+    return bars_map, frames_map
+
+
 def _make_trend_frames(now: datetime, uptrend: bool) -> dict[str, pd.DataFrame]:
     rules = Settings().rules
-    frames = {}
-    for sym in MACRO_BENCHMARK_SYMBOLS:
-        bars = make_benchmark_bars(sym, now)
-        if not uptrend and sym in {"SPY.US", "QQQ.US"}:
-            # 末端下跌跌破 MA200
-            for idx in range(max(0, len(bars) - 65), len(bars)):
-                factor = 1.0 - 0.0042 * (idx - (len(bars) - 65))
-                bars[idx]["close"] = round(bars[idx]["close"] * factor, 3)
-                bars[idx]["open"] = bars[idx]["close"]
-                bars[idx]["high"] = bars[idx]["close"] * 1.005
-                bars[idx]["low"] = bars[idx]["close"] * 0.995
+    base_bars, base_frames = _base_macro_benchmarks(now)
+    if uptrend:
+        return dict(base_frames)
+    frames = dict(base_frames)
+    for sym in ("SPY.US", "QQQ.US"):
+        bars = [dict(b) for b in base_bars[sym]]
+        # 末端下跌跌破 MA200
+        for idx in range(max(0, len(bars) - 65), len(bars)):
+            factor = 1.0 - 0.0042 * (idx - (len(bars) - 65))
+            bars[idx]["close"] = round(bars[idx]["close"] * factor, 3)
+            bars[idx]["open"] = bars[idx]["close"]
+            bars[idx]["high"] = bars[idx]["close"] * 1.005
+            bars[idx]["low"] = bars[idx]["close"] * 0.995
         frames[sym] = enrich(bars, "day", now, rules)
     return frames
 
@@ -243,16 +265,17 @@ def test_api_macro_bootstrap_privacy_and_no_rating_interference(tmp_path):
         assert res_macro.status_code == 200
         assert res_macro.json()["rule_version"] == macro["rule_version"]
 
-        # 脱敏预览透传 macro_regime 且不泄露持仓金额/股数/成本
-        prev = client.get("/api/analysis/preview/NVDA.US")
-        assert prev.status_code == 200
-        snap = prev.json()
-        assert snap["macro_regime"]["available"] is True
-        assert len(snap["macro_regime"]["pillars"]) == 6
-        assert snap["research"]["real_ten_year"] is not None
-        assert snap["research"]["real_yield_gap_pp"] is not None
+        # 本机 Agent 脱敏会话可读取完整宏观与个股指标，且绝不泄露持仓金额/股数/成本
+        agent_client = TestClient(app)
+        assert agent_client.get("/api/agent/bootstrap").status_code == 200
+        agent_dash = agent_client.get("/api/dashboard").json()
+        assert agent_dash["macro"]["available"] is True
+        assert len(agent_dash["macro"]["pillars"]) == 6
+        nvda_agent = next(s for s in agent_dash["stocks"] if s["symbol"] == "NVDA.US")
+        assert nvda_agent["research"]["real_ten_year"] is not None
+        assert nvda_agent["research"]["real_yield_gap_pp"] is not None
         for private_key in ("cost_price", "broker_quantity", "long_quantity", "net_assets"):
-            assert private_key not in snap
+            assert private_key not in nvda_agent
 
         # 验证第一阶段市场大势变更不影响个股评级
         monitor = app.state.monitor
@@ -265,3 +288,188 @@ def test_api_macro_bootstrap_privacy_and_no_rating_interference(tmp_path):
         monitor.macro_cache = None
         rating_after = monitor.stock(nvda_alloc)["forecast"]["rating"]["score"]
         assert rating_after == rating_before
+
+
+def test_sector_heatmap_breadth_narrow_leadership_and_style_rotation(tmp_path):
+    from signaldesk.macro import MACRO_SECTOR_ETFS
+
+    now = datetime(2026, 11, 23, 12, 0, tzinfo=NY)
+    easy_fred = demo_fred_bundle(now)
+    curve = curve_summary({"2026-11-20": (3.8, 4.2, 3.9)})
+    rules = Settings().rules
+
+    def _custom_frames(drop_symbols: set[str], boost_symbols: set[str] | None = None) -> dict[str, pd.DataFrame]:
+        boost_symbols = boost_symbols or set()
+        base_bars, base_frames = _base_macro_benchmarks(now)
+        out = dict(base_frames)
+        for sym in drop_symbols | boost_symbols:
+            if sym not in base_bars:
+                continue
+            bars = [dict(b) for b in base_bars[sym]]
+            tail_n = min(35, len(bars))
+            start = len(bars) - tail_n
+            if sym in drop_symbols:
+                for idx in range(start, len(bars)):
+                    factor = 1.0 - 0.0065 * (idx - start + 1)
+                    bars[idx]["close"] = round(bars[idx]["close"] * factor, 3)
+                    bars[idx]["open"] = bars[idx]["close"]
+                    bars[idx]["high"] = bars[idx]["close"] * 1.004
+                    bars[idx]["low"] = bars[idx]["close"] * 0.996
+            elif sym in boost_symbols:
+                for idx in range(start, len(bars)):
+                    factor = 1.0 + 0.0065 * (idx - start + 1)
+                    bars[idx]["close"] = round(bars[idx]["close"] * factor, 3)
+                    bars[idx]["open"] = bars[idx]["close"]
+                    bars[idx]["high"] = bars[idx]["close"] * 1.004
+                    bars[idx]["low"] = bars[idx]["close"] * 0.996
+            out[sym] = enrich(bars, "day", now, rules)
+        return out
+
+    # 1) 正常全市场 11 大 GICS 板块 + SOXX 前瞻完整输出
+    base_frames = _make_trend_frames(now, uptrend=True)
+    r_base = compute_macro_regime(easy_fred, curve, base_frames, now, demo=True)
+    sec = r_base["sectors"]
+    assert sec["available"] is True
+    assert sec["breadth"]["total_core_count"] == 11
+    assert len(sec["items"]) == len(MACRO_SECTOR_ETFS) == 12
+    assert any(item["symbol"] == "SOXX.US" and item["core"] is False for item in sec["items"])
+
+    # 2) 窄幅抱团背离：SPY/QQQ 多头但 9 个板块跌破 MA50，触发第 ⑤ 项黄灯与警报
+    drop_nine = {"XLY.US", "XLF.US", "XLI.US", "XLE.US", "XLB.US", "XLRE.US", "XLV.US", "XLP.US", "XLU.US"}
+    narrow_frames = _custom_frames(drop_nine, boost_symbols={"SPY.US", "QQQ.US", "XLK.US", "XLC.US"})
+    r_narrow = compute_macro_regime(easy_fred, curve, narrow_frames, now, demo=True)
+    assert r_narrow["sectors"]["breadth"]["narrow_leadership"] is True
+    trend_pillar = next(p for p in r_narrow["pillars"] if p["key"] == "trend_breadth")
+    assert trend_pillar["light"] == "yellow"
+    assert any("窄幅抱团" in a for a in r_narrow["alerts"])
+
+    # 3) 进攻 vs 防御风格轮动定性：XLY/XLK/HYG 跑赢 XLP/XLU/IEF -> risk_on；反之 -> risk_off
+    risk_on_frames = _custom_frames({"XLP.US", "XLU.US", "IEF.US"}, boost_symbols={"XLY.US", "XLK.US", "HYG.US"})
+    r_on = compute_macro_regime(easy_fred, curve, risk_on_frames, now, demo=True)
+    assert r_on["sectors"]["style"]["code"] == "risk_on"
+
+    risk_off_frames = _custom_frames({"XLY.US", "XLK.US", "HYG.US"}, boost_symbols={"XLP.US", "XLU.US", "IEF.US"})
+    r_off = compute_macro_regime(easy_fred, curve, risk_off_frames, now, demo=True)
+    assert r_off["sectors"]["style"]["code"] == "risk_off"
+
+    # 4) 验证板块 ETF 绝不混入用户自选池，且脱敏快照透传 sectors 摘要
+    app = create_app(tmp_path, background=False)
+    with TestClient(app) as client:
+        boot = client.get("/api/bootstrap").json()
+        user_syms = {s["symbol"] for s in boot["stocks"]}
+        for etf_sym in ("XLK.US", "XLP.US", "XLU.US", "SOXX.US"):
+            assert etf_sym not in user_syms
+        assert boot["macro"]["sectors"]["available"] is True
+        agent_client = TestClient(app)
+        assert agent_client.get("/api/agent/bootstrap").status_code == 200
+        agent_macro = agent_client.get("/api/macro").json()
+        assert agent_macro["sectors"]["available"] is True
+        assert "breadth" in agent_macro["sectors"]
+        assert "style" in agent_macro["sectors"]
+
+
+def test_vix_term_structure_inversion_and_cross_asset_shock_regimes(tmp_path):
+    from signaldesk.macro import MACRO_RULE_VERSION, compute_cross_asset_shock
+
+    assert MACRO_RULE_VERSION == "macro-1.2.0"
+    now = datetime(2026, 11, 23, 12, 0, tzinfo=NY)
+    easy_fred = demo_fred_bundle(now)
+    curve = curve_summary({"2026-11-20": (3.8, 4.2, 3.9)})
+    rules = Settings().rules
+
+    def _override_tail_returns(
+        overrides: dict[str, tuple[float, float]],
+    ) -> dict[str, pd.DataFrame]:
+        """按 (近20日日均收益率, 近5日日均收益率) 构造确定性跨资产基准。"""
+        base_bars, base_frames = _base_macro_benchmarks(now)
+        out = dict(base_frames)
+        for sym, (r20, r5) in overrides.items():
+            if sym not in base_bars:
+                continue
+            bars = [dict(b) for b in base_bars[sym]]
+            n = len(bars)
+            px = float(bars[n - 21]["close"])
+            for idx in range(n - 20, n):
+                daily_r = r5 if idx >= n - 5 else r20
+                px = round(max(1.0, px * (1.0 + daily_r)), 3)
+                bars[idx]["open"] = round(px * 0.999, 3)
+                bars[idx]["close"] = px
+                bars[idx]["high"] = round(px * 1.005, 3)
+                bars[idx]["low"] = round(px * 0.995, 3)
+            out[sym] = enrich(bars, "day", now, rules)
+        return out
+
+    # 1) VIX / VIX3M 期限结构倒挂 (>1.0 红灯 + 警报) 与趋平 (0.97 黄灯)
+    base_frames = _make_trend_frames(now, uptrend=True)
+    inv_series = {k: [row[:] for row in v] for k, v in easy_fred["series"].items()}
+    inv_series["VIXCLS"][-1][1] = 21.5
+    inv_series["VXVCLS"][-1][1] = 19.2
+    r_inv = compute_macro_regime({**easy_fred, "series": inv_series}, curve, base_frames, now, demo=True)
+    assert r_inv["vix_term"]["inverted"] is True
+    assert r_inv["vix_term"]["state"] == "inverted"
+    assert r_inv["vix_term"]["ratio"] > 1.0
+    vol_pillar = next(p for p in r_inv["pillars"] if p["key"] == "volatility_fx")
+    assert vol_pillar["light"] == "red"
+    assert any("期限结构倒挂" in a and "VIX/VIX3M" in a for a in r_inv["alerts"])
+
+    flat_series = {k: [row[:] for row in v] for k, v in easy_fred["series"].items()}
+    flat_series["VIXCLS"][-1][1] = 17.5
+    flat_series["VXVCLS"][-1][1] = 18.0
+    r_flat = compute_macro_regime({**easy_fred, "series": flat_series}, curve, base_frames, now, demo=True)
+    assert r_flat["vix_term"]["inverted"] is False
+    assert r_flat["vix_term"]["state"] == "flat"
+    vol_flat = next(p for p in r_flat["pillars"] if p["key"] == "volatility_fx")
+    assert vol_flat["light"] == "yellow"
+
+    # 2) 四种跨资产黑天鹅冲击场景定性
+    # 2a. 全面流动性挤兑：股/币/金 5 日同跌
+    crunch_frames = _override_tail_returns(
+        {"SPY.US": (-0.002, -0.009), "IBIT.US": (-0.004, -0.016), "GLD.US": (-0.001, -0.006)}
+    )
+    ca_crunch = compute_cross_asset_shock(crunch_frames, vix_now=28.0, vix_term_ratio=1.08)
+    assert ca_crunch["available"] is True
+    assert ca_crunch["shock"]["code"] == "liquidity_crunch"
+    assert ca_crunch["absorption"]["ratio_20d"] is not None
+    assert ca_crunch["absorption"]["ratio_60d"] is not None
+    assert {"btc", "ai", "gold"} <= set(ca_crunch["anchors"].keys())
+
+    # 2b. 避险 / 地缘衰退冲击：黄金与长债同步走强，风险资产回撤
+    flight_frames = _override_tail_returns(
+        {"SPY.US": (-0.001, -0.006), "SOXX.US": (-0.002, -0.011), "GLD.US": (0.002, 0.006), "TLT.US": (0.002, 0.005)}
+    )
+    ca_flight = compute_cross_asset_shock(flight_frames)
+    assert ca_flight["shock"]["code"] == "risk_off_flight"
+
+    # 2c. 再通胀 / 利率杀估值：实际利率急升 + TLT 下跌 + SOXX 承压，黄金未避险大涨
+    rate_frames = _override_tail_returns(
+        {"SPY.US": (-0.001, -0.006), "SOXX.US": (-0.002, -0.012), "TLT.US": (-0.002, -0.008), "GLD.US": (0.0, -0.001)}
+    )
+    ca_rate = compute_cross_asset_shock(rate_frames, real_21d_bp=28.0)
+    assert ca_rate["shock"]["code"] == "reflation_rate_shock"
+
+    # 2d. 局部拥挤度踩踏：SOXX / IBIT 局部急跌且信用未亮红灯
+    unwind_frames = _override_tail_returns(
+        {"SPY.US": (0.0005, -0.001), "SOXX.US": (-0.001, -0.015), "IBIT.US": (-0.002, -0.022), "GLD.US": (0.0, 0.001), "TLT.US": (0.0, 0.001)}
+    )
+    ca_unwind = compute_cross_asset_shock(unwind_frames, credit_light="green", rsp_spy_63d=0.5)
+    assert ca_unwind["shock"]["code"] == "crowded_unwind"
+
+    # 3) 跨资产基准绝不混入自选池；API 返回 portfolio_risk 且脱敏快照透传 vix_term/cross_asset 无隐私泄露
+    app = create_app(tmp_path, background=False)
+    with TestClient(app) as client:
+        boot = client.get("/api/bootstrap").json()
+        user_syms = {s["symbol"] for s in boot["stocks"]}
+        for bm_sym in ("IBIT.US", "TLT.US", "GLD.US", "COPX.US"):
+            assert bm_sym not in user_syms
+        assert boot["macro"]["vix_term"]["ratio"] is not None
+        assert boot["macro"]["cross_asset"]["available"] is True
+        assert boot["portfolio_risk"]["available"] is True
+        assert boot["portfolio_risk"]["effective_factors"] is not None
+
+        agent_client = TestClient(app)
+        assert agent_client.get("/api/agent/bootstrap").status_code == 200
+        agent_dash = agent_client.get("/api/dashboard").json()
+        assert agent_dash["macro"]["vix_term"]["ratio"] is not None
+        assert agent_dash["macro"]["cross_asset"]["available"] is True
+        for secret in ("broker_quantity", "cost_price", "net_assets"):
+            assert secret not in str(agent_dash)

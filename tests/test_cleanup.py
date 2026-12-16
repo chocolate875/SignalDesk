@@ -59,3 +59,27 @@ def test_cancelling_cleanup_leaves_active_instance_untouched(tmp_path, monkeypat
         main()
         assert not owner.stop_request(tmp_path).exists()
         assert (tmp_path / "signaldesk.sqlite3").is_file()
+
+
+def test_backtest_cache_and_cache_cleanup_remove_simulation_snapshots(tmp_path):
+    store = Store(tmp_path)
+    store.set("settings", {"mode": "live"})
+    bar = {"timestamp": "2026-11-25T00:00:00+00:00", "confirmed": True}
+    store.put_bars("live", "NVDA.US", "day", [bar])
+    store.put_bars("backtest-live", "AAPL.US", "day", [bar])
+    store.save_experiment({"id": "exp-1", "created_ts": 1.0, "universe_key": "u1", "name": "test"})
+    store.save_experiment_result("exp-1", {"available": True, "headline": {"total_return_pct": 12.3}})
+    store.set("python-sim-cache-index", {"hash1": "exp-1"})
+    store.close()
+
+    msg = clean_data(tmp_path, cache_only=False, backtest_only=True)
+    assert "1 条回测临时 K 线缓存" in msg
+    assert "2 条仿真结果缓存" in msg
+
+    with sqlite3.connect(tmp_path / "signaldesk.sqlite3") as db:
+        # 实盘 K 线、设置、实验元数据全部保留；回测临时 K 线与仿真快照/索引均已清理
+        assert db.execute("SELECT count(*) FROM bars WHERE source='live-fwd-v3'").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM bars WHERE source='backtest-live-fwd-v3'").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM backtest_experiments").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM kv WHERE key LIKE 'exp-result:%' OR key='python-sim-cache-index'").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM kv WHERE key='settings'").fetchone()[0] == 1

@@ -237,6 +237,7 @@ async def test_history_rate_and_monthly_quota_do_not_cause_retry_storm(tmp_path,
     monkeypatch.setattr("signaldesk.service.HISTORY_REQUEST_INTERVAL", 0)
     monitor = Monitor(Store(tmp_path))
     monitor.settings.mode = "live"
+    monitor.settings.history.public_fallback_enabled = False
     calls = []
 
     class BrokerError(Exception):

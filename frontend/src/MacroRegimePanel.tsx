@@ -1,16 +1,706 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Activity,
   AlertTriangle,
   BookOpen,
   Compass,
+  Layers,
+  LayoutGrid,
   ShieldAlert,
+  Waves,
   X,
 } from "lucide-react";
-import { fmt, type MacroPillar, type MacroRegime } from "./types";
+import {
+  fmt,
+  ticker,
+  type MacroPillar,
+  type MacroRegime,
+  type MacroSectorItem,
+  type PortfolioRisk,
+  type Stock,
+} from "./types";
 
-type ModalTab = "overview" | "methodology";
+type ModalTab = "overview" | "sectors" | "cross_asset" | "methodology";
+type SectorPeriod = "1d" | "5d" | "20d" | "60d";
+
+function heatTierClass(val: number | null): string {
+  if (val == null || !Number.isFinite(val)) return "heat-muted";
+  if (val >= 4) return "heat-pos-3";
+  if (val >= 1.5) return "heat-pos-2";
+  if (val > 0.15) return "heat-pos-1";
+  if (val <= -4) return "heat-neg-3";
+  if (val <= -1.5) return "heat-neg-2";
+  if (val < -0.15) return "heat-neg-1";
+  return "heat-flat";
+}
+
+function periodReturn(item: MacroSectorItem, period: SectorPeriod): number | null {
+  if (period === "1d") return item.ret_1d_pct;
+  if (period === "5d") return item.ret_5d_pct;
+  if (period === "60d") return item.ret_60d_pct;
+  return item.ret_20d_pct;
+}
+
+/** 板块热力与风格轮动分页：全市场 11 大 GICS 行业与半导体前瞻 */
+function SectorHeatmapView({
+  macro,
+}: {
+  macro: MacroRegime | undefined;
+}) {
+  const [period, setPeriod] = useState<SectorPeriod>("20d");
+  const sectors = macro?.sectors;
+  const breadth = sectors?.breadth;
+  const style = sectors?.style;
+
+  const sortedMarketItems = useMemo(() => {
+    const list = [...(sectors?.items ?? [])];
+    list.sort((a, b) => {
+      const va = periodReturn(a, period) ?? Number.NEGATIVE_INFINITY;
+      const vb = periodReturn(b, period) ?? Number.NEGATIVE_INFINITY;
+      return vb - va;
+    });
+    return list;
+  }, [sectors, period]);
+
+  return (
+    <div className="sector-tab-wrap">
+      <div className="sector-summary-grid">
+        <section className="mr-hero-card sector-kpi-card">
+          <div className="mr-hero-card-head">
+            <h3>11 大 GICS 板块上涨广度</h3>
+            <span
+              className={`verdict-chip tone-${
+                !breadth?.ma50_ready_count
+                  ? "muted"
+                  : breadth.narrow_leadership
+                    ? "warning"
+                    : (breadth.above_ma50_pct ?? 0) >= 60
+                      ? "positive"
+                      : "neutral"
+              }`}
+            >
+              {!breadth?.ma50_ready_count
+                ? "待补齐"
+                : breadth.narrow_leadership
+                  ? "窄幅抱团背离"
+                  : (breadth.above_ma50_pct ?? 0) >= 60
+                    ? "广度健康"
+                    : "中性分化"}
+            </span>
+          </div>
+          <div className="sector-kpi-metrics">
+            <div>
+              <small>站上 MA50</small>
+              <strong>
+                {breadth?.ma50_ready_count
+                  ? `${breadth.above_ma50_count}/${breadth.ma50_ready_count}`
+                  : "—"}
+              </strong>
+            </div>
+            <div>
+              <small>站上 MA200</small>
+              <strong>
+                {breadth?.ma200_ready_count
+                  ? `${breadth.above_ma200_count}/${breadth.ma200_ready_count}`
+                  : "—"}
+              </strong>
+            </div>
+            <div>
+              <small>20日跑赢 SPY</small>
+              <strong>
+                {breadth?.available_core_count
+                  ? `${breadth.beat_spy_20d_count}/${breadth.total_core_count}`
+                  : "—"}
+              </strong>
+            </div>
+          </div>
+        </section>
+
+        <section className="mr-hero-card sector-kpi-card">
+          <div className="mr-hero-card-head">
+            <h3>进攻 vs 防御风格轮动</h3>
+            <span className={`verdict-chip tone-${style?.tone ?? "muted"}`}>
+              {style?.label ?? "待补齐"}
+            </span>
+          </div>
+          <div className="sector-kpi-metrics">
+            <div>
+              <small>XLY / XLP（20日）</small>
+              <strong
+                className={
+                  style?.xly_xlp_20d_pct == null
+                    ? ""
+                    : style.xly_xlp_20d_pct >= 0
+                      ? "quote-up"
+                      : "quote-down"
+                }
+              >
+                {style?.xly_xlp_20d_pct != null
+                  ? `${style.xly_xlp_20d_pct >= 0 ? "+" : ""}${fmt(style.xly_xlp_20d_pct, 1)}%`
+                  : "—"}
+              </strong>
+            </div>
+            <div>
+              <small>XLK / XLU（20日）</small>
+              <strong
+                className={
+                  style?.xlk_xlu_20d_pct == null
+                    ? ""
+                    : style.xlk_xlu_20d_pct >= 0
+                      ? "quote-up"
+                      : "quote-down"
+                }
+              >
+                {style?.xlk_xlu_20d_pct != null
+                  ? `${style.xlk_xlu_20d_pct >= 0 ? "+" : ""}${fmt(style.xlk_xlu_20d_pct, 1)}%`
+                  : "—"}
+              </strong>
+            </div>
+            <div>
+              <small>HYG / IEF（13周）</small>
+              <strong
+                className={
+                  style?.hyg_ief_63d_pct == null
+                    ? ""
+                    : style.hyg_ief_63d_pct >= 0
+                      ? "quote-up"
+                      : "quote-down"
+                }
+              >
+                {style?.hyg_ief_63d_pct != null
+                  ? `${style.hyg_ief_63d_pct >= 0 ? "+" : ""}${fmt(style.hyg_ief_63d_pct, 1)}%`
+                  : "—"}
+              </strong>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div className="sector-controls">
+        <span className="muted-tag">美股 11 大行业 ETF + 半导体</span>
+        <div className="sector-seg" role="group" aria-label="板块统计周期">
+          {(
+            [
+              ["1d", "1日"],
+              ["5d", "5日"],
+              ["20d", "20日"],
+              ["60d", "60日"],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              className={period === id ? "active" : ""}
+              onClick={() => setPeriod(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="sector-heat-grid" role="list" aria-label="美股全市场板块热力图">
+        {sortedMarketItems.map((item) => {
+          const ret = periodReturn(item, period);
+          const rs = period === "60d" ? item.rs_60d_pct : item.rs_20d_pct;
+          return (
+            <article
+              key={item.symbol}
+              role="listitem"
+              className={`heat-tile ${heatTierClass(ret)} ${!item.core ? "heat-tile-aux" : ""}`}
+              title={`${item.name}（${item.ticker}）· ${item.group_label} · ${item.trend_state}${item.as_of ? ` · 截至 ${item.as_of}` : ""}`}
+            >
+              <div className="heat-tile-top">
+                <span className="heat-tile-name">{item.name}</span>
+                <span className="heat-tile-group">{item.group_label}</span>
+              </div>
+              <strong className="heat-tile-val">
+                {ret != null ? `${ret >= 0 ? "+" : ""}${fmt(ret, 2)}%` : "待补齐"}
+              </strong>
+              <div className="heat-tile-foot">
+                <span>{item.ticker}</span>
+                <span>
+                  {rs != null
+                    ? `RS ${rs >= 0 ? "+" : ""}${fmt(rs, 1)}%`
+                    : item.trend_state}
+                </span>
+              </div>
+            </article>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function signedPct(val: number | null | undefined, digits = 1): string {
+  if (val == null || !Number.isFinite(val)) return "—";
+  return `${val >= 0 ? "+" : ""}${fmt(val, digits)}%`;
+}
+
+function pctToneClass(val: number | null | undefined): string {
+  if (val == null || !Number.isFinite(val)) return "";
+  if (val > 0) return "quote-up";
+  if (val < 0) return "quote-down";
+  return "";
+}
+
+/** 跨资产黑天鹅冲击诊断、吸收率、大类叙事锚与组合隐形同源风险页 */
+function CrossAssetView({
+  macro,
+  portfolioRisk,
+  onSelectSymbol,
+}: {
+  macro: MacroRegime | undefined;
+  portfolioRisk?: PortfolioRisk;
+  onSelectSymbol?: (symbol: string) => void;
+}) {
+  const ca = macro?.cross_asset;
+  const shock = ca?.shock;
+  const absorption = ca?.absorption;
+  const vixTerm = macro?.vix_term;
+  const items = ca?.items ?? [];
+  const correlations = ca?.correlations ?? [];
+  const anchors = ca?.anchors;
+  const ar20Pct =
+    absorption?.ratio_20d != null ? Math.round(absorption.ratio_20d * 1000) / 10 : null;
+  const ar60Pct =
+    absorption?.ratio_60d != null ? Math.round(absorption.ratio_60d * 1000) / 10 : null;
+  const arDeltaPp =
+    absorption?.delta != null ? Math.round(absorption.delta * 1000) / 10 : null;
+  const vixTone = !vixTerm || vixTerm.state === "unavailable"
+    ? "muted"
+    : vixTerm.inverted
+      ? "danger"
+      : vixTerm.state === "flat"
+        ? "warning"
+        : "positive";
+
+  return (
+    <div className="ca-tab-wrap">
+      <div className="ca-hero-grid">
+        {/* 左卡：跨资产黑天鹅冲击定性 */}
+        <section className={`mr-hero-card ca-shock-card tone-${shock?.tone ?? "muted"}`}>
+          <div className="mr-hero-card-head">
+            <h3>
+              <Waves size={15} />
+              跨资产冲击诊断
+            </h3>
+            <span className={`verdict-chip tone-${shock?.tone ?? "muted"}`}>
+              {shock?.label ?? "同步中"}
+            </span>
+          </div>
+          {shock?.action_hint ? (
+            <div className={`ca-action-hint tone-${shock.tone}`} title={shock.summary ?? ""}>
+              <b>建议：</b>
+              <span>{shock.action_hint}</span>
+            </div>
+          ) : (
+            <p className="ca-shock-summary">{shock?.summary ?? "基准日线同步中…"}</p>
+          )}
+          {shock?.triggers && shock.triggers.length > 0 && (
+            <ul className="ca-trigger-list">
+              {shock.triggers.map((item, idx) => (
+                <li key={idx}>
+                  <AlertTriangle size={13} />
+                  <span>{item}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
+        {/* 右卡：系统脆弱度（吸收率）与 VIX / VIX3M 期限结构 */}
+        <section className="mr-hero-card ca-stress-card">
+          <div className="mr-hero-card-head">
+            <h3>
+              <ShieldAlert size={15} />
+              系统脆弱度与波动期限
+            </h3>
+            <span
+              className={`verdict-chip tone-${
+                absorption?.fragile
+                  ? "danger"
+                  : absorption?.ratio_20d != null
+                    ? "positive"
+                    : "muted"
+              }`}
+            >
+              {absorption?.label ?? "待补齐"}
+            </span>
+          </div>
+
+          <div className="ca-ar-block">
+            <div className="ca-ar-head">
+              <span>跨资产 20 日吸收率（Absorption Ratio）</span>
+              <strong className={absorption?.fragile ? "danger-text" : ""}>
+                {ar20Pct != null ? `${fmt(ar20Pct, 1)}%` : "—"}
+              </strong>
+            </div>
+            <div className="ca-ar-track" aria-hidden="true">
+              <div
+                className={`ca-ar-fill ${absorption?.fragile ? "fragile" : ""}`}
+                style={{
+                  width: `${Math.max(4, Math.min(100, ar20Pct ?? 0))}%`,
+                }}
+              />
+            </div>
+            <div className="ca-ar-sub">
+              <span>60日基线：{ar60Pct != null ? `${fmt(ar60Pct, 1)}%` : "—"}</span>
+              <span>
+                差值 Δ：
+                {arDeltaPp != null
+                  ? `${arDeltaPp >= 0 ? "+" : ""}${fmt(arDeltaPp, 1)}pp`
+                  : "—"}
+              </span>
+            </div>
+          </div>
+
+          <div className="ca-vix-block">
+            <div className="ca-vix-head">
+              <span>期权波动期限（VIX / VIX3M）</span>
+              <span className={`verdict-chip tone-${vixTone}`}>
+                {vixTerm?.label ?? "待补齐"}
+              </span>
+            </div>
+            <div className="ca-vix-metrics">
+              <div>
+                <small>VIX（1M）</small>
+                <strong>{vixTerm?.vix != null ? fmt(vixTerm.vix, 1) : "—"}</strong>
+              </div>
+              <div>
+                <small>VIX3M（3M）</small>
+                <strong>{vixTerm?.vix3m != null ? fmt(vixTerm.vix3m, 1) : "—"}</strong>
+              </div>
+              <div>
+                <small>期限比值</small>
+                <strong
+                  className={
+                    vixTerm?.inverted
+                      ? "danger-text"
+                      : vixTerm?.state === "flat"
+                        ? "amber-text"
+                        : ""
+                  }
+                >
+                  {vixTerm?.ratio != null ? `${fmt(vixTerm.ratio, 2)}x` : "—"}
+                </strong>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* 跨资产联动矩阵 */}
+      <section className="ca-section-card">
+        <div className="mr-hero-card-head">
+          <h3>跨资产联动矩阵</h3>
+          <span className="muted-tag">
+            {ca?.as_of ? `截至 ${ca.as_of}` : "同步中"}
+          </span>
+        </div>
+        <div className="ca-table-wrap">
+          <table className="ca-matrix-table">
+            <thead>
+              <tr>
+                <th>资产与宏观角色</th>
+                <th>1日</th>
+                <th>5日</th>
+                <th>20日</th>
+                <th>60日</th>
+                <th>短/长波动 (HV10/60)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((item) => (
+                <tr key={item.symbol}>
+                  <td>
+                    <div className="ca-asset-cell">
+                      <b>{item.ticker}</b>
+                      <span>{item.name}</span>
+                      <small>{item.role_label}</small>
+                    </div>
+                  </td>
+                  <td className={pctToneClass(item.ret_1d_pct)}>
+                    {signedPct(item.ret_1d_pct, 2)}
+                  </td>
+                  <td className={pctToneClass(item.ret_5d_pct)}>
+                    {signedPct(item.ret_5d_pct, 1)}
+                  </td>
+                  <td className={pctToneClass(item.ret_20d_pct)}>
+                    {signedPct(item.ret_20d_pct, 1)}
+                  </td>
+                  <td className={pctToneClass(item.ret_60d_pct)}>
+                    {signedPct(item.ret_60d_pct, 1)}
+                  </td>
+                  <td>
+                    {item.vol_accel_ratio != null ? (
+                      <span
+                        className={`ca-vol-pill ${item.vol_regime_shift ? "shift" : ""}`}
+                        title={`HV10 ${fmt(item.hv10_pct, 1)}% / HV60 ${fmt(item.hv60_pct, 1)}%`}
+                      >
+                        {fmt(item.vol_accel_ratio, 2)}x
+                        {item.vol_regime_shift ? " · 跃升" : ""}
+                      </span>
+                    ) : (
+                      <span className="muted">—</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* 关键跨资产滚动相关性突变 */}
+      {correlations.length > 0 && (
+        <section className="ca-section-card">
+          <div className="mr-hero-card-head">
+            <h3>滚动相关性（20日 vs 60日）</h3>
+          </div>
+          <div className="ca-corr-grid">
+            {correlations.map((pair) => (
+              <article
+                key={pair.key}
+                className={`ca-corr-card ${pair.spike ? "spike" : ""}`}
+                title={pair.hint}
+              >
+                <div className="ca-corr-top">
+                  <b>{pair.label}</b>
+                  {pair.spike && <span className="verdict-chip tone-danger">骤升共振</span>}
+                </div>
+                <div className="ca-corr-vals">
+                  <span>
+                    <small>20日</small>
+                    <b>{pair.corr_20d != null ? fmt(pair.corr_20d, 2) : "—"}</b>
+                  </span>
+                  <span>
+                    <small>60日</small>
+                    <b>{pair.corr_60d != null ? fmt(pair.corr_60d, 2) : "—"}</b>
+                  </span>
+                  <span>
+                    <small>Δ</small>
+                    <b className={pair.spike ? "danger-text" : ""}>
+                      {pair.delta != null
+                        ? `${pair.delta >= 0 ? "+" : ""}${fmt(pair.delta, 2)}`
+                        : "—"}
+                    </b>
+                  </span>
+                </div>
+              </article>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* 三类高波资产专属叙事锚 */}
+      {anchors && (
+        <section className="ca-section-card">
+          <div className="mr-hero-card-head">
+            <h3>BTC / AI / 黄金定价锚</h3>
+          </div>
+          <div className="ca-anchors-grid">
+            {anchors.btc && (
+              <article className="ca-anchor-card" title={anchors.btc.note}>
+                <h4>{anchors.btc.label}</h4>
+                <dl className="ca-anchor-kv">
+                  <div>
+                    <dt>5日 / 20日</dt>
+                    <dd>
+                      <span className={pctToneClass(anchors.btc.ret_5d_pct)}>
+                        {signedPct(anchors.btc.ret_5d_pct, 1)}
+                      </span>
+                      {" / "}
+                      <span className={pctToneClass(anchors.btc.ret_20d_pct)}>
+                        {signedPct(anchors.btc.ret_20d_pct, 1)}
+                      </span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>对 SPY 60日相关</dt>
+                    <dd>
+                      {anchors.btc.corr_spy_60d != null
+                        ? fmt(anchors.btc.corr_spy_60d, 2)
+                        : "—"}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>短波比 / 净流动性</dt>
+                    <dd>
+                      {anchors.btc.vol_accel_ratio != null
+                        ? `${fmt(anchors.btc.vol_accel_ratio, 2)}x`
+                        : "—"}
+                      {" · "}
+                      {anchors.btc.net_liquidity_dir}
+                    </dd>
+                  </div>
+                </dl>
+              </article>
+            )}
+            {anchors.ai && (
+              <article className="ca-anchor-card" title={anchors.ai.note}>
+                <h4>{anchors.ai.label}</h4>
+                <dl className="ca-anchor-kv">
+                  <div>
+                    <dt>5日 / 20日</dt>
+                    <dd>
+                      <span className={pctToneClass(anchors.ai.ret_5d_pct)}>
+                        {signedPct(anchors.ai.ret_5d_pct, 1)}
+                      </span>
+                      {" / "}
+                      <span className={pctToneClass(anchors.ai.ret_20d_pct)}>
+                        {signedPct(anchors.ai.ret_20d_pct, 1)}
+                      </span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>SOXX/SPY 20日相对</dt>
+                    <dd className={pctToneClass(anchors.ai.rs_vs_spy_20d_pct)}>
+                      {signedPct(anchors.ai.rs_vs_spy_20d_pct, 1)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>实际利率 21日</dt>
+                    <dd>
+                      {anchors.ai.real_rate_21d_bp != null
+                        ? `${anchors.ai.real_rate_21d_bp >= 0 ? "+" : ""}${fmt(anchors.ai.real_rate_21d_bp, 0)}bp`
+                        : "—"}
+                    </dd>
+                  </div>
+                </dl>
+              </article>
+            )}
+            {anchors.gold && (
+              <article className="ca-anchor-card" title={anchors.gold.note}>
+                <h4>{anchors.gold.label}</h4>
+                <dl className="ca-anchor-kv">
+                  <div>
+                    <dt>金股比 / 金铜比 (20日)</dt>
+                    <dd>
+                      <span className={pctToneClass(anchors.gold.gld_spy_20d_pct)}>
+                        {signedPct(anchors.gold.gld_spy_20d_pct, 1)}
+                      </span>
+                      {" / "}
+                      <span className={pctToneClass(anchors.gold.gld_copx_20d_pct)}>
+                        {signedPct(anchors.gold.gld_copx_20d_pct, 1)}
+                      </span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>实际利率联动</dt>
+                    <dd className="ca-gold-state">{anchors.gold.real_rate_linkage}</dd>
+                  </div>
+                </dl>
+              </article>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* 组合隐形同源风险（去伪分散） */}
+      <section className="ca-section-card">
+        <div className="mr-hero-card-head">
+          <h3>
+            <Layers size={15} />
+            自选同源相关性
+          </h3>
+          <span className={`verdict-chip tone-${portfolioRisk?.tone ?? "muted"}`}>
+            {portfolioRisk?.label ?? "待补齐"}
+          </span>
+        </div>
+
+        <div className="ca-port-kpis">
+          <div>
+            <small>观察标的</small>
+            <strong>
+              {portfolioRisk?.available ? `${portfolioRisk.symbol_count} 只` : "—"}
+            </strong>
+          </div>
+          <div>
+            <small>独立风险因子</small>
+            <strong
+              className={
+                portfolioRisk?.level === "high"
+                  ? "danger-text"
+                  : portfolioRisk?.level === "elevated"
+                    ? "amber-text"
+                    : ""
+              }
+            >
+              {portfolioRisk?.effective_factors != null
+                ? `${fmt(portfolioRisk.effective_factors, 1)} 个`
+                : "—"}
+            </strong>
+          </div>
+          <div>
+            <small>60日平均相关</small>
+            <strong>
+              {portfolioRisk?.avg_pair_corr != null
+                ? fmt(portfolioRisk.avg_pair_corr, 2)
+                : "—"}
+            </strong>
+          </div>
+          <div>
+            <small>最高两两相关</small>
+            <strong>
+              {portfolioRisk?.max_pair_corr != null
+                ? fmt(portfolioRisk.max_pair_corr, 2)
+                : "—"}
+            </strong>
+          </div>
+        </div>
+
+        {portfolioRisk?.available && portfolioRisk.clusters.length > 0 && (
+          <div className="ca-cluster-list" aria-label="高相关同源聚簇配对">
+            {portfolioRisk.clusters.map((pair) => (
+              <div
+                key={`${pair.symbol_a}-${pair.symbol_b}`}
+                className="ca-cluster-item"
+              >
+                <div className="ca-cluster-pair">
+                  {onSelectSymbol ? (
+                    <>
+                      <button
+                        type="button"
+                        className="ca-sym-btn"
+                        onClick={() => onSelectSymbol(pair.symbol_a)}
+                        title={`切换查看 ${pair.name_a}（${pair.symbol_a}）`}
+                      >
+                        {ticker(pair.symbol_a)}
+                      </button>
+                      <span className="muted">↔</span>
+                      <button
+                        type="button"
+                        className="ca-sym-btn"
+                        onClick={() => onSelectSymbol(pair.symbol_b)}
+                        title={`切换查看 ${pair.name_b}（${pair.symbol_b}）`}
+                      >
+                        {ticker(pair.symbol_b)}
+                      </button>
+                    </>
+                  ) : (
+                    <b>
+                      {ticker(pair.symbol_a)} ↔ {ticker(pair.symbol_b)}
+                    </b>
+                  )}
+                </div>
+                <span className="ca-cluster-corr">r = {fmt(pair.corr, 2)}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {portfolioRisk?.available && portfolioRisk.clusters.length === 0 && (
+          <p className="sector-scope-foot">
+            近 {portfolioRisk.window_days} 个交易日内未检出相关系数 ≥ 0.72 的高度同源聚簇配对。
+          </p>
+        )}
+      </section>
+    </div>
+  );
+}
 
 const QUADRANT_SHORT: Record<string, string> = {
   tailwind: "顺风",
@@ -29,30 +719,30 @@ const QUADRANT_CELLS: {
 }[] = [
   {
     code: "repair",
-    title: "修复 · 观察见底",
-    axis: "流动性平稳/宽松 × 指数承压",
-    hint: "宏观未恶化但大盘弱势，耐心等待右侧企稳",
+    title: "修复",
+    axis: "流动性稳 × 指数弱",
+    hint: "等待右侧企稳",
     tone: "neutral",
   },
   {
     code: "tailwind",
     title: "顺风",
-    axis: "流动性平稳/宽松 × 指数多头",
-    hint: "环境友好，按个股计划与纪律正常跟踪",
+    axis: "流动性稳 × 指数强",
+    hint: "按个股计划跟踪",
     tone: "positive",
   },
   {
     code: "headwind",
     title: "逆风",
-    axis: "流动性偏紧 × 指数承压",
-    hint: "下行尾部风险偏高，严守仓位与止损纪律",
+    axis: "流动性紧 × 指数弱",
+    hint: "严控仓位与止损",
     tone: "danger",
   },
   {
     code: "divergence",
-    title: "背离 · 警惕见顶",
-    axis: "流动性偏紧 × 指数多头",
-    hint: "指数强但水位转紧，警惕高位背离与追高",
+    title: "背离",
+    axis: "流动性紧 × 指数强",
+    hint: "警惕高位追高",
     tone: "warning",
   },
 ];
@@ -78,14 +768,18 @@ export function MacroRegimeTrigger({
 }) {
   const q = macro?.quadrant;
   const rg = macro?.risk_gauge;
-  const tone = q?.tone ?? "muted";
+  const vixInv = Boolean(macro?.vix_term?.inverted);
+  const shockCode = macro?.cross_asset?.shock?.code ?? "";
+  const shockLabel = macro?.cross_asset?.shock?.label ?? "";
+  const isCrisis = shockCode === "liquidity_crunch" || vixInv;
+  const tone = isCrisis ? "danger" : (q?.tone ?? "muted");
   const shortLabel = QUADRANT_SHORT[q?.code ?? "unavailable"] ?? "待补齐";
   const redCount = rg?.red_count ?? 0;
   const totalCount = rg?.total_count ?? 6;
   const redBadgeTone =
     !macro?.available
       ? "muted"
-      : redCount >= 3
+      : isCrisis || redCount >= 3
         ? "danger"
         : redCount >= 1
           ? "warning"
@@ -100,14 +794,24 @@ export function MacroRegimeTrigger({
       aria-label="打开市场大势与宏观流动性全景面板"
       title={
         q
-          ? `市场大势：${q.label}（${q.liquidity_label} × ${q.trend_label}）· 红灯 ${redCount}/${totalCount} · 点击展开全景面板`
+          ? `市场大势：${q.label}（${q.liquidity_label} × ${q.trend_label}）· 红灯 ${redCount}/${totalCount}${
+              shockLabel && shockCode !== "calm" && shockCode !== "unavailable"
+                ? ` · 跨资产：${shockLabel}`
+                : ""
+            }${vixInv ? " · VIX 期限倒挂" : ""} · 点击展开全景面板`
           : "点击查看市场大势与宏观流动性全景面板"
       }
     >
       <span className={`mr-dot tone-${tone}`} />
       <span className="mr-trigger-name">大势·{shortLabel}</span>
       <span className={`mr-red-pill tone-${redBadgeTone}`}>
-        {macro?.available ? `红灯 ${redCount}/${totalCount}` : "同步中"}
+        {!macro?.available
+          ? "同步中"
+          : shockCode === "liquidity_crunch"
+            ? "挤兑警戒"
+            : vixInv
+              ? "VIX倒挂"
+              : `红灯 ${redCount}/${totalCount}`}
       </span>
     </button>
   );
@@ -153,7 +857,9 @@ function PillarCard({ pillar }: { pillar: MacroPillar }) {
         )}
       </div>
 
-      <p className="mr-pillar-summary">{pillar.summary}</p>
+      <p className="mr-pillar-summary single-line" title={pillar.summary}>
+        {pillar.summary}
+      </p>
 
       {pillar.details?.length > 0 && (
         <dl className="mr-pillar-kv">
@@ -166,24 +872,29 @@ function PillarCard({ pillar }: { pillar: MacroPillar }) {
         </dl>
       )}
 
-      <div className="mr-pillar-foot">
+      <div className="mr-pillar-foot" title={pillar.caveat || undefined}>
         <span>
           {pillar.source}
-          {pillar.as_of ? ` · 观测 ${pillar.as_of}` : ""}
-          {pillar.as_of && !pillar.fresh ? "（已滞后）" : ""}
+          {pillar.as_of ? ` · ${pillar.as_of}` : ""}
+          {pillar.as_of && !pillar.fresh ? "（滞后）" : ""}
         </span>
       </div>
-      {pillar.caveat && <p className="mr-pillar-caveat">{pillar.caveat}</p>}
     </article>
   );
 }
 
-/** 居中全屏门户弹窗：市场大势四象限 + 下行风险水位 + 六分项指示灯 + 口径与学术依据 */
+/** 居中全屏门户弹窗：市场大势四象限 + 下行风险水位 + 六分项指示灯 + 板块热力 + 跨资产黑天鹅诊断 */
 export function MacroRegimeModal({
   macro,
+  stocks: _stocks = [],
+  portfolioRisk,
+  onSelectSymbol,
   onClose,
 }: {
   macro: MacroRegime | undefined;
+  stocks?: Stock[];
+  portfolioRisk?: PortfolioRisk;
+  onSelectSymbol?: (symbol: string) => void;
   onClose: () => void;
 }) {
   const [tab, setTab] = useState<ModalTab>("overview");
@@ -217,14 +928,13 @@ export function MacroRegimeModal({
       >
         <header className="modal-header">
           <div>
-            <h2>市场大势与宏观流动性全景</h2>
+            <h2>市场大势</h2>
             <p className="wt-modal-sub">
-              来源：{macro?.source ?? "等待同步"} · 最新观测：
-              {macro?.as_of ?? "待更新"} · 规则 {macro?.rule_version ?? "macro-1.0.0"}
+              观测 {macro?.as_of ?? "待更新"} · {macro?.source ?? "东财/腾讯/FRED"}
               {macro?.refresh_failed
-                ? " · 最近一次外部宏观拉取失败（沿用本机缓存）"
+                ? " · 沿用本地缓存"
                 : partialErrCount > 0
-                  ? ` · ${partialErrCount} 个序列沿用缓存`
+                  ? ` · ${partialErrCount} 项沿用缓存`
                   : ""}
             </p>
           </div>
@@ -247,7 +957,27 @@ export function MacroRegimeModal({
             onClick={() => setTab("overview")}
           >
             <Compass size={14} />
-            大势全景与六分项
+            全景与六分项
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "sectors"}
+            className={tab === "sectors" ? "active" : ""}
+            onClick={() => setTab("sectors")}
+          >
+            <LayoutGrid size={14} />
+            板块热力
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "cross_asset"}
+            className={tab === "cross_asset" ? "active" : ""}
+            onClick={() => setTab("cross_asset")}
+          >
+            <Waves size={14} />
+            跨资产冲击
           </button>
           <button
             type="button"
@@ -257,11 +987,19 @@ export function MacroRegimeModal({
             onClick={() => setTab("methodology")}
           >
             <BookOpen size={14} />
-            口径与学术依据
+            口径说明
           </button>
         </div>
 
         <div className="macro-modal-body">
+          {tab === "sectors" && <SectorHeatmapView macro={macro} />}
+          {tab === "cross_asset" && (
+            <CrossAssetView
+              macro={macro}
+              portfolioRisk={portfolioRisk}
+              onSelectSymbol={onSelectSymbol}
+            />
+          )}
           {tab === "overview" && (
             <>
               <div className="mr-hero-grid">
@@ -287,7 +1025,7 @@ export function MacroRegimeModal({
                         >
                           <div className="mr-quad-top">
                             <b>{cell.title}</b>
-                            {active && <em>当前所处</em>}
+                            {active && <em>当前</em>}
                           </div>
                           <small className="mr-quad-axis">{cell.axis}</small>
                           <p>{cell.hint}</p>
@@ -295,11 +1033,6 @@ export function MacroRegimeModal({
                       );
                     })}
                   </div>
-
-                  <p className="mr-hero-desc">
-                    {q?.description ??
-                      "等待 FRED 宏观数据与基准 ETF 日线同步完成后自动合成四象限。"}
-                  </p>
                 </section>
 
                 {/* 右侧：下行风险水位（红灯计数 / 6） */}
@@ -349,7 +1082,7 @@ export function MacroRegimeModal({
                       <b>{q?.trend_label ?? "待确认"}</b>
                     </div>
                     <div>
-                      <span>10Y 实际利率（DFII10）</span>
+                      <span>10Y 实际利率</span>
                       <b>
                         {macro?.real_rate?.ten_year_real != null
                           ? `${fmt(macro.real_rate.ten_year_real, 2)}%`
@@ -360,10 +1093,6 @@ export function MacroRegimeModal({
                       </b>
                     </div>
                   </div>
-
-                  <p className="mr-scope-note">
-                    不做 0–100 黑箱大势总分，也不自动覆盖个股评级；红灯越多表示宏观左尾风险越高，应优先严守仓位与止损纪律。
-                  </p>
                 </section>
               </div>
 
@@ -389,55 +1118,27 @@ export function MacroRegimeModal({
           {tab === "methodology" && (
             <div className="mr-method-wrap">
               <div className="wt-explain-section">
-                <h4>一、为什么展示「四象限 + 六分项红灯」而不做 0–100 大势总分？</h4>
+                <h4>核心口径速览</h4>
                 <div className="wt-compare-list">
                   <div className="wt-compare-item">
-                    <b>拒绝黑箱加权，只刻画下行风险分布（Growth-at-Risk）</b>
-                    <p>
-                      Welch &amp; Goyal (2008) 证实单一宏观指标很难稳定跑赢样本外择时；而 Adrian, Boyarchenko &amp; Giannone (2019, AER) 表明，金融条件与信用利差收紧对<strong>市场下行左尾风险（暴跌/深回撤概率）</strong>有显著解释力。因此本面板定位为“风险环境底色”，用 6 个独立指示灯和红灯计数代替黑箱总分。
-                    </p>
+                    <b>四象限 + 红灯计数</b>
+                    <p>横轴看指数趋势（SPY/QQQ），纵轴看流动性（净流动性/NFCI/信用）；红灯越多表示下行尾部风险越高，不做黑箱总分。</p>
                   </div>
                   <div className="wt-compare-item">
-                    <b>严格按真实发布时间对齐 + 因果历史分位</b>
-                    <p>
-                      所有 FRED 宏观序列均按官方发布时刻截断（如联储 H.4.1 周三数据于周四 16:30 ET 才可见，芝加哥联储 NFCI 周五数据于次周三 09:30 ET 才可见），10 年历史分位仅使用截至当日的历史窗口、缺失值绝不前向填充，杜绝未来函数。
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              <div className="wt-explain-section">
-                <h4>二、各分项关键口径与反直觉风险点</h4>
-                <div className="wt-compare-list">
-                  <div className="wt-compare-item">
-                    <b>① 净流动性（WALCL − TGA − ON RRP）与管道压力</b>
-                    <p>
-                      净流动性属于从业者经验口径（用于衡量美联储扩表/缩表与财政部发债吸水的净效应），必须配合银行准备金（WRESBAL）与货币市场管道利差（<code>SOFR − IORB</code>）交叉验证。当 <code>SOFR &gt; IORB</code> 时意味着隔夜融资成本突破准备金利率，属于最直接的短期资金管道紧绷信号。
-                    </p>
+                    <b>数据源（免代理优先）</b>
+                    <p>美债收益率、COMEX 黄金与 22 只美股基准/行业 ETF 优先直连东方财富与腾讯；联储资产、NFCI、信用利差与 TIPS 实际利率来自 FRED 官方发布时刻对齐序列。</p>
                   </div>
                   <div className="wt-compare-item">
-                    <b>③ 为什么信用利差处于 10 年极低分位（&lt; 10%）反而标黄？</b>
-                    <p>
-                      Gilchrist &amp; Zakrajšek (2012, AER) 与 López-Salido et al. (2017, QJE) 发现：当信用利差极度压缩至历史 10% 以下时，往往意味着信贷定价过于乐观、风险补偿过薄，随后 1–2 年反而容易出现信用反转与增长放缓，因此低分位提示“过热谨慎”而非标绿。同时因 FRED 的 ICE 高收益 OAS 授权窗口仅近 3 年，10 年分位自动采用 40 年完整的 Moody&apos;s BAA10Y 口径计算。
-                    </p>
+                    <b>两个反直觉预警</b>
+                    <p>信用利差跌至 10 年极低分位（&lt;10%）标黄防过热；10Y−3M 倒挂解除后 6 个月内仍标黄，因历史上衰退常在重新陡峭化初期发生。</p>
                   </div>
                   <div className="wt-compare-item">
-                    <b>④ 10Y−3M 衰退概率与「倒挂解除 ≠ 风险解除」</b>
-                    <p>
-                      采用纽约联储单变量 Probit 基准模型 Φ(-0.5333 − 0.6330 × (10Y−3M))（Estrella &amp; Mishkin 1998）。历史上衰退往往发生在收益率曲线<strong>结束倒挂并重新陡峭化（降息初期）</strong>的 6 个月内，因此近 6 个月曾倒挂时仍保持黄灯提醒。另引入 10 年期 TIPS 实际利率（DFII10），回应 Asness (2003) 对纯名义 Fed Model 通胀错配的批评。
-                    </p>
+                    <b>跨资产吸收率与 VIX 期限</b>
+                    <p>20 日吸收率 ≥ 80% 表示资产坍缩为同涨同跌；VIX / VIX3M &gt; 1.0 倒挂表示短期尾部恐慌定价。</p>
                   </div>
                   <div className="wt-compare-item">
-                    <b>⑤ 全市场基准 ETF 广度与 ⑥ VRP 方差溢价</b>
-                    <p>
-                      绝不用用户自选池冒充全市场广度，而是独立缓存只读基准 ETF：<code>SPY</code>（标普500）、<code>QQQ</code>（纳指100）、<code>RSP/SPY</code>（等权参与度）、<code>IWM/SPY</code>（小盘风险偏好）、<code>HYG/IEF</code>（高收益债/国债偏好）。方差风险溢价 <code>VRP ≈ VIX² − (SPY 20日年化波动)²</code> 转负代表真实波动击穿期权定价（Bollerslev et al. 2009）；若信用利差与高波动同时亮红灯，将触发流动性螺旋警报（Brunnermeier &amp; Pedersen 2009）。
-                    </p>
-                  </div>
-                  <div className="wt-compare-item">
-                    <b>刻意不纳入的数据：M2 与 FINRA 融资余额</b>
-                    <p>
-                      美联储 M2 在 2020 年 5 月更改统计定义产生不可比断点，且与美股中短期相关性极弱；FINRA 融资余额滞后近 1 个月发布，属强滞后指标，故二者均不纳入决策底色。
-                    </p>
+                    <b>自选同源相关性</b>
+                    <p>仅用近 60 日收益率相关性矩阵测算有效独立风险因子（零股数/成本输入），识别看似分散实则同源的持仓暴露。</p>
                   </div>
                 </div>
               </div>

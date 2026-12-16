@@ -4,20 +4,15 @@ import {
   ArrowUp,
   ArrowUpRight,
   Bell,
-  Bot,
   Check,
   ChevronDown,
   CircleDot,
-  Eye,
   Gauge,
   GripVertical,
-  LoaderCircle,
-  LockKeyhole,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   TriangleAlert,
   X,
 } from "lucide-react";
@@ -37,9 +32,6 @@ import {
   ticker,
   time,
   type AcademicFactors,
-  type AgentProviderId,
-  type AgentProviderStatus,
-  type Analysis,
   type Dashboard,
   type EvalMode,
   type LiveEvaluation,
@@ -48,7 +40,7 @@ import {
   type Summary,
 } from "./types";
 
-export type InspectorTab = "summary" | "codex" | "events";
+export type InspectorTab = "summary" | "events";
 
 const dimensionNames: Record<string, string> = {
   trend: "趋势",
@@ -225,9 +217,7 @@ function PlanRangeBar({
         </>
       ) : (
         <div className="plan-empty-box">
-          <p>
-            尚未设置长期失效价与目标价。设定后可在K线图直观显示价位线，并在盘中触价与收盘时自动复核。
-          </p>
+          <p>尚未设置防守价与目标价，设定后将在 K 线图标注。</p>
           <button
             type="button"
             className="button secondary"
@@ -560,6 +550,27 @@ function ForecastCard({
             </div>
           )}
 
+          {rating?.cooling_off?.active && (
+            <div
+              className="cooling-off-banner"
+              role="note"
+              aria-label="极端波动防接飞刀冷静期警示"
+            >
+              <TriangleAlert size={15} />
+              <div className="cooling-off-body">
+                <b>
+                  {rating.cooling_off.macro_only
+                    ? "宏观流动性挤兑警戒（暂不给买入评级）"
+                    : "防接飞刀冷静期生效（暂不给买入评级）"}
+                </b>
+                <span>
+                  {rating.cooling_off.reasons?.[0] ??
+                    "短期波动剧烈放大，原有支撑位有效率下降，建议等待波动收窄后再复核。"}
+                </span>
+              </div>
+            </div>
+          )}
+
           <div className="forecast-action-row">
             <div
               className="forecast-pos-tags"
@@ -730,6 +741,9 @@ function DailyScoreCard({
           {labels[activeSummary?.state ?? "unavailable"]}
         </span>
       </div>
+      <p className="insp-score-note">
+        状态分仅反映当前趋势强弱，高分可能已偏热，不代表未来上涨概率
+      </p>
 
       <div className="dim-list">
         {Object.entries(dimensionNames).map(([key, label]) => {
@@ -832,14 +846,21 @@ function DailyScoreCard({
             </strong>
           </div>
           <div
-            className="acad-cell"
-            title={`Yang-Zhang 60日年化波动率（20日 ${fmt(academicFactors.yang_zhang_hv20_pct, 1)}%）：融合隔夜跳空与日内振幅的高效真实波动估计`}
+            className={`acad-cell ${academicFactors.vol_regime_shift ? "warn" : ""}`}
+            title={`Yang-Zhang 60日年化波动率（10日 ${fmt(academicFactors.yang_zhang_hv10_pct, 1)}% · 20日 ${fmt(academicFactors.yang_zhang_hv20_pct, 1)}%${
+              academicFactors.vol_accel_ratio != null
+                ? ` · 短长加速比 HV10/HV60 ${fmt(academicFactors.vol_accel_ratio, 2)}x`
+                : ""
+            }）：融合隔夜跳空与日内振幅的高效真实波动估计`}
           >
-            <span>Yang-Zhang波动</span>
+            <span>
+              {academicFactors.vol_regime_shift ? "波动跃升切换" : "Yang-Zhang波动"}
+            </span>
             <strong
               className={
-                academicFactors.yang_zhang_hv60_pct != null &&
-                academicFactors.yang_zhang_hv60_pct >= 55
+                academicFactors.vol_regime_shift ||
+                (academicFactors.yang_zhang_hv60_pct != null &&
+                  academicFactors.yang_zhang_hv60_pct >= 55)
                   ? "amber-text"
                   : ""
               }
@@ -847,6 +868,13 @@ function DailyScoreCard({
               {academicFactors.yang_zhang_hv60_pct != null
                 ? `${fmt(academicFactors.yang_zhang_hv60_pct, 1)}%`
                 : "—"}
+              {academicFactors.vol_regime_shift &&
+                academicFactors.vol_accel_ratio != null && (
+                  <small className="vol-shift-tag">
+                    {" "}
+                    · {fmt(academicFactors.vol_accel_ratio, 2)}x
+                  </small>
+                )}
             </strong>
           </div>
           <div
@@ -1076,10 +1104,27 @@ function ValuationOrFundCard({ stock }: { stock: Stock }) {
     );
   }
 
+  const lossProfile = stock.forecast?.rating?.loss_profile;
+  const isUnprofitable = Boolean(lossProfile?.is_unprofitable);
+  const h52Ratio = stock.academic_factors?.high_52w_ratio ?? lossProfile?.high_52w_ratio ?? null;
+
   return (
     <section className="insp-card">
       <div className="insp-card-head">
-        <h3>{stock.market.code === "US" ? "估值与美债对照" : "个股估值"}</h3>
+        <div className="val-head-left">
+          <h3>
+            {isUnprofitable
+              ? "未盈利替代估值"
+              : stock.market.code === "US"
+                ? "估值与美债对照"
+                : "个股估值"}
+          </h3>
+          {isUnprofitable && lossProfile && (
+            <span className={`verdict-chip tone-${lossProfile.tone}`}>
+              {lossProfile.label}
+            </span>
+          )}
+        </div>
         <span
           className={`fresh-tag ${stock.research?.valuation?.fresh ? "ok" : "stale"}`}
         >
@@ -1090,9 +1135,9 @@ function ValuationOrFundCard({ stock }: { stock: Stock }) {
       <div className="val-grid">
         <div className="val-cell">
           <small>滚动市盈率 PE</small>
-          <strong>
+          <strong className={isUnprofitable ? (lossProfile?.tier === "growth_observing" ? "amber-text" : "danger-text") : ""}>
             {fmt(stock.research?.valuation?.pe_ttm, 1)}
-            <em>倍</em>
+            <em>{isUnprofitable ? "倍(失效)" : "倍"}</em>
           </strong>
         </div>
         <div className="val-cell">
@@ -1103,46 +1148,79 @@ function ValuationOrFundCard({ stock }: { stock: Stock }) {
           </strong>
         </div>
         <div className="val-cell">
-          <small>股息率 TTM</small>
+          <small>{isUnprofitable ? "52周高点比" : "股息率 TTM"}</small>
           <strong>
-            {fmt(stock.research?.valuation?.dividend_yield_pct, 2)}
+            {isUnprofitable
+              ? h52Ratio != null
+                ? fmt(h52Ratio * 100, 1)
+                : "—"
+              : fmt(stock.research?.valuation?.dividend_yield_pct, 2)}
             <em>%</em>
           </strong>
         </div>
-        {stock.market.code === "US" && <div className="val-cell">
-          <small>盈利收益率 − 10Y美债</small>
-          <strong
-            className={
-              stock.research?.yield_gap_pp == null
-                ? ""
-                : stock.research.yield_gap_pp >= 0
-                  ? "positive"
-                  : "amber-text"
-            }
-          >
-            {stock.research?.yield_gap_pp != null &&
-            stock.research.yield_gap_pp >= 0
-              ? "+"
-              : ""}
-            {fmt(stock.research?.yield_gap_pp, 2)}
-            <em>pp</em>
-          </strong>
-        </div>}
+        {stock.market.code === "US" && !isUnprofitable && (
+          <div className="val-cell">
+            <small>盈利收益率 − 10Y美债</small>
+            <strong
+              className={
+                stock.research?.yield_gap_pp == null
+                  ? ""
+                  : stock.research.yield_gap_pp >= 0
+                    ? "positive"
+                    : "amber-text"
+              }
+            >
+              {stock.research?.yield_gap_pp != null &&
+              stock.research.yield_gap_pp >= 0
+                ? "+"
+                : ""}
+              {fmt(stock.research?.yield_gap_pp, 2)}
+              <em>pp</em>
+            </strong>
+          </div>
+        )}
+        {isUnprofitable && (
+          <div className="val-cell">
+            <small>总市值体量</small>
+            <strong>
+              {formatMarketCap(stock.research?.valuation?.market_cap, unit) || "—"}
+            </strong>
+          </div>
+        )}
       </div>
+      {isUnprofitable && lossProfile && (
+        <div className={`loss-caution-banner tone-${lossProfile.tone}`}>
+          <TriangleAlert size={14} />
+          <span>{lossProfile.caution}</span>
+        </div>
+      )}
       {(() => {
         const capText = formatMarketCap(stock.research?.valuation?.market_cap, unit);
         const turnPct = stock.research?.valuation?.turnover_rate_pct;
         return (
           <p className="val-footnote">
-            盈利收益率 {fmt(stock.research?.earnings_yield_pct, 2)}%
-            {stock.research?.real_yield_gap_pp != null &&
-            stock.research?.real_ten_year != null
-              ? ` · 实际利率利差（减 10Y TIPS ${fmt(stock.research.real_ten_year, 2)}%）${stock.research.real_yield_gap_pp >= 0 ? "+" : ""}${fmt(stock.research.real_yield_gap_pp, 2)}pp`
-              : ""}
-            {capText ? ` · 总市值 ${capText}` : ""}
-            {turnPct != null ? ` · 换手率 ${fmt(turnPct, 2)}%` : ""}
-            （取数 {time(stock.research?.valuation?.fetched_at)}
-            ）。{stock.market.code === "US" && "名义与实际利差仅作收益率水平参照。"}
+            {isUnprofitable ? (
+              <>
+                盈利为负时停用失真 PE 利差算式
+                {stock.academic_factors?.yang_zhang_hv60_pct != null
+                  ? ` · 60日波动 ${fmt(stock.academic_factors.yang_zhang_hv60_pct, 1)}%`
+                  : ""}
+                {turnPct != null ? ` · 换手率 ${fmt(turnPct, 2)}%` : ""}
+                （取数 {time(stock.research?.valuation?.fetched_at)}）。
+              </>
+            ) : (
+              <>
+                盈利收益率 {fmt(stock.research?.earnings_yield_pct, 2)}%
+                {stock.research?.real_yield_gap_pp != null &&
+                stock.research?.real_ten_year != null
+                  ? ` · 实际利率利差（减 10Y TIPS ${fmt(stock.research.real_ten_year, 2)}%）${stock.research.real_yield_gap_pp >= 0 ? "+" : ""}${fmt(stock.research.real_yield_gap_pp, 2)}pp`
+                  : ""}
+                {capText ? ` · 总市值 ${capText}` : ""}
+                {turnPct != null ? ` · 换手率 ${fmt(turnPct, 2)}%` : ""}
+                （取数 {time(stock.research?.valuation?.fetched_at)}
+                ）。{stock.market.code === "US" && "名义与实际利差仅作收益率水平参照。"}
+              </>
+            )}
           </p>
         );
       })()}
@@ -1361,10 +1439,6 @@ export default function StockInspector({
   liveEvalBusy = false,
   onEvalModeChange,
   onRefreshLiveEval,
-  activeAgent,
-  onSelectAgent,
-  analysis,
-  stockAnalyses = [],
   events,
   channels,
   mode,
@@ -1372,8 +1446,6 @@ export default function StockInspector({
   cooldownMinutes,
   onEditPlan,
   onApplyForecastLevels,
-  onAnalyze,
-  onPreview,
   onSelectSymbol,
   onOpenDeliveries,
   onOpenSettings,
@@ -1387,10 +1459,6 @@ export default function StockInspector({
   liveEvalBusy?: boolean;
   onEvalModeChange?: (mode: EvalMode) => void;
   onRefreshLiveEval?: () => void;
-  activeAgent: AgentProviderId;
-  onSelectAgent: (agent: AgentProviderId) => void;
-  analysis: Analysis | undefined;
-  stockAnalyses?: Analysis[];
   events: Signal[];
   channels: Dashboard["channels"] | undefined;
   mode: string;
@@ -1398,8 +1466,6 @@ export default function StockInspector({
   cooldownMinutes: number;
   onEditPlan: () => void;
   onApplyForecastLevels: (stopLoss: number, sellLow?: number | null) => void;
-  onAnalyze: (agent?: AgentProviderId) => void;
-  onPreview: () => void;
   onSelectSymbol: (symbol: string) => void;
   onOpenDeliveries: () => void;
   onOpenSettings: () => void;
@@ -1426,25 +1492,6 @@ export default function StockInspector({
   const unit = pricePrefix(stock?.currency);
   const activeSummary = summary ?? stock?.primary ?? null;
   const dimensionNotes = stock?.verdict?.dimension_notes ?? {};
-  const agyStatus: AgentProviderStatus | undefined =
-    channels?.agents?.providers?.antigravity ?? channels?.antigravity;
-  const codexStatus: AgentProviderStatus | undefined =
-    channels?.agents?.providers?.codex ?? channels?.codex;
-  const activeProvider =
-    activeAgent === "antigravity" ? agyStatus : codexStatus;
-  const activeAgentLabel =
-    activeAgent === "antigravity" ? "Antigravity" : "Codex";
-  const currentAgentBusy =
-    analysis?.status === "running" || analysis?.status === "queued";
-  const anyAgentBusy = Boolean(
-    currentAgentBusy ||
-      stockAnalyses.some((a) => a.status === "running" || a.status === "queued"),
-  );
-  const altAgent: AgentProviderId =
-    activeAgent === "antigravity" ? "codex" : "antigravity";
-  const altCompleted = stockAnalyses.find(
-    (a) => (a.agent ?? "codex") === altAgent && a.status === "completed",
-  );
   const hasLiveEval = Boolean(liveEval?.available);
   const isLiveEvalView = evalMode === "live" && hasLiveEval;
   const liveScoreDelta = liveEval?.score_delta;
@@ -1527,17 +1574,6 @@ export default function StockInspector({
         >
           <Gauge size={15} />
           综合研判
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "codex"}
-          className={tab === "codex" ? "active" : ""}
-          onClick={() => onTabChange("codex")}
-        >
-          <Bot size={15} />
-          AI 复核
-          {anyAgentBusy && <LoaderCircle size={13} className="spin" />}
         </button>
         <button
           type="button"
@@ -1699,246 +1735,6 @@ export default function StockInspector({
           </>
         )}
 
-        {tab === "codex" && (
-          <div className="codex-tab">
-            <section className="insp-card">
-              <div className="insp-card-head">
-                <h3>智能体长期复核</h3>
-                <span className="manual-pill">官方协议 · 手动</span>
-              </div>
-              <p className="codex-desc">
-                仅通过官方本地协议连接智能体 CLI，关闭后台自动触发与一切写文件/终端权限，仅发送当前脱敏快照形成独立复核意见。
-              </p>
-
-              <div
-                className="agent-switch-grid"
-                role="tablist"
-                aria-label="选择官方本地 Agent 引擎"
-              >
-                {(
-                  [
-                    [
-                      "antigravity",
-                      "Antigravity CLI",
-                      "官方 ACP · agy acp",
-                      agyStatus,
-                    ],
-                    [
-                      "codex",
-                      "Codex CLI",
-                      "官方 · codex exec",
-                      codexStatus,
-                    ],
-                  ] as const
-                ).map(([id, title, proto, stObj]) => {
-                  const isSelected = activeAgent === id;
-                  const ready = stObj?.status === "ready";
-                  const running = stObj?.status === "running";
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      role="tab"
-                      aria-selected={isSelected}
-                      className={`agent-switch-card ${isSelected ? "active" : ""}`}
-                      onClick={() => onSelectAgent(id)}
-                      title={stObj?.detail ?? title}
-                    >
-                      <div className="agent-switch-top">
-                        <b>{title}</b>
-                        <span
-                          className={`conn-dot ${
-                            ready || running ? "ok" : ""
-                          }`}
-                        />
-                      </div>
-                      <span className="agent-switch-proto">{proto}</span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="agent-proto-row">
-                <span>
-                  调用方式：
-                  <code>
-                    {activeAgent === "antigravity"
-                      ? "agy acp (ACP JSON-RPC)"
-                      : "codex exec (--output-schema)"}
-                  </code>
-                </span>
-                <button
-                  type="button"
-                  className="text-btn"
-                  onClick={onOpenSettings}
-                >
-                  Agent 设置
-                </button>
-              </div>
-
-              <div className="codex-meta-row">
-                <span>
-                  模型：
-                  <b>
-                    {activeProvider?.model ??
-                      `未检测到 ${activeAgentLabel} CLI`}
-                  </b>
-                </span>
-                <span>
-                  状态：
-                  <b
-                    className={
-                      activeProvider?.status === "ready" ? "positive" : ""
-                    }
-                  >
-                    {activeProvider?.status === "running"
-                      ? "运行中"
-                      : activeProvider?.status === "ready"
-                        ? "已就绪"
-                        : activeProvider?.status === "disabled"
-                          ? "已停用"
-                          : activeProvider?.status === "unavailable"
-                            ? "未安装"
-                            : activeProvider?.status ?? "未安装"}
-                  </b>
-                </span>
-              </div>
-
-              {activeProvider && !activeProvider.configured && (
-                <div className="agent-hint-box">
-                  <span>
-                    本机尚未检测到{" "}
-                    <b>
-                      {activeAgent === "antigravity" ? "agy" : "codex"}
-                    </b>{" "}
-                    官方 CLI，安装后终端运行{" "}
-                    <code>
-                      {activeProvider.login_hint ||
-                        (activeAgent === "antigravity"
-                          ? "agy acp --login"
-                          : "codex login")}
-                    </code>{" "}
-                    即可就绪。
-                  </span>
-                </div>
-              )}
-
-              <div className="codex-actions">
-                <button
-                  type="button"
-                  className="button primary codex-main-btn"
-                  disabled={!stock || currentAgentBusy}
-                  onClick={() => onAnalyze(activeAgent)}
-                >
-                  {currentAgentBusy ? (
-                    <LoaderCircle size={16} className="spin" />
-                  ) : (
-                    <Sparkles size={16} />
-                  )}
-                  {currentAgentBusy
-                    ? `正在请求 ${activeAgentLabel}…`
-                    : analysis?.status === "completed"
-                      ? `重新用 ${activeAgentLabel} 复核`
-                      : `生成 ${activeAgentLabel} 复核`}
-                </button>
-                <button
-                  type="button"
-                  className="button secondary"
-                  disabled={!stock}
-                  onClick={onPreview}
-                >
-                  <Eye size={15} />
-                  查看脱敏预览
-                </button>
-              </div>
-            </section>
-
-            {analysis?.status === "completed" && analysis.result ? (
-              <section className="insp-card codex-result-card">
-                <div className="codex-verdict-head">
-                  <Sparkles size={17} />
-                  <strong>
-                    {labels[analysis.result.action] ?? analysis.result.action}
-                  </strong>
-                  <span className="agent-source-pill">
-                    {(analysis.agent ?? "codex") === "antigravity"
-                      ? "Antigravity ACP"
-                      : "Codex CLI"}
-                  </span>
-                  <span>
-                    依据 {time(analysis.result.data_as_of, stock?.market.timezone)}
-                  </span>
-                </div>
-                <p className="codex-conclusion">{analysis.result.conclusion}</p>
-
-                <div className="codex-block">
-                  <h4>核心依据</h4>
-                  <ul>
-                    {(analysis.result.evidence ?? []).map((item, idx) => (
-                      <li key={idx}>{item}</li>
-                    ))}
-                  </ul>
-                </div>
-
-                <div className="codex-block">
-                  <h4>主要风险与局限</h4>
-                  <ul>
-                    {(analysis.result.risks ?? []).map((item, idx) => (
-                      <li key={idx}>{item}</li>
-                    ))}
-                  </ul>
-                </div>
-
-                <div className="codex-block">
-                  <h4>改变计划的条件</h4>
-                  <ul>
-                    {(analysis.result.confirmation_conditions ?? []).map(
-                      (item, idx) => (
-                        <li key={idx}>{item}</li>
-                      ),
-                    )}
-                  </ul>
-                </div>
-              </section>
-            ) : (
-              <section className="insp-card codex-empty-card">
-                <Bot size={26} />
-                <b>
-                  {analysis?.status === "running"
-                    ? `${activeAgentLabel} 正在复核 ${ticker(stock?.symbol ?? "")} 的长期计划…`
-                    : analysis?.status === "queued"
-                      ? `${activeAgentLabel} 复核任务已排队，等待执行…`
-                      : analysis?.status === "failed"
-                        ? `${activeAgentLabel} 上一次复核未完成`
-                        : `尚未生成 ${activeAgentLabel} 复核结论`}
-                </b>
-                <p>
-                  {analysis?.error ??
-                    `点击上方「生成 ${activeAgentLabel} 复核」按钮即可基于官方协议针对当前股票生成独立复核意见。`}
-                </p>
-                {altCompleted && (
-                  <button
-                    type="button"
-                    className="button secondary"
-                    onClick={() => onSelectAgent(altAgent)}
-                  >
-                    查看已生成的{" "}
-                    {altAgent === "antigravity" ? "Antigravity" : "Codex"}{" "}
-                    复核结论
-                  </button>
-                )}
-              </section>
-            )}
-
-            <div className="privacy-strip">
-              <LockKeyhole size={14} />
-              <span>
-                仅使用官方本地 CLI 协议发送脱敏快照，绝不发送账户标识、股数、实际金额、成本和成交流水。
-              </span>
-            </div>
-          </div>
-        )}
-
         {tab === "events" && (
           <div className="events-tab">
             <div className="event-filter-row">
@@ -1998,10 +1794,7 @@ export default function StockInspector({
                 <div className="events-empty">
                   <Bell size={24} />
                   <b>暂无符合条件的提醒</b>
-                  <p>
-                    只有日线结构变化或触及预设关键价时才会生成记录，同类提醒冷却{" "}
-                    {cooldownMinutes} 分钟。
-                  </p>
+                  <p>结构变化或触及关键价时触发（冷却 {cooldownMinutes} 分钟）。</p>
                 </div>
               )}
             </div>
@@ -2027,14 +1820,9 @@ export default function StockInspector({
                   mode === "live" ? "只读行情与自选同步" : "合成演示数据",
                 ],
                 [
-                  "Antigravity CLI (ACP)",
-                  agyStatus?.status ?? "unavailable",
-                  agyStatus?.model ?? "未检测到 agy CLI",
-                ],
-                [
-                  "Codex CLI (exec)",
-                  codexStatus?.status ?? "unavailable",
-                  codexStatus?.model ?? "未检测到 Codex CLI",
+                  "本机 Agent 接口",
+                  channels?.agent_api?.status ?? "ready",
+                  channels?.agent_api?.detail ?? "脱敏实盘只读 + 策略回测",
                 ],
                 [
                   "QQ 官方机器人",

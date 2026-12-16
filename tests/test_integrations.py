@@ -4,7 +4,6 @@ from pathlib import Path
 import httpx
 import pytest
 
-from signaldesk.codex_bridge import command
 from signaldesk.models import Allocation, NotificationEnvelope, QQSettings
 from signaldesk.notifications import QQOfficial, qq_text
 from signaldesk.security import Vault, safe_child_environment, safe_snapshot
@@ -139,9 +138,11 @@ def test_vault_encrypted_and_private_snapshot(tmp_path, monkeypatch):
         "quote": {"last": 100, "timestamp": "now"},
     }
     snapshot = safe_snapshot(stock, "demo")
-    assert snapshot["position_weight_percent"] == 2.1
+    assert snapshot["position_agnostic"] is True
+    assert "position_weight_percent" not in snapshot
+    assert "long_position_assigned" not in snapshot
     encoded = json.dumps(snapshot)
-    for field in ["broker_quantity", "cost_price", "account_id", "net_assets", "TEST_ACCOUNT_ID"]:
+    for field in ["broker_quantity", "cost_price", "account_id", "net_assets", "TEST_ACCOUNT_ID", "position_weight_percent"]:
         assert field not in encoded
     monkeypatch.setenv("LONGPORT_ACCESS_TOKEN", "BROKER_CANARY")
     monkeypatch.setenv("QQ_APP_SECRET", "QQ_CANARY")
@@ -149,24 +150,6 @@ def test_vault_encrypted_and_private_snapshot(tmp_path, monkeypatch):
     assert "LONGPORT_ACCESS_TOKEN" not in child and "QQ_APP_SECRET" not in child
     assert "SIGNALDESK_VAULT_KEY" not in child
     assert "position_weight" not in qq_text(envelope())
-
-
-def test_exact_codex_permissions_not_legacy_full_read(tmp_path):
-    args = command("codex", tmp_path, {"model": "test-model"})
-    assert "--ignore-user-config" in args and "--ephemeral" in args
-    assert "--sandbox" not in args
-    joined = " ".join(args)
-    assert 'default_permissions="signaldesk-analysis"' in joined
-    assert str(tmp_path).replace("\\", "\\\\") in joined
-    assert "shell_tool" in args and "plugins" in args and "multi_agent" in args
-    assert ":root" not in joined
-    assert "--output-schema" in args
-    import tomllib
-
-    permissions_arg = next(value for value in args if value.startswith("permissions="))
-    parsed = tomllib.loads(permissions_arg)["permissions"]["signaldesk-analysis"]
-    assert set(parsed["filesystem"]) == {":minimal", str(tmp_path)}
-    assert not parsed["network"]["enabled"]
 
 
 def test_interrupted_delivery_and_dual_sleeve_reconciliation(tmp_path):
@@ -191,13 +174,17 @@ def test_no_private_runtime_files_tracked():
     root = Path(__file__).resolve().parent.parent
     result = subprocess.run(["git", "ls-files"], cwd=root, capture_output=True, text=True, check=True)
     tracked = result.stdout.splitlines()
-    assert not any(p.startswith((".runtime/", "data/", "logs/", ".private/", ".agents/skills/")) for p in tracked)
+    assert not any(
+        p.startswith((".runtime/", "data/", "logs/", ".private/", ".agents/skills/", "strategies/"))
+        for p in tracked
+    )
     paths = [
         b".runtime/codex-exports/snapshot.json",
         b"data/account.sqlite3",
         b".env",
         b"logs/private.log",
         b".agents/skills/example/SKILL.md",
+        b"strategies/my_alpha.py",
     ]
     ignored = subprocess.run(
         ["git", "check-ignore", "-z", "--stdin"], input=b"\0".join(paths) + b"\0", cwd=root, capture_output=True

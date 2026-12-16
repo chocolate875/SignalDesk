@@ -469,3 +469,114 @@ def compute_fund_metrics(frame: pd.DataFrame | None, summary: dict) -> dict:
         "return_60d_pct": period_return(60),
         "return_252d_pct": period_return(251),
     }
+
+
+GICS_SECTOR_LABELS: dict[str, str] = {
+    "tech": "信息技术",
+    "comm": "通信服务",
+    "cons_disc": "可选消费",
+    "cons_staples": "必选消费",
+    "financials": "金融",
+    "healthcare": "医疗保健",
+    "industrials": "工业",
+    "energy": "能源",
+    "materials": "材料",
+    "utilities": "公用事业",
+    "real_estate": "房地产",
+    "broad_etf": "宽基/跨资产ETF",
+    "other": "未分类",
+}
+
+SYMBOL_SECTOR_MAP: dict[str, str] = {
+    # 信息技术（含半导体/软件/硬件）
+    "AAPL.US": "tech", "MSFT.US": "tech", "NVDA.US": "tech", "AVGO.US": "tech",
+    "AMD.US": "tech", "TSM.US": "tech", "ASML.US": "tech", "ORCL.US": "tech",
+    "ADBE.US": "tech", "CRM.US": "tech", "QCOM.US": "tech", "TXN.US": "tech",
+    "AMAT.US": "tech", "LRCX.US": "tech", "KLAC.US": "tech", "INTC.US": "tech",
+    "MU.US": "tech", "NOW.US": "tech", "PLTR.US": "tech", "PANW.US": "tech",
+    "CRWD.US": "tech", "SNPS.US": "tech", "CDNS.US": "tech", "ARM.US": "tech",
+    "ANET.US": "tech", "INTU.US": "tech", "IBM.US": "tech", "CSCO.US": "tech",
+    "ACN.US": "tech", "ADI.US": "tech", "MRVL.US": "tech", "SMCI.US": "tech",
+    "APP.US": "tech", "SHOP.US": "tech", "SNOW.US": "tech", "DDOG.US": "tech",
+    "NET.US": "tech", "FTNT.US": "tech", "DELL.US": "tech", "HPQ.US": "tech",
+    "XLK.US": "tech", "SOXX.US": "tech", "SMH.US": "tech", "IGV.US": "tech",
+    "00981.HK": "tech", "01810.HK": "tech", "00992.HK": "tech", "688981.SH": "tech",
+    "002475.SZ": "tech", "300750.SZ": "industrials",
+    # 通信服务
+    "GOOGL.US": "comm", "GOOG.US": "comm", "META.US": "comm", "NFLX.US": "comm",
+    "DIS.US": "comm", "CMCSA.US": "comm", "TMUS.US": "comm", "VZ.US": "comm",
+    "T.US": "comm", "SPOT.US": "comm", "RBLX.US": "comm", "TTD.US": "comm",
+    "EA.US": "comm", "TTWO.US": "comm", "XLC.US": "comm",
+    "00700.HK": "comm", "09888.HK": "comm", "09999.HK": "comm", "01024.HK": "comm",
+    "00941.HK": "comm", "600941.SH": "comm",
+    # 可选消费
+    "AMZN.US": "cons_disc", "TSLA.US": "cons_disc", "HD.US": "cons_disc", "LOW.US": "cons_disc",
+    "MCD.US": "cons_disc", "SBUX.US": "cons_disc", "NKE.US": "cons_disc", "TJX.US": "cons_disc",
+    "BKNG.US": "cons_disc", "ABNB.US": "cons_disc", "MAR.US": "cons_disc", "CMG.US": "cons_disc",
+    "GM.US": "cons_disc", "F.US": "cons_disc", "RIVN.US": "cons_disc", "LULU.US": "cons_disc",
+    "YUMC.US": "cons_disc", "YUM.US": "cons_disc", "BABA.US": "cons_disc", "PDD.US": "cons_disc",
+    "JD.US": "cons_disc", "MELI.US": "cons_disc", "SE.US": "cons_disc", "XLY.US": "cons_disc",
+    "09988.HK": "cons_disc", "03690.HK": "cons_disc", "09618.HK": "cons_disc", "01211.HK": "cons_disc",
+    "02015.HK": "cons_disc", "09868.HK": "cons_disc", "002594.SZ": "cons_disc",
+    # 必选消费
+    "WMT.US": "cons_staples", "COST.US": "cons_staples", "PG.US": "cons_staples", "KO.US": "cons_staples",
+    "PEP.US": "cons_staples", "PM.US": "cons_staples", "MO.US": "cons_staples", "MDLZ.US": "cons_staples",
+    "CL.US": "cons_staples", "TGT.US": "cons_staples", "KR.US": "cons_staples", "GIS.US": "cons_staples",
+    "XLP.US": "cons_staples", "600519.SH": "cons_staples", "000858.SZ": "cons_staples", "600887.SH": "cons_staples",
+    # 金融
+    "BRK.B.US": "financials", "BRK.A.US": "financials", "JPM.US": "financials", "BAC.US": "financials",
+    "WFC.US": "financials", "C.US": "financials", "GS.US": "financials", "MS.US": "financials",
+    "V.US": "financials", "MA.US": "financials", "AXP.US": "financials", "BLK.US": "financials",
+    "SCHW.US": "financials", "SPGI.US": "financials", "MCO.US": "financials", "CB.US": "financials",
+    "PGR.US": "financials", "PYPL.US": "financials", "COIN.US": "financials", "HOOD.US": "financials",
+    "XLF.US": "financials", "00005.HK": "financials", "01299.HK": "financials", "00388.HK": "financials",
+    "02318.HK": "financials", "03968.HK": "financials", "600036.SH": "financials", "601318.SH": "financials",
+    "000001.SZ": "financials",
+    # 医疗保健
+    "LLY.US": "healthcare", "UNH.US": "healthcare", "JNJ.US": "healthcare", "ABBV.US": "healthcare",
+    "MRK.US": "healthcare", "PFE.US": "healthcare", "TMO.US": "healthcare", "ABT.US": "healthcare",
+    "DHR.US": "healthcare", "AMGN.US": "healthcare", "ISRG.US": "healthcare", "GILD.US": "healthcare",
+    "VRTX.US": "healthcare", "REGN.US": "healthcare", "BSX.US": "healthcare", "SYK.US": "healthcare",
+    "BMY.US": "healthcare", "CVS.US": "healthcare", "NVO.US": "healthcare", "XLV.US": "healthcare",
+    "600276.SH": "healthcare", "300760.SZ": "healthcare",
+    # 工业
+    "GE.US": "industrials", "CAT.US": "industrials", "RTX.US": "industrials", "HON.US": "industrials",
+    "UNP.US": "industrials", "UPS.US": "industrials", "DE.US": "industrials", "BA.US": "industrials",
+    "LMT.US": "industrials", "NOC.US": "industrials", "GD.US": "industrials", "ETN.US": "industrials",
+    "UBER.US": "industrials", "WM.US": "industrials", "ADP.US": "industrials", "ADT.US": "industrials",
+    "GEV.US": "industrials", "XLI.US": "industrials",
+    # 能源
+    "XOM.US": "energy", "CVX.US": "energy", "COP.US": "energy", "EOG.US": "energy",
+    "SLB.US": "energy", "MPC.US": "energy", "PSX.US": "energy", "VLO.US": "energy",
+    "OXY.US": "energy", "XLE.US": "energy", "00883.HK": "energy", "601857.SH": "energy",
+    # 材料
+    "LIN.US": "materials", "SHW.US": "materials", "FCX.US": "materials", "NEM.US": "materials",
+    "APD.US": "materials", "ECL.US": "materials", "SCCO.US": "materials", "NUE.US": "materials",
+    "XLB.US": "materials", "COPX.US": "materials", "601899.SH": "materials",
+    # 公用事业
+    "NEE.US": "utilities", "SO.US": "utilities", "DUK.US": "utilities", "CEG.US": "utilities",
+    "VST.US": "utilities", "AEP.US": "utilities", "SRE.US": "utilities", "XLU.US": "utilities",
+    "600900.SH": "utilities",
+    # 房地产
+    "PLD.US": "real_estate", "AMT.US": "real_estate", "EQIX.US": "real_estate", "SPG.US": "real_estate",
+    "O.US": "real_estate", "WELL.US": "real_estate", "DLR.US": "real_estate", "XLRE.US": "real_estate",
+    # 宽基/跨资产 ETF
+    "SPY.US": "broad_etf", "QQQ.US": "broad_etf", "VOO.US": "broad_etf", "IVV.US": "broad_etf",
+    "VTI.US": "broad_etf", "IWM.US": "broad_etf", "DIA.US": "broad_etf", "RSP.US": "broad_etf",
+    "GLD.US": "broad_etf", "IAU.US": "broad_etf", "SLV.US": "broad_etf", "TLT.US": "broad_etf",
+    "IEF.US": "broad_etf", "SHY.US": "broad_etf", "HYG.US": "broad_etf", "LQD.US": "broad_etf",
+    "IBIT.US": "broad_etf", "FBTC.US": "broad_etf", "02800.HK": "broad_etf", "03033.HK": "broad_etf",
+    "510300.SH": "broad_etf", "510500.SH": "broad_etf",
+}
+
+
+def sector_for_symbol(symbol: str, *, asset_type: str = "") -> dict[str, str]:
+    """返回标的所属 GICS 行业分类（未知标的诚实返回 other/未分类，绝不臆测）。"""
+    sym = str(symbol or "").strip().upper()
+    if "." not in sym and sym:
+        sym = f"{sym}.US"
+    code = SYMBOL_SECTOR_MAP.get(sym)
+    if not code and asset_type in {"broad_etf", "commodity_etf", "leveraged_etf"}:
+        code = "broad_etf"
+    code = code or "other"
+    return {"code": code, "label": GICS_SECTOR_LABELS.get(code, "未分类")}

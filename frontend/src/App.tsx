@@ -3,16 +3,22 @@ import {
   Activity,
   ArrowRight,
   Bell,
-  Bot,
   ChevronDown,
   CircleDot,
+  ClipboardCheck,
   Clock3,
+  Code2,
+  FlaskConical,
+  LineChart,
+  List,
+  Loader2,
   Monitor,
   Moon,
   MoreHorizontal,
   Plus,
   Settings2,
   SlidersHorizontal,
+  Smartphone,
   Star,
   Sun,
   Trash2,
@@ -20,11 +26,16 @@ import {
   X,
 } from "lucide-react";
 import Chart from "./Chart";
+import { BufferedNumberInput, NumericFieldRegistry } from "./BufferedNumberInput";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { MacroStripWithGuide } from "./GuidePopover";
 import { MacroRegimeModal, MacroRegimeTrigger } from "./MacroRegimePanel";
+import { ScriptLab } from "./ScriptLab";
 import SettingsPanel from "./Settings";
 import StockInspector, { type InspectorTab } from "./StockInspector";
+import { StrategyLab } from "./StrategyLab";
+import { TaskDock } from "./TaskDock";
+import { type ComputeJobTarget, useComputeJobs } from "./useComputeJobs";
 import WatchlistRail from "./WatchlistRail";
 import {
   api,
@@ -33,7 +44,6 @@ import {
   pricePrefix,
   isValidDashboard,
   ticker,
-  type AgentProviderId,
   type Dashboard,
   type Detail,
   type EvalMode,
@@ -62,6 +72,7 @@ function AllocationEditor({
   const [name, setName] = useState(stock?.name ?? "");
   const [long, setLong] = useState(stock?.long_quantity ?? 0);
   const [short, setShort] = useState(stock?.short_quantity ?? 0);
+  const numRegistryRef = useRef<NumericFieldRegistry>(new NumericFieldRegistry());
   const [watchSleeve, setWatchSleeve] = useState(stock?.watch_sleeve ?? "long");
   const [stop, setStop] = useState(
     (presetStop ?? stock?.long_plan?.stop)?.toString() ?? "",
@@ -128,22 +139,24 @@ function AllocationEditor({
               <div className="field-grid">
                 <label className="field">
                   长期底仓 / 股
-                  <input
-                    type="number"
-                    min="0"
-                    step="any"
+                  <BufferedNumberInput
+                    fieldId="long_qty"
+                    registry={numRegistryRef.current}
+                    min={0}
                     value={long}
-                    onChange={(e) => setLong(Number(e.target.value))}
+                    ariaLabel="长期底仓股数"
+                    onCommit={setLong}
                   />
                 </label>
                 <label className="field">
                   其他仓位 / 股（仅核对）
-                  <input
-                    type="number"
-                    min="0"
-                    step="any"
+                  <BufferedNumberInput
+                    fieldId="short_qty"
+                    registry={numRegistryRef.current}
+                    min={0}
                     value={short}
-                    onChange={(e) => setShort(Number(e.target.value))}
+                    ariaLabel="其他仓位股数"
+                    onCommit={setShort}
                   />
                 </label>
               </div>
@@ -239,6 +252,11 @@ function AllocationEditor({
             className="button primary"
             disabled={busy || !symbol}
             onClick={async () => {
+              const commitRes = numRegistryRef.current.commitAll();
+              if (!commitRes.ok) {
+                notify(commitRes.firstError || "请先修正无效的数值输入");
+                return;
+              }
               setBusy(true);
               try {
                 await api("/allocations", {
@@ -246,8 +264,8 @@ function AllocationEditor({
                   body: JSON.stringify({
                     symbol,
                     name,
-                    long_quantity: long,
-                    short_quantity: short,
+                    long_quantity: commitRes.values.long_qty ?? long,
+                    short_quantity: commitRes.values.short_qty ?? short,
                     watch_only: !held,
                     watch_sleeve: watchSleeve,
                     stop_price: stock?.stop_price ?? null,
@@ -464,39 +482,125 @@ function TopbarMoreMenu({
 
 const lanView = !["127.0.0.1", "localhost"].includes(location.hostname);
 
+type MobileTab = "watchlist" | "chart" | "inspector";
+type WorkspaceView = "monitor" | "backtest";
+type BacktestSubView = "builtin" | "scripts";
+
+function readWorkspaceViewFromHash(): WorkspaceView {
+  if (typeof window === "undefined") return "monitor";
+  const h = window.location.hash.replace(/^#\/?/, "");
+  return h.startsWith("backtest") || h.startsWith("scripts")
+    ? "backtest"
+    : "monitor";
+}
+
+function readBacktestSubViewFromHash(): BacktestSubView {
+  if (typeof window === "undefined") return "builtin";
+  const h = window.location.hash.replace(/^#\/?/, "");
+  return h === "scripts" || h.startsWith("backtest/scripts")
+    ? "scripts"
+    : "builtin";
+}
+
+function readPairCodeFromUrl(): string {
+  try {
+    const raw = new URLSearchParams(location.search).get("pair") ?? "";
+    const digits = raw.replace(/\D/g, "").slice(0, 6);
+    if (digits.length === 6) return `${digits.slice(0, 3)}-${digits.slice(3)}`;
+    return raw.trim();
+  } catch {
+    return "";
+  }
+}
+
 function LanAccess() {
-  const [code, setCode] = useState("");
+  const initialFromUrl = useMemo(() => readPairCodeFromUrl(), []);
+  const [code, setCode] = useState(initialFromUrl);
+  const [deviceName, setDeviceName] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
   return (
-    <main className="modal-shade">
-      <section className="small-modal" aria-labelledby="lan-title">
+    <main className="modal-shade lan-access-shade">
+      <section className="small-modal lan-access-modal" aria-labelledby="lan-title">
         <header className="modal-header">
-          <h2 id="lan-title">SignalDesk 局域网看板</h2>
+          <div>
+            <span className="eyebrow">LAN READ-ONLY PAIR</span>
+            <h2 id="lan-title">SignalDesk 局域网配对</h2>
+          </div>
+          <Smartphone size={22} className="muted" aria-hidden="true" />
         </header>
-        <form onSubmit={async (event) => {
-          event.preventDefault();
-          setBusy(true);
-          setError("");
-          try {
-            await api("/lan/login", { method: "POST", body: JSON.stringify({ code }) });
-            location.reload();
-          } catch (error) {
-            setError(error instanceof Error ? error.message : "连接失败");
-            setBusy(false);
-          }
-        }}>
+        <form
+          onSubmit={async (event) => {
+            event.preventDefault();
+            setBusy(true);
+            setError("");
+            try {
+              await api("/lan/pair", {
+                method: "POST",
+                body: JSON.stringify({
+                  code: code.trim(),
+                  device_name: deviceName.trim(),
+                }),
+              });
+              if (location.search.includes("pair=")) {
+                window.history.replaceState(null, "", location.pathname);
+              }
+              location.reload();
+            } catch (err) {
+              setError(err instanceof Error ? err.message : "配对失败，请重试");
+              setBusy(false);
+            }
+          }}
+        >
           <div className="small-modal-body">
+            {initialFromUrl && (
+              <div className="notice">
+                已从扫码链接自动填入一次性配对码。确认下方信息后点击连接，将记住当前设备 30 天。
+              </div>
+            )}
             <label className="field">
-              局域网访问码
-              <input type="password" value={code} onChange={(event) => setCode(event.target.value)} autoFocus required />
+              6 位一次性配对码（或旧版访问码）
+              <input
+                type="text"
+                inputMode="text"
+                autoComplete="one-time-code"
+                className="lan-pair-input mono"
+                value={code}
+                onChange={(event) => setCode(event.target.value)}
+                placeholder="例如 842-917"
+                autoFocus
+                required
+              />
             </label>
-            <p className="muted">在运行 SignalDesk 的电脑上打开「设置 → 运行与通知」查看访问码。</p>
-            {error && <p role="alert">{error}</p>}
+            <label className="field">
+              设备备注名（可选）
+              <input
+                type="text"
+                maxLength={48}
+                value={deviceName}
+                onChange={(event) => setDeviceName(event.target.value)}
+                placeholder="例如：我的 iPhone / iPad（留空自动识别）"
+              />
+            </label>
+            <p className="muted">
+              在运行 SignalDesk 的电脑上打开「设置 → 局域网配对」，点击「生成配对码」即可扫码或查看 6 位短码。配对成功后将自动记住本设备（服务重启免重连），且仅展示脱敏只读行情，不含股数、成本与资产。
+            </p>
+            {error && (
+              <p className="lan-access-error" role="alert">
+                {error}
+              </p>
+            )}
           </div>
           <footer className="modal-footer">
-            <button type="submit" className="button primary" disabled={busy || !code.trim()}>打开只读看板</button>
+            <span>仅限私有内网 · 只读脱敏</span>
+            <button
+              type="submit"
+              className="button primary"
+              disabled={busy || !code.trim()}
+            >
+              {busy ? "正在验证配对…" : "配对并打开看板"}
+            </button>
           </footer>
         </form>
       </section>
@@ -509,6 +613,30 @@ export default function App() {
   const [needsLanCode, setNeedsLanCode] = useState(false);
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState("");
+  const [isMobile, setIsMobile] = useState<boolean>(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(max-width: 768px)").matches
+      : false,
+  );
+  const [mobileTab, setMobileTab] = useState<MobileTab>("chart");
+  const [workspaceView, setWorkspaceView] = useState<WorkspaceView>(
+    readWorkspaceViewFromHash,
+  );
+  const [backtestSubView, setBacktestSubView] = useState<BacktestSubView>(
+    readBacktestSubViewFromHash,
+  );
+  const [builtinMounted, setBuiltinMounted] = useState<boolean>(
+    () =>
+      readWorkspaceViewFromHash() === "backtest" &&
+      readBacktestSubViewFromHash() === "builtin",
+  );
+  const [scriptLabMounted, setScriptLabMounted] = useState<boolean>(
+    () =>
+      readWorkspaceViewFromHash() === "backtest" &&
+      readBacktestSubViewFromHash() === "scripts",
+  );
+  const [workspaceAnimated, setWorkspaceAnimated] = useState<boolean>(false);
+  const [loadingHistorySym, setLoadingHistorySym] = useState<string | null>(null);
   const [themeMode, setThemeMode] = useState<ThemeMode>(readInitialThemeMode);
   const [systemDark, setSystemDark] = useState<boolean>(() =>
     typeof window !== "undefined" &&
@@ -524,8 +652,22 @@ export default function App() {
   const [selected, setSelected] = useState("NVDA.US");
   const [detail, setDetail] = useState<Detail | null>(null);
   const [settings, setSettings] = useState(false);
+  const [settingsTab, setSettingsTab] = useState("general");
   const [first, setFirst] = useState(!localStorage.getItem("sd-onboarded"));
-  const [toast, setToast] = useState("");
+  const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
+  const [dockJumpSignal, setDockJumpSignal] = useState<{
+    seq: number;
+    subView: "builtin" | "scripts";
+    stageTab?: string;
+  } | null>(null);
+  const computeJobs = useComputeJobs(api, !lanView);
+  const runningBuiltinJob = computeJobs.runningJobs.find(
+    (j) => (j.target?.subView ?? "builtin") === "builtin",
+  );
+  const runningScriptJob = computeJobs.runningJobs.find(
+    (j) => j.target?.subView === "scripts",
+  );
+  const leadRunningJob = computeJobs.runningJobs[0] ?? null;
   const [editor, setEditor] = useState<
     | {
         stock: Stock | null;
@@ -534,7 +676,6 @@ export default function App() {
       }
     | undefined
   >(undefined);
-  const [preview, setPreview] = useState<any>(null);
   const [deliveries, setDeliveries] = useState<any[] | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("summary");
   const [syncingWatchlist, setSyncingWatchlist] = useState(false);
@@ -544,24 +685,198 @@ export default function App() {
   const [liveEvalBusy, setLiveEvalBusy] = useState(false);
   const [verdictExpanded, setVerdictExpanded] = useState(false);
   const lastLiveEvalAtRef = useRef<number>(0);
+  const selectedRef = useRef<string>(selected);
+  const viewReportedAtRef = useRef<Record<string, number>>({});
+  const lastWorkbenchRevRef = useRef<number | null>(null);
+  const cacheWarnedOverLimitRef = useRef(false);
 
   useEffect(() => {
+    selectedRef.current = selected;
     setVerdictExpanded(false);
   }, [selected]);
 
-  const notify = (s: string) => setToast(s);
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return;
+    }
+    const mq = window.matchMedia("(max-width: 768px)");
+    const onChange = (e: MediaQueryListEvent) => setIsMobile(e.matches);
+    setIsMobile(mq.matches);
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    mq.addListener(onChange);
+    return () => mq.removeListener(onChange);
+  }, []);
+
+  useEffect(() => {
+    const onHash = () => {
+      const next = readWorkspaceViewFromHash();
+      const sub = readBacktestSubViewFromHash();
+      setWorkspaceView(next);
+      if (next === "backtest") {
+        setBacktestSubView(sub);
+        if (sub === "scripts") setScriptLabMounted(true);
+        else setBuiltinMounted(true);
+      }
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  const switchBacktestSubView = useCallback((sub: BacktestSubView) => {
+    setBacktestSubView(sub);
+    if (sub === "scripts") setScriptLabMounted(true);
+    else setBuiltinMounted(true);
+    const targetHash = sub === "scripts" ? "#/backtest/scripts" : "#/backtest/builtin";
+    if (window.location.hash !== targetHash) {
+      window.history.replaceState(null, "", targetHash);
+    }
+    window.requestAnimationFrame(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+  }, []);
+
+  const switchWorkspaceView = useCallback(
+    (next: WorkspaceView, subOverride?: BacktestSubView) => {
+      if (next !== workspaceView) {
+        setWorkspaceAnimated(true);
+      }
+      setWorkspaceView(next);
+      if (next === "backtest") {
+        const effSub = subOverride ?? backtestSubView;
+        setBacktestSubView(effSub);
+        if (effSub === "scripts") setScriptLabMounted(true);
+        else setBuiltinMounted(true);
+        const targetHash =
+          effSub === "scripts" ? "#/backtest/scripts" : "#/backtest/builtin";
+        if (window.location.hash !== targetHash) {
+          window.history.replaceState(null, "", targetHash);
+        }
+      } else {
+        if (window.location.hash !== "#/monitor") {
+          window.history.replaceState(null, "", "#/monitor");
+        }
+      }
+      window.requestAnimationFrame(() => {
+        window.dispatchEvent(new Event("resize"));
+      });
+    },
+    [backtestSubView, workspaceView],
+  );
+
+  // 阶段 4：仅实盘可见页下、单标的停留 >= 2 秒才上报一次有效查看热度（60 秒前端节流防刷分）
+  useEffect(() => {
+    if (
+      !selected ||
+      lanView ||
+      workspaceView !== "monitor" ||
+      data?.mode !== "live"
+    ) {
+      return;
+    }
+    const sym = selected;
+    const timer = window.setTimeout(() => {
+      if (document.visibilityState !== "visible") return;
+      const nowMs = Date.now();
+      const prevMs = viewReportedAtRef.current[sym] ?? 0;
+      if (nowMs - prevMs < 60_000) return;
+      viewReportedAtRef.current[sym] = nowMs;
+      api(`/stock/${encodeURIComponent(sym)}/view`, { method: "POST" }).catch(() => {});
+    }, 2000);
+    return () => window.clearTimeout(timer);
+  }, [selected, lanView, workspaceView, data?.mode]);
+
+  useEffect(() => {
+    if (!isMobile || mobileTab !== "chart") return;
+    const raf = window.requestAnimationFrame(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [isMobile, mobileTab]);
+
+  const handleSelectSymbol = useCallback(
+    (sym: string) => {
+      setSelected(sym);
+      if (isMobile) setMobileTab("chart");
+    },
+    [isMobile],
+  );
+
+  const openInspectorTab = useCallback(
+    (tab: InspectorTab) => {
+      setInspectorTab(tab);
+      if (isMobile) setMobileTab("inspector");
+    },
+    [isMobile],
+  );
+
+  const notify = useCallback((s: string) => {
+    const trimmed = s.trim();
+    if (!trimmed) return;
+    setToast({ id: Date.now() + Math.random(), text: trimmed });
+  }, []);
   const runLocal = (action: () => void) => {
     if (lanView) notify("局域网看板为只读，请在主机上操作");
     else action();
   };
-  const openSettings = () => runLocal(() => setSettings(true));
+  const openSettingsTab = (initialTab: string) =>
+    runLocal(() => {
+      setSettingsTab(initialTab);
+      setSettings(true);
+    });
+  const openSettings = () => openSettingsTab("general");
   const openEditor = (value: NonNullable<typeof editor>) => runLocal(() => setEditor(value));
 
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(""), 6500);
+    const t = setTimeout(() => setToast(null), 5500);
     return () => clearTimeout(t);
   }, [toast]);
+
+  // 本机 Agent 操控「策略与回测」工作台时，收到 WebSocket 版本号递增后自动切换并提醒
+  useEffect(() => {
+    if (lanView) return;
+    const meta = data?.workbench_meta;
+    if (!meta) return;
+    const rev = Number(meta.revision ?? 0);
+    if (lastWorkbenchRevRef.current === null) {
+      lastWorkbenchRevRef.current = rev;
+      return;
+    }
+    if (rev <= lastWorkbenchRevRef.current) return;
+    lastWorkbenchRevRef.current = rev;
+    if (meta.navigate_requested) {
+      switchWorkspaceView(
+        "backtest",
+        meta.target_view === "scripts" ? "scripts" : "builtin",
+      );
+    }
+    if (meta.last_summary) {
+      notify(`${meta.last_actor || "Agent"}：${meta.last_summary}`);
+    }
+  }, [data?.workbench_meta, notify, switchWorkspaceView]);
+
+  // 回测日线与持久化仿真缓存超过 512 MB 时，向本机用户发起一次去重清理提醒
+  useEffect(() => {
+    if (lanView) return;
+    const warn = data?.backtest_cache_warning;
+    if (!warn) return;
+    if (warn.over_limit) {
+      if (!cacheWarnedOverLimitRef.current) {
+        cacheWarnedOverLimitRef.current = true;
+        notify(
+          `回测与仿真缓存已占用 ${warn.total_mb.toFixed(1)} MB（超过 ${warn.threshold_mb} MB），可在「设置 → 历史与额度」一键清理`,
+        );
+      }
+    } else {
+      cacheWarnedOverLimitRef.current = false;
+    }
+  }, [data?.backtest_cache_warning, lanView, notify]);
 
   useEffect(() => {
     if (
@@ -582,9 +897,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = resolvedTheme;
-    document.documentElement.dataset.themeMode = themeMode;
-    document.documentElement.style.colorScheme = resolvedTheme;
+    const root = document.documentElement;
+    root.classList.add("theme-switching");
+    root.dataset.theme = resolvedTheme;
+    root.dataset.themeMode = themeMode;
+    root.style.colorScheme = resolvedTheme;
     localStorage.setItem("sd-theme-mode", themeMode);
     localStorage.setItem("sd-theme-v2", resolvedTheme);
     const metaTheme = document.querySelector<HTMLMetaElement>(
@@ -593,6 +910,15 @@ export default function App() {
     if (metaTheme) {
       metaTheme.content = resolvedTheme === "dark" ? "#0b0f14" : "#f8fafc";
     }
+    const raf = window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        root.classList.remove("theme-switching");
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      root.classList.remove("theme-switching");
+    };
   }, [themeMode, resolvedTheme]);
 
   useEffect(() => {
@@ -757,38 +1083,6 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [evalMode, data?.mode, selected, activeQuoteSig, refreshLiveEval]);
 
-  const [selectedAgent, setSelectedAgent] = useState<AgentProviderId | null>(
-    null,
-  );
-  const effectiveAgent = useMemo<AgentProviderId>(() => {
-    if (selectedAgent) return selectedAgent;
-    const hub = data?.channels?.agents;
-    const def: AgentProviderId =
-      hub?.default_agent === "antigravity" ? "antigravity" : "codex";
-    const providers = hub?.providers;
-    if (providers) {
-      if (providers[def]?.configured) return def;
-      const alt: AgentProviderId =
-        def === "antigravity" ? "codex" : "antigravity";
-      if (providers[alt]?.configured) return alt;
-    }
-    return def;
-  }, [selectedAgent, data?.channels]);
-
-  const stockAnalyses = useMemo(
-    () =>
-      (data?.analyses ?? []).filter(
-        (a) =>
-          a.symbol === selected &&
-          a.source === data?.mode &&
-          a.scope === "long_value",
-      ),
-    [data?.analyses, selected, data?.mode],
-  );
-  const analysis = useMemo(
-    () => stockAnalyses.find((a) => (a.agent ?? "codex") === effectiveAgent),
-    [stockAnalyses, effectiveAgent],
-  );
   const currentDetail =
     stock && detail?.stock?.symbol === selected && detail.mode === data?.mode
       ? detail
@@ -895,34 +1189,6 @@ export default function App() {
     }
   }
 
-  async function analyze(agentOverride?: AgentProviderId) {
-    if (!stock) return;
-    const targetAgent = agentOverride ?? effectiveAgent;
-    setSelectedAgent(targetAgent);
-    setInspectorTab("codex");
-    const agentName =
-      targetAgent === "antigravity" ? "Antigravity CLI (ACP)" : "Codex CLI";
-    try {
-      await api(`/analysis/${stock.symbol}`, {
-        method: "POST",
-        body: JSON.stringify({ agent: targetAgent }),
-      });
-      notify(`已手动提交 ${agentName} 复核任务；行情监控继续运行`);
-      await refresh();
-    } catch (e: any) {
-      notify(e.message);
-    }
-  }
-
-  async function showPreview() {
-    if (!stock) return;
-    try {
-      setPreview(await api(`/analysis/preview/${stock.symbol}`));
-    } catch (e: any) {
-      notify(e.message);
-    }
-  }
-
   const closeSettings = () => {
     setSettings(false);
     setFirst(false);
@@ -974,6 +1240,114 @@ export default function App() {
             </span>
             <b>SignalDesk</b>
           </div>
+          {!lanView && (
+            <nav className="workspace-nav-switch" aria-label="主功能区切换">
+              <button
+                type="button"
+                className={workspaceView === "monitor" ? "active" : ""}
+                aria-current={workspaceView === "monitor" ? "page" : undefined}
+                onClick={() => switchWorkspaceView("monitor")}
+              >
+                <LineChart size={13} aria-hidden="true" />
+                <span>看盘与指标</span>
+              </button>
+              {workspaceView === "backtest" ? (
+                <div
+                  className="workspace-sub-switch"
+                  data-active={backtestSubView}
+                  role="tablist"
+                  aria-label="策略与回测子工作台"
+                >
+                  <span className="workspace-sub-thumb" aria-hidden="true" />
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={backtestSubView === "builtin"}
+                    className={backtestSubView === "builtin" ? "active" : ""}
+                    title={
+                      runningBuiltinJob
+                        ? `后台计算中：${runningBuiltinJob.title} (${runningBuiltinJob.progress}%)`
+                        : "策略回测：10 套内置策略 · 组合 · 因子体检"
+                    }
+                    onClick={() => switchBacktestSubView("builtin")}
+                  >
+                    {runningBuiltinJob ? (
+                      <Loader2 size={13} className="spin" aria-hidden="true" />
+                    ) : (
+                      <FlaskConical size={13} aria-hidden="true" />
+                    )}
+                    <span>策略</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={backtestSubView === "scripts"}
+                    className={backtestSubView === "scripts" ? "active" : ""}
+                    title={
+                      runningScriptJob
+                        ? `后台计算中：${runningScriptJob.title} (${runningScriptJob.progress}%)`
+                        : "脚本回测：本地 .py 自由策略 · 沙箱 · 实验账本"
+                    }
+                    onClick={() => switchBacktestSubView("scripts")}
+                  >
+                    {runningScriptJob ? (
+                      <Loader2 size={13} className="spin" aria-hidden="true" />
+                    ) : (
+                      <Code2 size={13} aria-hidden="true" />
+                    )}
+                    <span>脚本</span>
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  title={
+                    leadRunningJob
+                      ? `后台计算中（${computeJobs.runningJobs.length} 项）：${leadRunningJob.title} (${leadRunningJob.progress}%)`
+                      : "进入策略与回测工作台"
+                  }
+                  onClick={() =>
+                    switchWorkspaceView(
+                      "backtest",
+                      leadRunningJob?.target?.subView ?? undefined,
+                    )
+                  }
+                >
+                  {leadRunningJob ? (
+                    <Loader2 size={13} className="spin" aria-hidden="true" />
+                  ) : (
+                    <FlaskConical size={13} aria-hidden="true" />
+                  )}
+                  <span>策略与回测</span>
+                </button>
+              )}
+            </nav>
+          )}
+          {stock && workspaceView === "monitor" && (
+            <button
+              type="button"
+              className="mobile-stock-pill"
+              onClick={() => {
+                switchWorkspaceView("monitor");
+                setMobileTab("watchlist");
+              }}
+              aria-label={`切换标的，当前 ${ticker(stock.symbol)}`}
+            >
+              <b>{ticker(stock.symbol)}</b>
+              <span className="mono">
+                {stock.quote?.last != null
+                  ? unit + fmt(stock.quote.last, 2)
+                  : "—"}
+              </span>
+              {stock.change_percent != null && (
+                <em className={changeClass}>
+                  {stock.change_percent >= 0 ? "+" : ""}
+                  {fmt(stock.change_percent, 1)}%
+                </em>
+              )}
+              <ChevronDown size={13} aria-hidden="true" />
+            </button>
+          )}
           <button
             type="button"
             className={`status-pill-merged ${
@@ -1039,14 +1413,16 @@ export default function App() {
               }
             }}
           />
-          <button
-            type="button"
-            className="button primary top-settings-btn"
-            onClick={openSettings}
-          >
-            <Settings2 size={15} aria-hidden="true" />
-            <span>设置</span>
-          </button>
+          {!lanView && (
+            <button
+              type="button"
+              className="button primary top-settings-btn"
+              onClick={openSettings}
+            >
+              <Settings2 size={15} aria-hidden="true" />
+              <span>设置</span>
+            </button>
+          )}
         </div>
       </header>
 
@@ -1056,21 +1432,31 @@ export default function App() {
         <div className="alert-strip">
           <TriangleAlert size={16} />
           <span>{error || data?.detail}</span>
-          <button type="button" onClick={openSettings}>
-            检查接入
-            <ArrowRight size={14} />
-          </button>
+          {!lanView && (
+            <button type="button" onClick={openSettings}>
+              检查接入
+              <ArrowRight size={14} />
+            </button>
+          )}
         </div>
       )}
 
-      <main className="terminal-grid">
+      <main
+        className={`terminal-grid mobile-tab-${mobileTab} ${
+          workspaceView === "backtest" && !lanView
+            ? "workspace-hidden"
+            : workspaceAnimated
+              ? "workspace-enter-left"
+              : ""
+        }`}
+      >
         <ErrorBoundary compact title="左侧行情列表暂时异常">
           <WatchlistRail
             allStocks={data?.stocks ?? []}
             watchlistGroups={data?.watchlist_groups ?? []}
             watchlistSync={data?.watchlist_sync}
             selected={selected}
-            onSelect={setSelected}
+            onSelect={handleSelectSymbol}
             onToggleFavorite={toggleFavorite}
             onAddWatch={() => openEditor({ stock: null })}
             onSyncWatchlist={syncWatchlist}
@@ -1136,9 +1522,9 @@ export default function App() {
                       )}
                       {stock.pnl_percent != null && (
                         <span
-                          className={`tag-chip ${stock.pnl_percent >= 0 ? "up" : "down"}`}
+                          className={`tag-chip tabular ${stock.pnl_percent >= 0 ? "up" : "down"}`}
                         >
-                          浮盈 {stock.pnl_percent >= 0 ? "+" : ""}
+                          {stock.pnl_percent >= 0 ? "浮盈 +" : "浮亏 "}
                           {fmt(stock.pnl_percent, 1)}%
                         </span>
                       )}
@@ -1204,24 +1590,17 @@ export default function App() {
                   </div>
 
                   <div className="hero-actions">
-                    <button
-                      type="button"
-                      className="button secondary"
-                      onClick={() => openEditor({ stock })}
-                    >
-                      <SlidersHorizontal size={14} />
-                      计划
-                    </button>
-                    <button
-                      type="button"
-                      className="button primary"
-                      onClick={() => setInspectorTab("codex")}
-                      title="打开本地官方 Agent 长期复核面板（Antigravity ACP / Codex）"
-                    >
-                      <Bot size={14} />
-                      AI 复核
-                    </button>
-                    {canDeleteSelected && (
+                    {!lanView && (
+                      <button
+                        type="button"
+                        className="button secondary"
+                        onClick={() => openEditor({ stock })}
+                      >
+                        <SlidersHorizontal size={14} />
+                        计划
+                      </button>
+                    )}
+                    {!lanView && canDeleteSelected && (
                       <button
                         type="button"
                         className="icon-button"
@@ -1395,6 +1774,62 @@ export default function App() {
                         )}
                     </div>
                   )}
+                  {stock.history_meta &&
+                    (stock.history_meta.lazy_pending || stock.history_meta.stale_frozen) && (
+                      <div className="hist-status-banner" role="status">
+                        <span>
+                          {stock.history_meta.lazy_pending
+                            ? `普通自选按需加载（${stock.history_meta.tier}，不自动占长桥历史月度名额）`
+                            : `本地缓存截至 ${stock.history_meta.last_bar_date ?? "上月"}（跨月冷标的免耗额冻结）`}
+                        </span>
+                        {!lanView && (
+                          <button
+                            type="button"
+                            className="bt-link-btn"
+                            disabled={loadingHistorySym === stock.symbol}
+                            onClick={async () => {
+                              const sym = stock.symbol;
+                              setLoadingHistorySym(sym);
+                              try {
+                                const r = await api<{ detail?: string }>(
+                                  `/stock/${encodeURIComponent(sym)}/history/load`,
+                                  { method: "POST", timeoutMs: 45000 },
+                                );
+                                notify(r?.detail || `已更新 ${ticker(sym)} 历史日线`);
+                                const d = await api<Detail>(
+                                  `/stock/${encodeURIComponent(sym)}?timeframe=day&session=regular`,
+                                );
+                                if (selectedRef.current === sym) {
+                                  setDetail(d);
+                                }
+                                if (d?.stock) {
+                                  setData((prev) =>
+                                    prev
+                                      ? {
+                                          ...prev,
+                                          stocks: prev.stocks.map((s) =>
+                                            s.symbol === sym ? d.stock : s,
+                                          ),
+                                        }
+                                      : prev,
+                                  );
+                                }
+                              } catch (e: any) {
+                                notify(e.message || "加载历史 K 线失败");
+                              } finally {
+                                setLoadingHistorySym((cur) => (cur === sym ? null : cur));
+                              }
+                            }}
+                          >
+                            {loadingHistorySym === stock.symbol
+                              ? "拉取中…"
+                              : stock.history_meta.lazy_pending
+                                ? "加载历史 K 线"
+                                : "点击更新"}
+                          </button>
+                        )}
+                      </div>
+                    )}
                   {stock.extended_hours?.available &&
                     stock.extended_hours.is_live_session &&
                     stock.extended_hours.price != null && (
@@ -1471,7 +1906,7 @@ export default function App() {
                           <button
                             type="button"
                             className={`ext-strip-alert level-${stock.extended_hours.alert_level}`}
-                            onClick={() => setInspectorTab("summary")}
+                            onClick={() => openInspectorTab("summary")}
                             title={stock.extended_hours.triggers.join("；")}
                           >
                             {stock.extended_hours.liquid
@@ -1498,6 +1933,7 @@ export default function App() {
                     liveEvalRow={isLiveEvalActive ? (activeLiveEval?.live_row ?? null) : null}
                     theme={resolvedTheme}
                     reverse={reverse}
+                    isMobile={isMobile}
                   />
                 </ErrorBoundary>
               </div>
@@ -1553,10 +1989,6 @@ export default function App() {
               }
             }}
             onRefreshLiveEval={refreshLiveEval}
-            activeAgent={effectiveAgent}
-            onSelectAgent={setSelectedAgent}
-            analysis={analysis}
-            stockAnalyses={stockAnalyses}
             events={data?.events ?? []}
             channels={data?.channels}
             mode={data?.mode ?? "demo"}
@@ -1571,9 +2003,7 @@ export default function App() {
                 presetTarget: sellLow ?? undefined,
               })
             }
-            onAnalyze={analyze}
-            onPreview={showPreview}
-            onSelectSymbol={setSelected}
+            onSelectSymbol={handleSelectSymbol}
             onOpenDeliveries={async () => {
               try {
                 setDeliveries(await api("/deliveries"));
@@ -1586,8 +2016,187 @@ export default function App() {
         </ErrorBoundary>
       </main>
 
+      {!lanView && (builtinMounted || scriptLabMounted) && Boolean(data) && (
+        <main
+          className={`bt-page-host ${
+            workspaceView === "backtest"
+              ? workspaceAnimated
+                ? "workspace-enter-right"
+                : ""
+              : "workspace-hidden"
+          }`}
+          aria-label="策略与回测独立工作台"
+        >
+          <div
+            className="bt-mobile-subview-bar"
+            data-active={backtestSubView}
+            role="tablist"
+            aria-label="移动端回测模式切换"
+          >
+            <div className="bt-mobile-subview-track" data-active={backtestSubView}>
+              <span className="bt-mobile-subview-thumb" aria-hidden="true" />
+              <button
+                type="button"
+                role="tab"
+                aria-selected={backtestSubView === "builtin"}
+                className={`bt-subview-tab ${backtestSubView === "builtin" ? "active" : ""}`}
+                onClick={() => switchBacktestSubView("builtin")}
+              >
+                <FlaskConical size={14} aria-hidden="true" />
+                <strong>策略回测</strong>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={backtestSubView === "scripts"}
+                className={`bt-subview-tab ${backtestSubView === "scripts" ? "active" : ""}`}
+                onClick={() => switchBacktestSubView("scripts")}
+              >
+                <Code2 size={14} aria-hidden="true" />
+                <strong>脚本回测</strong>
+              </button>
+            </div>
+          </div>
+
+          {builtinMounted && (
+            <div
+              className={`bt-subpage-pane ${
+                backtestSubView === "builtin" ? "is-active pane-from-left" : "workspace-hidden"
+              }`}
+            >
+              <ErrorBoundary title="策略回测工作台暂时异常">
+                <StrategyLab
+                  active={workspaceView === "backtest" && backtestSubView === "builtin"}
+                  api={api}
+                  stocks={data?.stocks ?? []}
+                  watchlistGroups={data?.watchlist_groups ?? []}
+                  selectedSymbol={selected}
+                  workbenchMeta={data?.workbench_meta ?? null}
+                  theme={resolvedTheme}
+                  reverse={reverse}
+                  isMobile={isMobile}
+                  computeJobs={computeJobs}
+                  notify={notify}
+                  jumpSignal={
+                    dockJumpSignal?.subView === "builtin" ? dockJumpSignal : null
+                  }
+                  onJumpMonitor={(sym) => {
+                    setSelected(sym);
+                    switchWorkspaceView("monitor");
+                    if (isMobile) setMobileTab("chart");
+                  }}
+                  agentApiEnabled={data?.channels?.agent_api?.enabled !== false}
+                  onOpenAgentSettings={() => openSettingsTab("agent_api")}
+                />
+              </ErrorBoundary>
+            </div>
+          )}
+
+          {scriptLabMounted && (
+            <div
+              className={`bt-subpage-pane ${
+                backtestSubView === "scripts" ? "is-active pane-from-right" : "workspace-hidden"
+              }`}
+            >
+              <ErrorBoundary title="脚本回测工作台暂时异常">
+                <ScriptLab
+                  active={workspaceView === "backtest" && backtestSubView === "scripts"}
+                  api={api}
+                  theme={resolvedTheme}
+                  reverse={reverse}
+                  isMobile={isMobile}
+                  workbenchMeta={data?.workbench_meta ?? null}
+                  computeJobs={computeJobs}
+                  notify={notify}
+                  jumpSignal={
+                    dockJumpSignal?.subView === "scripts" ? dockJumpSignal : null
+                  }
+                  agentApiEnabled={data?.channels?.agent_api?.enabled !== false}
+                  onOpenAgentSettings={() => openSettingsTab("agent_api")}
+                />
+              </ErrorBoundary>
+            </div>
+          )}
+        </main>
+      )}
+
+      <nav
+        className={`mobile-bottom-nav ${!lanView ? "four-cols" : ""}`}
+        aria-label="移动端主视图导航"
+      >
+        <button
+          type="button"
+          className={`mobile-nav-btn ${
+            workspaceView === "monitor" && mobileTab === "watchlist" ? "active" : ""
+          }`}
+          aria-current={
+            workspaceView === "monitor" && mobileTab === "watchlist" ? "page" : undefined
+          }
+          onClick={() => {
+            switchWorkspaceView("monitor");
+            setMobileTab("watchlist");
+          }}
+        >
+          <List size={18} aria-hidden="true" />
+          <span>
+            自选{data?.stocks?.length ? ` (${data.stocks.length})` : ""}
+          </span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-nav-btn ${
+            workspaceView === "monitor" && mobileTab === "chart" ? "active" : ""
+          }`}
+          aria-current={
+            workspaceView === "monitor" && mobileTab === "chart" ? "page" : undefined
+          }
+          onClick={() => {
+            switchWorkspaceView("monitor");
+            setMobileTab("chart");
+          }}
+        >
+          <LineChart size={18} aria-hidden="true" />
+          <span>{stock ? `K线 · ${ticker(stock.symbol)}` : "K线"}</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-nav-btn ${
+            workspaceView === "monitor" && mobileTab === "inspector" ? "active" : ""
+          }`}
+          aria-current={
+            workspaceView === "monitor" && mobileTab === "inspector" ? "page" : undefined
+          }
+          onClick={() => {
+            switchWorkspaceView("monitor");
+            setMobileTab("inspector");
+          }}
+        >
+          <ClipboardCheck size={18} aria-hidden="true" />
+          <span>研判</span>
+          {(data?.summary?.risk_count ?? 0) > 0 && (
+            <i className="mobile-nav-dot" aria-hidden="true" />
+          )}
+        </button>
+        {!lanView && (
+          <button
+            type="button"
+            className={`mobile-nav-btn ${workspaceView === "backtest" ? "active" : ""}`}
+            aria-current={workspaceView === "backtest" ? "page" : undefined}
+            onClick={() => switchWorkspaceView("backtest")}
+          >
+            <FlaskConical size={18} aria-hidden="true" />
+            <span>回测</span>
+          </button>
+        )}
+      </nav>
+
       {settings && (
-        <SettingsPanel onClose={closeSettings} notify={notify} first={first} />
+        <SettingsPanel
+          onClose={closeSettings}
+          notify={notify}
+          first={first}
+          initialTab={settingsTab}
+        />
       )}
 
       {editor && (
@@ -1599,66 +2208,6 @@ export default function App() {
           onSaved={refresh}
           notify={notify}
         />
-      )}
-
-      {preview && (
-        <div
-          className="modal-shade"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setPreview(null);
-          }}
-        >
-          <section
-            className="small-modal preview-modal"
-            role="dialog"
-            aria-label="Agent脱敏发送预览"
-          >
-            <header className="modal-header">
-              <div>
-                <h2>Agent 脱敏发送预览</h2>
-              </div>
-              <button
-                type="button"
-                className="icon-button"
-                onClick={() => setPreview(null)}
-                aria-label="关闭预览"
-              >
-                <X size={20} />
-              </button>
-            </header>
-            <p className="notice preview-notice">
-              以下白名单脱敏内容将通过官方本地协议发送给当前所选 Agent（
-              {effectiveAgent === "antigravity"
-                ? "Antigravity CLI · ACP"
-                : "Codex CLI · exec"}
-              ）；不包含账户标识、股数、金额、成本或成交流水。
-            </p>
-            <pre>{JSON.stringify(preview, null, 2)}</pre>
-            <footer className="modal-footer">
-              <span>当前股票 {ticker(selected)}</span>
-              <button
-                type="button"
-                className="button secondary"
-                onClick={() => setPreview(null)}
-              >
-                关闭
-              </button>
-              <button
-                type="button"
-                className="button primary"
-                onClick={() => {
-                  setPreview(null);
-                  analyze(effectiveAgent);
-                }}
-              >
-                {effectiveAgent === "antigravity"
-                  ? "立即用 Antigravity 复核"
-                  : "立即用 Codex 复核"}
-                <ArrowRight size={15} />
-              </button>
-            </footer>
-          </section>
-        </div>
       )}
 
       {deliveries && (
@@ -1713,17 +2262,41 @@ export default function App() {
       {macroOpen && (
         <MacroRegimeModal
           macro={data?.macro}
+          stocks={data?.stocks ?? []}
+          portfolioRisk={data?.portfolio_risk}
+          onSelectSymbol={(sym) => {
+            handleSelectSymbol(sym);
+            setMacroOpen(false);
+          }}
           onClose={() => setMacroOpen(false)}
         />
       )}
 
+      {!lanView && (
+        <TaskDock
+          jobs={computeJobs.jobs}
+          onCancelOrDismiss={(jobId) => void computeJobs.cancelOrDismiss(jobId)}
+          onClearFinished={() => void computeJobs.clearFinished()}
+          onJumpTarget={(target: ComputeJobTarget) => {
+            switchWorkspaceView("backtest", target.subView);
+            if (target.stageTab) {
+              setDockJumpSignal({
+                seq: Date.now() + Math.random(),
+                subView: target.subView,
+                stageTab: target.stageTab,
+              });
+            }
+          }}
+        />
+      )}
+
       {toast && (
-        <div className="toast" role="status">
+        <div className="toast" role="status" key={toast.id}>
           <CircleDot size={17} />
-          <span>{toast}</span>
+          <span>{toast.text}</span>
           <button
             type="button"
-            onClick={() => setToast("")}
+            onClick={() => setToast(null)}
             aria-label="关闭提示"
           >
             <X size={16} />

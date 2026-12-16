@@ -559,6 +559,7 @@ function Chart({
   liveEvalRow = null,
   theme,
   reverse,
+  isMobile = false,
 }: {
   detail: Detail | null;
   liveQuote?: Stock["quote"];
@@ -567,6 +568,7 @@ function Chart({
   liveEvalRow?: ChartRow | null;
   theme: string;
   reverse: boolean;
+  isMobile?: boolean;
 }) {
   const zone = detail?.stock.market.timezone ?? "Asia/Shanghai";
   const dateFmt = useMemo(() => new Intl.DateTimeFormat("sv-SE", { timeZone: zone }), [zone]);
@@ -592,8 +594,15 @@ function Chart({
   const [showRsi, setShowRsi] = useState(false);
   const [showCost, setShowCost] = useState(true);
   const [showForecast, setShowForecast] = useState(true);
-  const [showVolumeProfile, setShowVolumeProfile] = useState(true);
+  const userToggledVpRef = useRef(false);
+  const [showVolumeProfile, setShowVolumeProfile] = useState(() => !isMobile);
   const [showWaveTrend, setShowWaveTrend] = useState(true);
+
+  useEffect(() => {
+    if (!userToggledVpRef.current) {
+      setShowVolumeProfile(!isMobile);
+    }
+  }, [isMobile]);
   const [activeRange, setActiveRange] = useState<number>(() =>
     sharedViewWindow.spanBars === 0
       ? 0
@@ -931,6 +940,7 @@ function Chart({
       showWaveTrend,
       theme,
       reverse,
+      isMobile,
       retrySeq,
     ]);
 
@@ -1120,7 +1130,7 @@ function Chart({
           label: {
             show: true,
             position: "insideEndTop",
-            offset: shiftLeft ? [-124, 0] : [0, 0],
+            offset: shiftLeft ? [isMobile ? -54 : -124, 0] : [0, 0],
             color: breakoutColor,
             backgroundColor: labelBg,
             borderColor: breakoutColor,
@@ -1144,7 +1154,7 @@ function Chart({
           label: {
             show: true,
             position: "insideEndBottom",
-            offset: shiftLeft ? [-124, 0] : [0, 0],
+            offset: shiftLeft ? [isMobile ? -54 : -124, 0] : [0, 0],
             color: defenseColor,
             backgroundColor: labelBg,
             borderColor: defenseColor,
@@ -1188,7 +1198,7 @@ function Chart({
               borderType: "dashed",
             },
             label: {
-              show: true,
+              show: !isMobile,
               position: "insideLeft",
               color: dark ? "#34d399" : "#047857",
               fontSize: 12,
@@ -1211,7 +1221,7 @@ function Chart({
               borderType: "dashed",
             },
             label: {
-              show: true,
+              show: !isMobile,
               position: "insideLeft",
               color: dark ? "#93c5fd" : "#1e40af",
               fontSize: 12,
@@ -1726,7 +1736,7 @@ function Chart({
       },
       tooltip: {
         trigger: "axis",
-        triggerOn: "mousemove",
+        triggerOn: isMobile ? "mousemove|click" : "mousemove",
         transitionDuration: 0,
         axisPointer: { type: "cross" },
         confine: true,
@@ -1787,8 +1797,8 @@ function Chart({
         label: { backgroundColor: dark ? "#33475e" : "#1e40af", fontSize: 12 },
       },
       grid: panes.map((p) => ({
-        left: 14,
-        right: 80,
+        left: isMobile ? 6 : 14,
+        right: isMobile ? 56 : 80,
         top: p.top,
         height: p.height,
       })),
@@ -1804,7 +1814,10 @@ function Chart({
           color: axis,
           fontSize: 12,
           hideOverlap: true,
-          margin: 8,
+          margin: isMobile ? 6 : 8,
+          formatter: isMobile
+            ? (val: string) => (val.length >= 10 ? val.slice(5) : val)
+            : undefined,
         },
         splitLine: { show: false },
         axisPointer: {
@@ -1818,7 +1831,7 @@ function Chart({
         scale: p.kind !== "vol",
         gridIndex: i,
         position: "right",
-        splitNumber: p.kind === "price" ? 5 : 2,
+        splitNumber: p.kind === "price" ? (isMobile ? 4 : 5) : 2,
         boundaryGap: undefined,
         min:
           p.kind === "rsi" || p.kind === "vol"
@@ -1839,7 +1852,7 @@ function Chart({
         axisLabel: {
           color: axis,
           fontSize: 12,
-          margin: 12,
+          margin: isMobile ? 6 : 12,
           formatter: (v: number) =>
             p.kind === "vol"
               ? formatVolume(v)
@@ -1856,6 +1869,10 @@ function Chart({
           xAxisIndex: panes.map((_, i) => i),
           startValue: left,
           endValue: right,
+          zoomOnMouseWheel: !isMobile,
+          moveOnMouseMove: true,
+          moveOnMouseWheel: false,
+          preventDefaultMouseMove: !isMobile,
         },
       ],
       series,
@@ -1883,6 +1900,7 @@ function Chart({
     showWaveTrend,
     theme,
     reverse,
+    isMobile,
     retrySeq,
   ]);
 
@@ -2046,7 +2064,10 @@ function Chart({
             <button
               type="button"
               className={showVolumeProfile ? "active" : ""}
-              onClick={() => setShowVolumeProfile(!showVolumeProfile)}
+              onClick={() => {
+                userToggledVpRef.current = true;
+                setShowVolumeProfile(!showVolumeProfile);
+              }}
               title="显示/隐藏右侧 126 日筹码分布直方图与主筹码峰（POC）"
             >
               筹码

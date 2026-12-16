@@ -131,3 +131,85 @@ def test_startup_toggle_writes_current_user_command_and_can_disable(monkeypatch)
     assert "pythonw.exe" in values["SignalDesk"] and "--background" in values["SignalDesk"]
     assert not startup.set_enabled(False)["enabled"]
     assert not values
+
+
+def test_tray_exit_escalates_force_exit_and_closes_listener_when_server_stuck(monkeypatch):
+    import threading
+
+    shutdown_called = []
+    listener_closed = []
+    unblock = threading.Event()
+
+    class FakeServer:
+        def __init__(self):
+            self.config = SimpleNamespace(port=8765)
+            self.started = True
+            self.should_exit = False
+            self.force_exit = False
+
+        def run(self, sockets=None):
+            unblock.wait(timeout=3.0)
+
+    class FakeListener:
+        def close(self):
+            listener_closed.append(True)
+
+    class FakeIcon:
+        def __init__(self, name, img, title, menu):
+            self.title = title
+            self.menu = menu
+            self.visible = False
+
+        def stop(self):
+            pass
+
+        def run(self, setup):
+            # 模拟点击「退出并停止监控」菜单项
+            quit_item = self.menu[-1]
+            quit_item.action(self, quit_item)
+
+    class FakeMenuItem:
+        def __init__(self, text, action, **kwargs):
+            self.text = text
+            self.action = action
+
+    class FakeMenu(list):
+        SEPARATOR = object()
+
+        def __init__(self, *items):
+            super().__init__(items)
+
+    fake_pystray = SimpleNamespace(Icon=FakeIcon, Menu=FakeMenu, MenuItem=FakeMenuItem)
+    monkeypatch.setitem(sys.modules, "pystray", fake_pystray)
+    monkeypatch.setattr(desktop, "icon_image", lambda color="#6de0bc": object())
+
+    monitor = SimpleNamespace(
+        status="demo",
+        settings=SimpleNamespace(pause_ordinary=False),
+        notifications=SimpleNamespace(desktop=SimpleNamespace(sender=None)),
+    )
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            monitor=monitor,
+            begin_shutdown=lambda: shutdown_called.append(True),
+        )
+    )
+    server = FakeServer()
+    listener = FakeListener()
+    try:
+        clean = desktop.run_tray(
+            app,
+            server,
+            listener,
+            background=True,
+            graceful_timeout=0.1,
+            force_timeout=0.1,
+        )
+    finally:
+        unblock.set()
+
+    assert clean is False
+    assert len(shutdown_called) >= 1
+    assert server.should_exit is True
+    assert server.force_exit is True
+    assert listener_closed == [True]

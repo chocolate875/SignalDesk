@@ -241,7 +241,7 @@ def test_extended_quote_push_never_overwrites_regular_price_or_rating(tmp_path):
     assert after["wave_trend"]["trend"]["direction"] == before["wave_trend"]["trend"]["direction"]
 
 
-def test_api_bootstrap_and_safe_snapshot_expose_extended_hours_without_private_leaks(tmp_path):
+def test_api_bootstrap_and_agent_scope_expose_extended_hours_without_private_leaks(tmp_path):
     app = create_app(tmp_path, background=False)
     with TestClient(app) as client:
         boot = client.get("/api/bootstrap")
@@ -250,10 +250,11 @@ def test_api_bootstrap_and_safe_snapshot_expose_extended_hours_without_private_l
         assert "extended_hours" in nvda
         assert nvda["extended_hours"]["available"] is True
 
-        prev = client.get("/api/analysis/preview/NVDA.US")
-        assert prev.status_code == 200
-        snap = prev.json()
-        assert snap["extended_hours"]["available"] is True
-        assert snap["extended_hours"]["price"] is not None
+        agent_client = TestClient(app)
+        assert agent_client.get("/api/agent/bootstrap").status_code == 200
+        detail = agent_client.get("/api/stock/NVDA.US").json()
+        stock = detail["stock"]
+        assert stock["extended_hours"]["available"] is True
+        assert stock["extended_hours"]["price"] is not None
         for secret_key in ("cost_price", "broker_quantity", "long_quantity", "net_assets"):
-            assert secret_key not in snap
+            assert secret_key not in stock

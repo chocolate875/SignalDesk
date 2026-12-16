@@ -264,3 +264,64 @@ def test_factor_eval_and_safe_snapshot_privacy():
     assert "cost_price" not in dumped
     assert "110.25" not in dumped
     assert "net_assets" not in dumped
+
+
+def test_vol_accel_regime_shift_and_portfolio_correlation_risk():
+    from signaldesk.factors import compute_portfolio_correlation_risk
+
+    now = datetime(2027, 10, 1, 22, 0, tzinfo=timezone.utc)
+    rules = RuleSettings()
+
+    # 1) 波动率加速比（HV10/HV60）：前 80 天极平稳，末 10 天波动率骤增 -> vol_regime_shift=True
+    calm_rets = [0.002 if i % 2 == 0 else -0.0015 for i in range(90)]
+    shock_rets = calm_rets[:-10] + [0.045, -0.052, 0.038, -0.048, 0.041, -0.049, 0.036, -0.044, 0.039, -0.051]
+    calm_frame = enrich(_build_bars_from_returns(calm_rets), "day", now, rules)
+    shock_frame = enrich(_build_bars_from_returns(shock_rets), "day", now, rules)
+
+    f_calm = compute_academic_factors(calm_frame)
+    f_shock = compute_academic_factors(shock_frame)
+    assert f_calm["yang_zhang_hv10_pct"] is not None
+    assert f_calm["vol_accel_ratio"] is not None
+    assert f_calm["vol_regime_shift"] is False
+    assert f_shock["vol_accel_ratio"] is not None and f_shock["vol_accel_ratio"] >= 1.6
+    assert f_shock["vol_regime_shift"] is True
+    assert f_shock["ret_5d_pct"] is not None
+
+    # 2) 组合隐形同源风险：高相关同源池 vs 独立分散池
+    rng = np.random.default_rng(20261207)
+    common_factor = rng.normal(0.0005, 0.018, 90)
+    clustered_frames = {}
+    names = {}
+    for idx, sym in enumerate(("NVDA.US", "AMD.US", "AVGO.US", "MRVL.US", "SMH.US")):
+        idio = rng.normal(0.0, 0.004, 90)
+        rets = list(np.clip(common_factor + idio, -0.15, 0.15))
+        clustered_frames[sym] = enrich(_build_bars_from_returns(rets, start_price=100.0 + idx * 10), "day", now, rules)
+        names[sym] = f"Chip-{idx}"
+
+    risk_high = compute_portfolio_correlation_risk(clustered_frames, names)
+    assert risk_high["available"] is True
+    assert risk_high["symbol_count"] == 5
+    assert risk_high["level"] == "high"
+    assert risk_high["effective_factors"] is not None and risk_high["effective_factors"] < 2.2
+    assert len(risk_high["clusters"]) >= 3
+    assert risk_high["clusters"][0]["corr"] >= 0.72
+
+    # 独立正交收益序列：应评定为跨因子较分散且无高相关聚簇
+    indep_frames = {}
+    t_grid = np.linspace(0, 8 * np.pi, 90)
+    indep_series = [
+        np.sin(t_grid) * 0.015,
+        np.cos(t_grid) * 0.015,
+        np.sin(2 * t_grid + 0.5) * 0.015,
+        np.cos(2 * t_grid + 0.7) * 0.015,
+        np.sin(3 * t_grid + 1.1) * 0.015,
+    ]
+    for idx, rets_arr in enumerate(indep_series):
+        sym = f"DIV{idx}.US"
+        indep_frames[sym] = enrich(_build_bars_from_returns(list(rets_arr)), "day", now, rules)
+
+    risk_div = compute_portfolio_correlation_risk(indep_frames)
+    assert risk_div["available"] is True
+    assert risk_div["level"] == "diversified"
+    assert risk_div["effective_factors"] is not None and risk_div["effective_factors"] >= 4.0
+    assert risk_div["clusters"] == []

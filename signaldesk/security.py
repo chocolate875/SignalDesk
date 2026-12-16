@@ -7,13 +7,60 @@ import secrets
 from pathlib import Path
 
 
+def default_system_data_directory() -> Path:
+    if os.name == "nt":
+        return Path(os.environ["LOCALAPPDATA"]) / "SignalDesk"
+    return Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "signaldesk"
+
+
 def data_directory() -> Path:
     override = os.environ.get("SIGNALDESK_DATA_DIR")
     if override:
         return Path(override).expanduser().resolve()
-    if os.name == "nt":
-        return Path(os.environ["LOCALAPPDATA"]) / "SignalDesk"
-    return Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "signaldesk"
+    return default_system_data_directory()
+
+
+def project_root() -> Path | None:
+    """定位仓库根目录（含 pyproject.toml 与 signaldesk 包）；若为只读打包安装则返回 None。"""
+    candidate = Path(__file__).resolve().parent.parent
+    if (candidate / "pyproject.toml").is_file() and (candidate / "signaldesk").is_dir():
+        return candidate
+    return None
+
+
+def default_strategies_directory(data_dir: Path | None = None) -> Path:
+    """默认本地 Python 策略目录：正常项目运行落在 <项目根目录>/strategies（被 .gitignore 忽略）；
+    当使用 SIGNALDESK_DATA_DIR 或测试临时目录隔离运行时落在 <data_dir>/strategies，避免污染用户策略。
+    """
+    env_override = os.environ.get("SIGNALDESK_STRATEGIES_DIR", "").strip()
+    if env_override:
+        return Path(env_override).expanduser().resolve()
+    if os.environ.get("SIGNALDESK_DATA_DIR", "").strip():
+        return (data_dir or data_directory()).resolve() / "strategies"
+    if data_dir is not None:
+        try:
+            if data_dir.resolve() != default_system_data_directory().resolve():
+                return data_dir.resolve() / "strategies"
+        except OSError:
+            return data_dir / "strategies"
+    root = project_root()
+    if root is not None:
+        return (root / "strategies").resolve()
+    return default_system_data_directory().resolve() / "strategies"
+
+
+def resolve_strategies_directory(data_dir: Path | None = None, custom_dir: str | None = None) -> Path:
+    """解析生效的 Python 策略目录：优先自定义路径（相对路径基于项目根目录），留空走默认目录。"""
+    raw = str(custom_dir or "").strip()
+    if not raw:
+        return default_strategies_directory(data_dir)
+    if "\x00" in raw or "\n" in raw or "\r" in raw:
+        raise ValueError("策略目录路径包含非法控制字符")
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        anchor = project_root() or (data_dir or data_directory())
+        candidate = anchor / candidate
+    return candidate.resolve()
 
 
 class _Blob(ctypes.Structure):
@@ -127,6 +174,24 @@ def safe_child_environment() -> dict[str, str]:
     return {key: value for key, value in os.environ.items() if key.upper() in allowed}
 
 
+def strategy_worker_environment(temp_dir: str) -> dict[str, str]:
+    """专为本地 Python 策略沙箱子进程设计的极简环境变量（彻底剥离 LLM Key、AppData 与用户目录）。"""
+    allowed = {
+        "PATH",
+        "SYSTEMROOT",
+        "WINDIR",
+        "LANG",
+        "LC_ALL",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+    }
+    env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
+    env["TEMP"] = temp_dir
+    env["TMP"] = temp_dir
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
 def safe_snapshot(
     stock: dict,
     mode: str,
@@ -139,15 +204,12 @@ def safe_snapshot(
     summaries = stock.get("summaries", {})
     plan = stock.get("long_plan", {})
     close = plan.get("close")
-    plan_context = {k: plan.get(k) for k in ("status", "as_of", "basis", "watch_only")}
+    # 独立标的视角：仅传递用户主动设定的计划价距离，不传持仓状态/模拟仓位占比，避免 AI 围绕模拟账户仓位做无效发散
+    plan_context = {k: plan.get(k) for k in ("as_of", "basis")}
     for level in ("stop", "target"):
         plan_context[f"{level}_distance_percent"] = (
             (close / plan[level] - 1) * 100 if close and plan.get(level) else None
         )
-    weight = stock.get("weight_percent")
-    if weight is not None and stock.get("broker_quantity"):
-        long_qty = stock.get("long_quantity")
-        weight = weight * long_qty / stock["broker_quantity"] if long_qty is not None else None
     research = stock.get("research", {})
     instrument = stock.get("instrument") or {}
     is_fund = bool(instrument.get("is_fund"))
@@ -235,12 +297,40 @@ def safe_snapshot(
         if is_fund and fund_metrics
         else {},
         "investment_horizon": "long",
-        "long_position_assigned": "long" in stock.get("sleeves", []) and not stock.get("watch_only"),
-        "position_weight_percent": weight if stock.get("reconciled", True) else None,
+        "position_agnostic": True,
         "long_plan": plan_context,
         "forecast": {
             "rating": {
-                k: rating.get(k) for k in ("code", "label", "score", "confidence")
+                **{k: rating.get(k) for k in ("code", "label", "score", "confidence")},
+                **(
+                    {
+                        "loss_profile": {
+                            k: (rating.get("loss_profile") or {}).get(k)
+                            for k in ("is_unprofitable", "tier", "label", "pb", "high_52w_ratio", "caution")
+                        }
+                    }
+                    if rating.get("loss_profile")
+                    else {}
+                ),
+                **(
+                    {
+                        "cooling_off": {
+                            k: (rating.get("cooling_off") or {}).get(k)
+                            for k in (
+                                "active",
+                                "stock_shock",
+                                "macro_only",
+                                "reasons",
+                                "vol_accel_ratio",
+                                "vol_regime_shift",
+                                "max_drop_atr_3d",
+                                "macro_shock_code",
+                            )
+                        }
+                    }
+                    if rating.get("cooling_off")
+                    else {}
+                ),
             },
             "levels": {
                 k: levels.get(k)
@@ -304,8 +394,12 @@ def safe_snapshot(
             for k in (
                 "available",
                 "window_days",
+                "yang_zhang_hv10_pct",
                 "yang_zhang_hv20_pct",
                 "yang_zhang_hv60_pct",
+                "vol_accel_ratio",
+                "vol_regime_shift",
+                "ret_5d_pct",
                 "high_52w",
                 "high_52w_ratio",
                 "drawdown_52w_pct",
@@ -426,6 +520,14 @@ def safe_snapshot(
                     k: (macro.get("real_rate") or {}).get(k)
                     for k in ("ten_year_real", "as_of", "fresh", "change_21d_bp")
                 },
+                "vix_term": (
+                    {
+                        k: (macro.get("vix_term") or {}).get(k)
+                        for k in ("vix", "vix3m", "ratio", "spread", "state", "label", "inverted")
+                    }
+                    if macro.get("vix_term")
+                    else {}
+                ),
                 "pillars": [
                     {
                         k: p.get(k)
@@ -443,6 +545,40 @@ def safe_snapshot(
                     for p in (macro.get("pillars") or [])
                     if isinstance(p, dict)
                 ],
+                "sectors": (
+                    {
+                        "available": bool((macro.get("sectors") or {}).get("available")),
+                        "as_of": (macro.get("sectors") or {}).get("as_of"),
+                        "summary": (macro.get("sectors") or {}).get("summary"),
+                        "breadth": (macro.get("sectors") or {}).get("breadth"),
+                        "style": (macro.get("sectors") or {}).get("style"),
+                        "leaders": [
+                            {k: item.get(k) for k in ("symbol", "name", "ret_20d_pct", "rs_20d_pct")}
+                            for item in ((macro.get("sectors") or {}).get("leaders") or [])[:3]
+                        ],
+                        "laggards": [
+                            {k: item.get(k) for k in ("symbol", "name", "ret_20d_pct", "rs_20d_pct")}
+                            for item in ((macro.get("sectors") or {}).get("laggards") or [])[:3]
+                        ],
+                    }
+                    if macro.get("sectors")
+                    else {}
+                ),
+                "cross_asset": (
+                    {
+                        "available": bool((macro.get("cross_asset") or {}).get("available")),
+                        "as_of": (macro.get("cross_asset") or {}).get("as_of"),
+                        "shock": (macro.get("cross_asset") or {}).get("shock"),
+                        "absorption": (macro.get("cross_asset") or {}).get("absorption"),
+                        "anchors": (macro.get("cross_asset") or {}).get("anchors"),
+                        "correlations": [
+                            {k: item.get(k) for k in ("label", "corr_20d", "corr_60d", "delta", "spike")}
+                            for item in ((macro.get("cross_asset") or {}).get("correlations") or [])
+                        ],
+                    }
+                    if macro.get("cross_asset")
+                    else {}
+                ),
             }
             if macro
             else {}

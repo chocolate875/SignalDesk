@@ -256,6 +256,8 @@ class LongPortFeed:
                     profiles = []
                 for profile in profiles:
                     symbol = normalize_symbol(profile.symbol, broker=True)
+                    lot_raw = getattr(profile, "lot_size", None)
+                    lot_val = int(lot_raw) if isinstance(lot_raw, (int, float)) and int(lot_raw) > 0 else None
                     result[symbol] = {
                         key: value
                         for key, value in {
@@ -263,6 +265,7 @@ class LongPortFeed:
                             "name_cn": getattr(profile, "name_cn", "") or getattr(profile, "name_hk", ""),
                             "name_en": getattr(profile, "name_en", ""),
                             "board": str(getattr(profile, "board", "")).split(".")[-1],
+                            "lot_size": lot_val,
                         }.items()
                         if value
                     }

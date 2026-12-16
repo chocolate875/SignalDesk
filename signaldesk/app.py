@@ -7,7 +7,7 @@ import math
 import secrets
 import time
 from contextlib import asynccontextmanager
-from ipaddress import IPv4Address, IPv4Network
+from copy import deepcopy
 from pathlib import Path
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -15,22 +15,36 @@ from uuid import uuid4
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
-from starlette.middleware.trustedhost import TrustedHostMiddleware
+from pydantic import BaseModel, Field
 
 from . import __version__, startup
 from .broker_oauth import CALLBACK, FLOW_SECONDS
+from .lan import (
+    DEVICE_TTL_SECONDS,
+    LanAuthManager,
+    discover_lan_ipv4_addresses,
+    is_lan_ip,
+)
 from .models import (
-    AgentProviderId,
     Allocation,
-    AnalyzeRequest,
+    BacktestCompareRequest,
+    BacktestRequest,
+    BacktestWorkbenchActionRequest,
+    ComputeJobStartRequest,
     Credentials,
+    ExperimentCompareRequest,
+    FactorAuditRequest,
+    HorizonMatrixRequest,
     NotificationEnvelope,
+    PythonCausalityCheckRequest,
+    PythonScriptSaveRequest,
+    PythonStrategyRunRequest,
     Settings,
+    StrategyPortfolio,
     utcnow,
 )
 from .operators import REGISTRY
-from .security import data_directory, safe_snapshot, session_token
+from .security import data_directory, session_token
 from .service import Monitor
 from .storage import Store
 
@@ -76,18 +90,58 @@ class StartupRequest(BaseModel):
 
 class LanLogin(BaseModel):
     code: str
+    device_name: str = Field(default="", max_length=64)
+
+
+class LanEnabledRequest(BaseModel):
+    enabled: bool
+    port: int | None = Field(default=None, ge=1024, le=65535)
+
+
+class LanDeviceRenameRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=48)
 
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "testserver"}
-LAN_NETWORKS = tuple(IPv4Network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
 
-def _is_lan_ip(value: str) -> bool:
-    try:
-        address = IPv4Address(value)
-    except ValueError:
-        return False
-    return any(address in network for network in LAN_NETWORKS)
+_AGENT_STOCK_STRIP_FIELDS = (
+    "broker_quantity",
+    "available_quantity",
+    "long_quantity",
+    "short_quantity",
+    "cost_price",
+    "weight_percent",
+    "pnl_percent",
+    "net_assets",
+    "cash",
+    "total_assets",
+    "buying_power",
+    "equity",
+    "account",
+    "account_id",
+    "reconciled",
+    "sleeves",
+    "watch_sleeve",
+    "stop_price",
+    "target_price",
+    "long_stop_price",
+    "long_target_price",
+    "long_plan",
+)
+
+_AGENT_TOP_STRIP_FIELDS = (
+    "net_assets",
+    "cash",
+    "total_assets",
+    "buying_power",
+    "equity",
+    "account",
+    "account_id",
+    "channels",
+    "analyses",
+    "backtest_cache_warning",
+)
 
 
 def _for_lan(payload: dict) -> dict:
@@ -102,54 +156,219 @@ def _for_lan(payload: dict) -> dict:
     if payload.get("live_eval"):
         payload["live_eval"] = {key: value for key, value in payload["live_eval"].items() if key != "verdict"}
     if "stocks" in payload:
-        payload.update(events=[], analyses=[], channels={})
+        payload.update(events=[], channels={})
+        payload.pop("analyses", None)
         payload["summary"].pop("sleeve_weights", None)
+    payload.pop("workbench_meta", None)
+    payload.pop("backtest_cache_warning", None)
     return payload
 
 
-def create_app(directory: Path | None = None, background: bool = True, *, lan: bool = False) -> FastAPI:
+def _for_agent(payload: dict) -> dict:
+    """本机 Agent 专用脱敏过滤器：剥离资金量、持仓股数、成本、仓位权重与账户标识，保留全量行情/指标/宏观。"""
+    clean = deepcopy(payload)
+    for field in _AGENT_TOP_STRIP_FIELDS:
+        clean.pop(field, None)
+    for key in ("stocks", "stock"):
+        stocks = clean.get(key)
+        if isinstance(stocks, dict):
+            stocks = [stocks]
+        for stock in stocks or []:
+            if isinstance(stock, dict):
+                for field in _AGENT_STOCK_STRIP_FIELDS:
+                    stock.pop(field, None)
+    if isinstance(clean.get("live_eval"), dict):
+        for field in _AGENT_STOCK_STRIP_FIELDS:
+            clean["live_eval"].pop(field, None)
+    if isinstance(clean.get("summary"), dict):
+        for field in ("sleeve_weights", "net_assets", "cash", "total_assets", "buying_power", "equity", "account", "account_id"):
+            clean["summary"].pop(field, None)
+    return clean
+
+
+def _agent_route_allowed(method: str, path: str) -> bool:
+    """本机 Agent 作用域白名单：仅放行脱敏只读实盘行情/宏观与策略回测工作台，硬性拒绝设置/凭据/局域网/自选修改。"""
+    upper = method.upper()
+    if upper == "GET" and path in {
+        "/api/health",
+        "/api/agent/bootstrap",
+        "/api/dashboard",
+        "/api/macro",
+        "/api/history/status",
+        "/api/cache/backtest",
+    }:
+        return True
+    if upper == "GET" and path.startswith("/api/stock/"):
+        return True
+    if path == "/api/backtest" or path.startswith("/api/backtest/"):
+        return True
+    if path == "/api/strategy-portfolios" or path.startswith("/api/strategy-portfolios/"):
+        return True
+    return False
+
+
+def create_app(
+    directory: Path | None = None,
+    background: bool = True,
+    *,
+    lan: bool = False,
+    port: int = 8765,
+) -> FastAPI:
     monitor = Monitor(Store(directory or data_directory()))
     token = session_token()
-    lan_token = session_token() if lan else ""
-    lan_code = secrets.token_urlsafe(12) if lan else ""
+    agent_token = session_token()
+    cli_lan = bool(lan)
+    lan_runtime_override: bool | None = True if cli_lan else None
+    lan_auth = LanAuthManager(
+        monitor.store,
+        legacy_code=secrets.token_urlsafe(12) if cli_lan else "",
+    )
+
+    def is_lan_enabled() -> bool:
+        if lan_runtime_override is not None:
+            return lan_runtime_override
+        return bool(monitor.settings.lan.enabled)
+
+    def lan_status_payload() -> dict:
+        controller = getattr(app.state, "lan_controller", None)
+        if controller is not None:
+            listener = controller.state()
+        else:
+            ips = discover_lan_ipv4_addresses()
+            eff_port = monitor.settings.lan.port or port
+            listener = {
+                "listening": is_lan_enabled(),
+                "main_binds_all": cli_lan,
+                "port": eff_port,
+                "ips": ips,
+                "urls": [f"http://{ip}:{eff_port}" for ip in ips],
+                "error": "",
+            }
+        devices = lan_auth.list_devices()
+        pair = lan_auth.current_pair_code()
+        pair_urls: list[str] = []
+        if pair and listener.get("urls"):
+            pair_urls = [f"{base}/?pair={pair['code']}" for base in listener["urls"]]
+        return {
+            "enabled": is_lan_enabled(),
+            "cli_forced": cli_lan,
+            "code": lan_auth.legacy_code,
+            "pair": {**pair, "urls": pair_urls} if pair else None,
+            "devices": devices,
+            "device_count": len(devices),
+            "listener": listener,
+            "preferred_port": monitor.settings.lan.port,
+        }
 
     def access_scope(connection) -> str | None:
         host_header = connection.headers.get("host", "")
-        host, separator, port = host_header.partition(":")
-        if separator and (not port.isascii() or not port.isdecimal()):
+        host, separator, port_text = host_header.partition(":")
+        if separator and (not port_text.isascii() or not port_text.isdecimal()):
             return None
         peer = connection.client.host if connection.client else ""
         if host in LOCAL_HOSTS and peer in {"127.0.0.1", "::1", "testclient"}:
             return "local"
-        if lan and _is_lan_ip(host) and (peer == "127.0.0.1" or _is_lan_ip(peer)):
+        if is_lan_enabled() and is_lan_ip(host) and (peer == "127.0.0.1" or is_lan_ip(peer)):
             return "lan"
         return None
 
+    async def sync_lan_listener():
+        controller = getattr(app.state, "lan_controller", None)
+        if controller is None:
+            return
+        if is_lan_enabled():
+            await controller.start(monitor.settings.lan.port)
+        else:
+            await controller.stop()
+
     @asynccontextmanager
     async def lifespan(application):
+        application.state.shutting_down = False
         await monitor.start(background)
+        await sync_lan_listener()
         yield
-        await monitor.stop()
+        application.state.shutting_down = True
+        shutdown_event.set()
+        await _close_active_sockets()
+        if settings_rebuild_task is not None and not settings_rebuild_task.done():
+            settings_rebuild_task.cancel()
+            try:
+                await settings_rebuild_task
+            except BaseException:
+                pass
+        controller = getattr(application.state, "lan_controller", None)
+        if controller is not None:
+            try:
+                await asyncio.wait_for(controller.stop(), timeout=5.0)
+            except BaseException:
+                pass
+        try:
+            await asyncio.wait_for(monitor.stop(), timeout=8.0)
+        except BaseException:
+            pass
 
+    active_sockets: set[WebSocket] = set()
+    socket_wake_events: set[asyncio.Event] = set()
+    shutdown_event = asyncio.Event()
+
+    def _wake_all_sockets():
+        for ev in list(socket_wake_events):
+            ev.set()
+
+    async def _close_active_sockets():
+        sockets = list(active_sockets)
+        active_sockets.clear()
+        _wake_all_sockets()
+        for ws in sockets:
+            try:
+                await asyncio.wait_for(ws.close(code=1001), timeout=1.0)
+            except BaseException:
+                pass
+
+    def begin_shutdown():
+        app.state.shutting_down = True
+        shutdown_event.set()
+        loop = monitor.loop
+        if loop is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(shutdown_event.set)
+                loop.call_soon_threadsafe(lambda: asyncio.create_task(_close_active_sockets()))
+            except RuntimeError:
+                pass
+
+    settings_rebuild_task: asyncio.Task | None = None
     app = FastAPI(title="SignalDesk", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.monitor = monitor
-    if not lan:
-        app.add_middleware(TrustedHostMiddleware, allowed_hosts=sorted(LOCAL_HOSTS))
+    app.state.lan_auth = lan_auth
+    app.state.lan_controller = None
+    app.state.shutting_down = False
+    app.state.begin_shutdown = begin_shutdown
 
     @app.middleware("http")
     async def local_session(request: Request, call_next):
         scope = access_scope(request)
         if scope is None:
-            return JSONResponse({"detail": "当前地址无法访问 SignalDesk"}, status_code=403 if lan else 400)
+            return JSONResponse(
+                {"detail": "当前地址无法访问 SignalDesk"},
+                status_code=403 if is_lan_enabled() else 400,
+            )
         path = request.url.path
         request.state.lan = scope == "lan"
+        request.state.lan_device_id = None
+        request.state.agent = False
         if request.state.lan and (
             path == CALLBACK
-            or (path.startswith("/api/") and path != "/api/lan/login" and not (
-                request.method == "GET"
-                and (path in {"/api/bootstrap", "/api/health", "/api/dashboard", "/api/macro"}
-                     or path.startswith("/api/stock/"))
-            ))
+            or (
+                path.startswith("/api/")
+                and path not in {"/api/lan/login", "/api/lan/pair"}
+                and not (
+                    request.method == "GET"
+                    and (
+                        path in {"/api/bootstrap", "/api/health", "/api/dashboard", "/api/macro", "/api/lan/session"}
+                        or path.startswith("/api/stock/")
+                    )
+                )
+            )
         ):
             return JSONResponse({"detail": "局域网看板为只读，管理操作请在主机上进行"}, status_code=403)
         if path.startswith("/api/"):
@@ -158,11 +377,57 @@ def create_app(directory: Path | None = None, background: bool = True, *, lan: b
                 or request.headers.get("sec-fetch-site") == "cross-site"
             ):
                 return JSONResponse({"detail": "只接受同源请求"}, status_code=403)
-            public = {"/api/health", "/api/lan/login"} if request.state.lan else {"/api/bootstrap", "/api/health"}
-            expected = lan_token if request.state.lan else token
-            if path not in public and not secrets.compare_digest(request.cookies.get("signaldesk_session", ""), expected):
-                detail = "请输入局域网访问码" if request.state.lan else "请从本机看板建立会话"
-                return JSONResponse({"detail": detail}, status_code=401, headers={"Cache-Control": "no-store"})
+            cookie_val = request.cookies.get("signaldesk_session", "")
+            # 已持有 Agent 作用域会话 Cookie 时，禁止借 /api/bootstrap 提权为浏览器管理会话
+            if (
+                not request.state.lan
+                and path == "/api/bootstrap"
+                and cookie_val
+                and secrets.compare_digest(cookie_val, agent_token)
+            ):
+                return JSONResponse(
+                    {"detail": "Agent 会话无权切换到本机管理会话，请使用 /api/agent/bootstrap"},
+                    status_code=403,
+                    headers={"Cache-Control": "no-store"},
+                )
+            public = (
+                {"/api/health", "/api/lan/login", "/api/lan/pair"}
+                if request.state.lan
+                else {"/api/bootstrap", "/api/agent/bootstrap", "/api/health"}
+            )
+            if path not in public:
+                if request.state.lan:
+                    peer = request.client.host if request.client else ""
+                    dev_id = lan_auth.verify_token(cookie_val, client_ip=peer)
+                    if not dev_id:
+                        return JSONResponse(
+                            {"detail": "请输入本机配对码完成设备配对"},
+                            status_code=401,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                    request.state.lan_device_id = dev_id
+                elif secrets.compare_digest(cookie_val, token):
+                    request.state.agent = False
+                elif secrets.compare_digest(cookie_val, agent_token):
+                    if not monitor.settings.agent_api.enabled:
+                        return JSONResponse(
+                            {"detail": "本机 Agent 接口已在设置中停用，当前会话已失效"},
+                            status_code=403,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                    request.state.agent = True
+                    if not _agent_route_allowed(request.method, path):
+                        return JSONResponse(
+                            {"detail": "本机 Agent 会话无权访问系统设置、凭据、局域网或自选持仓管理接口"},
+                            status_code=403,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                else:
+                    return JSONResponse(
+                        {"detail": "请从本机看板或 /api/agent/bootstrap 建立会话"},
+                        status_code=401,
+                        headers={"Cache-Control": "no-store"},
+                    )
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -182,17 +447,88 @@ def create_app(directory: Path | None = None, background: bool = True, *, lan: b
 
     @app.get("/api/health")
     async def health():
-        return {"app": "SignalDesk", "version": __version__, "status": monitor.status, "lan": lan}
+        return {"app": "SignalDesk", "version": __version__, "status": monitor.status, "lan": is_lan_enabled()}
+
+    async def _handle_lan_pair(request: Request, value: LanLogin):
+        if not request.state.lan:
+            raise HTTPException(404, "请从局域网地址访问")
+        peer = request.client.host if request.client else ""
+        ua = request.headers.get("user-agent", "")
+        raw_token, device, status_code, err = lan_auth.pair_with_code(
+            value.code,
+            client_ip=peer,
+            user_agent=ua,
+            device_name=value.device_name,
+        )
+        if not raw_token or device is None:
+            raise HTTPException(status_code, err or "配对码不正确")
+        response = JSONResponse({"ok": True, "device": device})
+        response.set_cookie(
+            "signaldesk_session",
+            raw_token,
+            max_age=DEVICE_TTL_SECONDS,
+            path="/",
+            httponly=True,
+            samesite="strict",
+        )
+        return response
 
     @app.post("/api/lan/login")
     async def login(request: Request, value: LanLogin):
+        return await _handle_lan_pair(request, value)
+
+    @app.post("/api/lan/pair")
+    async def pair_device(request: Request, value: LanLogin):
+        return await _handle_lan_pair(request, value)
+
+    @app.get("/api/lan/session")
+    async def lan_session_info(request: Request):
         if not request.state.lan:
-            raise HTTPException(404, "请从局域网地址访问")
-        if not secrets.compare_digest(value.code.strip().encode(), lan_code.encode()):
-            raise HTTPException(401, "访问码不正确")
-        response = JSONResponse({"ok": True})
-        response.set_cookie("signaldesk_session", lan_token, httponly=True, samesite="strict")
-        return response
+            return {"lan": False, "paired": True}
+        dev_id = getattr(request.state, "lan_device_id", None)
+        dev = next((d for d in lan_auth.list_devices() if d["id"] == dev_id), None)
+        return {"lan": True, "paired": dev is not None, "device": dev}
+
+    @app.get("/api/lan/status")
+    async def lan_status():
+        return lan_status_payload()
+
+    @app.put("/api/lan/enabled")
+    async def set_lan_enabled(value: LanEnabledRequest):
+        nonlocal lan_runtime_override
+        updated = monitor.settings.model_copy(deep=True)
+        updated.lan.enabled = bool(value.enabled)
+        if value.port is not None:
+            updated.lan.port = value.port
+        monitor.update_settings(updated)
+        lan_runtime_override = bool(value.enabled)
+        await sync_lan_listener()
+        return lan_status_payload()
+
+    @app.post("/api/lan/pair-code")
+    async def create_lan_pair_code():
+        if not is_lan_enabled():
+            raise HTTPException(400, "请先启用局域网只读访问开关，再生成配对码")
+        lan_auth.issue_pair_code()
+        return lan_status_payload()
+
+    @app.patch("/api/lan/devices/{device_id}")
+    async def rename_lan_device(device_id: str, value: LanDeviceRenameRequest):
+        device = lan_auth.rename_device(device_id, value.name)
+        if device is None:
+            raise HTTPException(404, "未找到该已配对设备")
+        return {"device": device, "lan": lan_status_payload()}
+
+    @app.delete("/api/lan/devices/{device_id}")
+    async def revoke_lan_device(device_id: str):
+        if not lan_auth.revoke_device(device_id):
+            raise HTTPException(404, "未找到该已配对设备")
+        return {"revoked": device_id, "lan": lan_status_payload()}
+
+    @app.delete("/api/lan/devices")
+    async def revoke_all_lan_devices():
+        count = lan_auth.revoke_all()
+        return {"revoked_count": count, "lan": lan_status_payload()}
 
     @app.get("/api/bootstrap")
     async def bootstrap(request: Request):
@@ -202,14 +538,63 @@ def create_app(directory: Path | None = None, background: bool = True, *, lan: b
             response.set_cookie("signaldesk_session", token, httponly=True, samesite="strict")
         return response
 
+    @app.get("/api/agent/bootstrap")
+    async def agent_bootstrap(request: Request):
+        if request.state.lan:
+            raise HTTPException(403, "本机 Agent 接口仅限 127.0.0.1 访问")
+        if not monitor.settings.agent_api.enabled:
+            raise HTTPException(403, "本机 Agent 接口已在设置中关闭")
+        body = _sanitize_json(
+            {
+                "ok": True,
+                "scope": "agent",
+                "app": "SignalDesk",
+                "version": __version__,
+                "mode": monitor.settings.mode,
+                "status": monitor.status,
+                "permissions": {
+                    "live_market_read": True,
+                    "backtest_full": True,
+                    "account_capital_exposed": False,
+                    "settings_write": False,
+                    "order_execution": False,
+                },
+                "endpoints": {
+                    "dashboard": "/api/dashboard",
+                    "macro": "/api/macro",
+                    "stock": "/api/stock/{symbol}",
+                    "live_eval": "/api/stock/{symbol}/live-eval",
+                    "history_status": "/api/history/status",
+                    "workbench": "/api/backtest/workbench",
+                    "workbench_schema": "/api/backtest/workbench/schema",
+                    "workbench_action": "/api/backtest/workbench/action",
+                    "scripts": "/api/backtest/scripts",
+                    "run_python": "/api/backtest/run-python",
+                    "experiments": "/api/backtest/experiments",
+                    "portfolios": "/api/strategy-portfolios",
+                },
+                "workbench_meta": monitor.workbench_meta(),
+            }
+        )
+        response = JSONResponse(body)
+        response.set_cookie("signaldesk_session", agent_token, httponly=True, samesite="strict")
+        return response
+
     @app.get("/api/dashboard")
     async def dashboard(request: Request):
         payload = await monitor.snapshot()
-        return _sanitize_json(_for_lan(payload) if request.state.lan else payload)
+        if request.state.lan:
+            payload = _for_lan(payload)
+        elif request.state.agent:
+            payload = _for_agent(payload)
+        return _sanitize_json(payload)
 
     @app.get("/api/macro")
-    async def macro_regime():
-        return _sanitize_json(monitor.macro_regime())
+    async def macro_regime(request: Request):
+        payload = monitor.macro_regime()
+        if request.state.agent:
+            payload = _for_agent(payload)
+        return _sanitize_json(payload)
 
     @app.get("/api/stock/{symbol}")
     async def stock(request: Request, symbol: str, timeframe: str = "day", session: str = "regular"):
@@ -217,7 +602,11 @@ def create_app(directory: Path | None = None, background: bool = True, *, lan: b
             raise HTTPException(400, "不支持的周期或时段")
         normalized = Allocation(symbol=symbol).symbol
         payload = monitor.detail_for(normalized, timeframe, "regular" if timeframe == "day" else session)
-        return _sanitize_json(_for_lan(payload) if request.state.lan else payload)
+        if request.state.lan:
+            payload = _for_lan(payload)
+        elif request.state.agent:
+            payload = _for_agent(payload)
+        return _sanitize_json(payload)
 
     @app.get("/api/stock/{symbol}/live-eval")
     async def stock_live_eval(request: Request, symbol: str):
@@ -225,6 +614,8 @@ def create_app(directory: Path | None = None, background: bool = True, *, lan: b
         payload = monitor.live_evaluation_for(normalized)
         if request.state.lan:
             payload = {key: value for key, value in payload.items() if key != "verdict"}
+        elif request.state.agent:
+            payload = _for_agent(payload)
         return _sanitize_json(payload)
 
     @app.put("/api/allocations")
@@ -264,22 +655,102 @@ def create_app(directory: Path | None = None, background: bool = True, *, lan: b
     @app.get("/api/settings")
     async def settings():
         return {
-            "lan": {"enabled": lan, "code": lan_code},
+            "lan": lan_status_payload(),
             "settings": monitor.settings.model_dump(),
             "credentials": {service: monitor.vault.configured(service) for service in ["longport", "qq"]},
             "broker_platform": monitor.vault.load("longport").get("platform", "longport"),
             "broker_auth": monitor.oauth.status(),
             "startup": startup.state(),
             "operators": [op.metadata() for op in REGISTRY.values()],
+            "history_status": monitor.history_governance_status(),
+            "strategies_directory": str(monitor.strategies_directory()),
+            "default_strategies_directory": str(monitor.default_strategies_dir()),
         }
 
     @app.put("/api/settings")
     async def update_settings(value: Settings):
+        nonlocal lan_runtime_override, settings_rebuild_task, agent_token
+        if value.strategies_dir:
+            from .security import resolve_strategies_directory
+
+            try:
+                target_sdir = resolve_strategies_directory(monitor.store.directory, value.strategies_dir)
+                target_sdir.mkdir(parents=True, exist_ok=True)
+            except (OSError, ValueError) as exc:
+                raise HTTPException(400, f"策略目录无效或不可写入：{exc}") from exc
+        prev = monitor.settings
+        prev_lan_enabled = prev.lan.enabled
+        prev_lan_port = prev.lan.port
+        prev_agent_enabled = prev.agent_api.enabled
+        core_rule_fields = (
+            "trend_weight",
+            "momentum_weight",
+            "volume_weight",
+            "strong_threshold",
+            "weak_threshold",
+        )
+        rules_changed = any(getattr(prev.rules, f) != getattr(value.rules, f) for f in core_rule_fields)
+        forecast_only_changed = (
+            prev.rules.allow_unprofitable_growth_buy != value.rules.allow_unprofitable_growth_buy
+        )
+        mode_changed = prev.mode != value.mode
+
         monitor.update_settings(value)
-        # Recalculate scores under the new versioned weights; no replayed notifications.
-        for item in monitor.portfolio():
+        if prev_agent_enabled and not value.agent_api.enabled:
+            # 停用本机 Agent 接口时立即轮换会话令牌，让存量 Agent Cookie 永久失效
+            agent_token = session_token()
+        if value.lan.enabled != prev_lan_enabled or value.lan.port != prev_lan_port:
+            lan_runtime_override = bool(value.lan.enabled)
+            await sync_lan_listener()
+
+        if forecast_only_changed and not rules_changed and not mode_changed:
+            monitor.invalidate_forecast_caches()
+            return {"saved": True, "rebuilding": False}
+
+        if not rules_changed and not mode_changed:
+            return {"saved": True, "rebuilding": False}
+
+        # 模式切换在后台运行态由后台异步加载本地缓存并交由 Monitor.run() 接管，避免 HTTP 保存请求阻塞几十秒。
+        if mode_changed and background and not rules_changed:
+            monitor.invalidate_forecast_caches(value.mode)
+            if value.mode == "live":
+                if settings_rebuild_task is not None and not settings_rebuild_task.done():
+                    settings_rebuild_task.cancel()
+                symbols = [item.symbol for item in monitor.portfolio("live")]
+
+                async def _preload_live_in_background() -> None:
+                    for sym in symbols:
+                        if monitor.settings.mode != "live":
+                            return
+                        await asyncio.to_thread(monitor.rebuild, sym, True, False, "live")
+                        monitor._seed_quote_from_frame(sym, "live")
+                        await asyncio.sleep(0)
+                    await asyncio.to_thread(monitor._load_cached_macro_benchmarks, "live")
+
+                settings_rebuild_task = asyncio.create_task(_preload_live_in_background())
+            return {"saved": True, "rebuilding": True}
+
+        # 融合权重或强弱阈值变动：大自选池在后台异步刷新，避免前端保存按钮长时间转圈。
+        items = monitor.portfolio()
+        if background and len(items) > 12:
+            if settings_rebuild_task is not None and not settings_rebuild_task.done():
+                settings_rebuild_task.cancel()
+            symbols = [item.symbol for item in items]
+            target_mode = value.mode
+
+            async def _rebuild_in_background() -> None:
+                for sym in symbols:
+                    if monitor.settings.mode != target_mode:
+                        return
+                    await asyncio.to_thread(monitor.rebuild, sym, True, False, target_mode)
+                    await asyncio.sleep(0)
+
+            settings_rebuild_task = asyncio.create_task(_rebuild_in_background())
+            return {"saved": True, "rebuilding": True}
+
+        for item in items:
             await asyncio.to_thread(monitor.rebuild, item.symbol, True)
-        return {"saved": True}
+        return {"saved": True, "rebuilding": False}
 
     @app.post("/api/credentials")
     async def credentials(value: Credentials):
@@ -365,59 +836,299 @@ def create_app(directory: Path | None = None, background: bool = True, *, lan: b
     async def deliveries():
         return monitor.store.deliveries()
 
-    @app.get("/api/analysis/preview/{symbol}")
-    async def preview(symbol: str):
-        normalized = Allocation(symbol=symbol).symbol
-        macro = monitor.macro_regime()
-        item = next((s for s in monitor.stocks(macro=macro) if s["symbol"] == normalized), None)
-        if not item:
-            raise HTTPException(404, "未找到股票")
-        return safe_snapshot(item, monitor.settings.mode, macro, monitor.gold_snapshot(macro=macro))
+    # ------------------------------------------------------------------
+    # 阶段 3：策略与回测独立工作台 API（仅本机可用，LAN 只读自动返回 403）
+    # ------------------------------------------------------------------
+    @app.get("/api/backtest/strategies")
+    async def backtest_strategies():
+        return _sanitize_json(monitor.backtest_catalog())
 
-    @app.post("/api/analysis/{symbol}")
-    async def analyze(
-        symbol: str,
-        request: Request,
-        agent: AgentProviderId | None = None,
-    ):
-        normalized = Allocation(symbol=symbol).symbol
-        macro = monitor.macro_regime()
-        item = next((s for s in monitor.stocks(macro=macro) if s["symbol"] == normalized), None)
-        if not item:
-            raise HTTPException(404, "未找到股票")
-        chosen_agent: AgentProviderId | None = agent
-        raw_body = (await request.body()).strip()
-        if raw_body:
-            try:
-                parsed = AnalyzeRequest.model_validate_json(raw_body)
-            except Exception as exc:
-                raise HTTPException(422, f"请求参数不合法：{exc}") from None
-            if parsed.agent is not None:
-                chosen_agent = parsed.agent
-        job_id, resolved_agent = await monitor.agents.request(
-            item,
-            monitor.settings.mode,
-            agent=chosen_agent,
-            macro=macro,
-            gold=monitor.gold_snapshot(macro=macro),
-        )
-        return {"job_id": job_id, "agent": resolved_agent, "status": "queued"}
+    @app.get("/api/backtest/docs/python-guide")
+    async def python_strategy_guide_doc():
+        guide_path = Path(__file__).resolve().parent.parent / "docs" / "python-strategy-guide.md"
+        if not guide_path.is_file():
+            raise HTTPException(404, "未找到离线 Python 策略开发手册")
+        return {
+            "title": "SignalDesk Python 策略开发手册",
+            "path": "docs/python-strategy-guide.md",
+            "content": guide_path.read_text(encoding="utf-8"),
+        }
+
+    @app.get("/api/strategy-portfolios")
+    async def list_strategy_portfolios():
+        return _sanitize_json({"portfolios": monitor.strategy_portfolios()})
+
+    @app.post("/api/strategy-portfolios")
+    async def create_strategy_portfolio(portfolio: StrategyPortfolio):
+        try:
+            saved = monitor.save_strategy_portfolio(portfolio)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json({"ok": True, "portfolio": saved, "portfolios": monitor.strategy_portfolios()})
+
+    @app.put("/api/strategy-portfolios/{portfolio_id}")
+    async def update_strategy_portfolio(portfolio_id: str, portfolio: StrategyPortfolio):
+        try:
+            saved = monitor.save_strategy_portfolio(portfolio, portfolio_id=portfolio_id)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json({"ok": True, "portfolio": saved, "portfolios": monitor.strategy_portfolios()})
+
+    @app.delete("/api/strategy-portfolios/{portfolio_id}")
+    async def delete_strategy_portfolio(portfolio_id: str):
+        if not monitor.delete_strategy_portfolio(portfolio_id):
+            raise HTTPException(404, "未找到指定的模拟策略组合")
+        return _sanitize_json({"ok": True, "portfolios": monitor.strategy_portfolios()})
+
+    @app.post("/api/backtest")
+    async def run_backtest_endpoint(payload: BacktestRequest):
+        try:
+            result = await monitor.run_backtest_job(payload)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json(result)
+
+    @app.post("/api/backtest/compare")
+    async def compare_backtest_endpoint(payload: BacktestCompareRequest):
+        try:
+            result = await monitor.compare_backtest_jobs(payload)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json(result)
+
+    @app.post("/api/backtest/horizons")
+    async def horizon_matrix_endpoint(payload: HorizonMatrixRequest):
+        try:
+            result = await monitor.run_horizon_matrix_job(payload)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json(result)
+
+    @app.post("/api/backtest/factor-audit")
+    async def factor_audit_endpoint(payload: FactorAuditRequest):
+        try:
+            result = await monitor.run_factor_audit_job(payload)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json(result)
+
+    @app.post("/api/backtest/scripts/cached-lookup")
+    async def lookup_python_script_cached_endpoint(payload: PythonStrategyRunRequest):
+        return _sanitize_json(monitor.lookup_python_script_cached_result(payload))
+
+    @app.get("/api/backtest/scripts")
+    async def list_python_scripts_endpoint():
+        return _sanitize_json(monitor.list_python_scripts())
+
+    @app.get("/api/backtest/scripts/{filename}")
+    async def read_python_script_endpoint(filename: str):
+        try:
+            return _sanitize_json(monitor.read_python_script(filename))
+        except FileNotFoundError as error:
+            raise HTTPException(404, str(error)) from None
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+
+    @app.post("/api/backtest/scripts")
+    async def save_python_script_endpoint(payload: PythonScriptSaveRequest):
+        try:
+            saved = monitor.save_python_script(payload)
+        except FileExistsError as error:
+            raise HTTPException(409, str(error)) from None
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json({"ok": True, "script": saved, "scripts": monitor.list_python_scripts()})
+
+    @app.delete("/api/backtest/scripts/{filename}")
+    async def delete_python_script_endpoint(filename: str):
+        try:
+            deleted = monitor.delete_python_script(filename)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        if not deleted:
+            raise HTTPException(404, "未找到指定的本地策略脚本")
+        return _sanitize_json({"ok": True, "scripts": monitor.list_python_scripts()})
+
+    @app.post("/api/backtest/run-python")
+    async def run_python_strategy_endpoint(payload: PythonStrategyRunRequest):
+        try:
+            result = await monitor.run_python_strategy_job(payload)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json(result)
+
+    @app.post("/api/backtest/jobs/start")
+    async def start_compute_job_endpoint(payload: ComputeJobStartRequest):
+        try:
+            job = monitor.start_compute_job(payload)
+        except (ValueError, FileNotFoundError) as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json(job)
+
+    @app.get("/api/backtest/jobs")
+    async def list_compute_jobs_endpoint(kind: str | None = None):
+        return _sanitize_json({"jobs": monitor.list_compute_jobs(kind=kind)})
+
+    @app.get("/api/backtest/jobs/{job_id}")
+    async def get_compute_job_endpoint(job_id: str):
+        job = monitor.get_compute_job(job_id)
+        if job is None:
+            raise HTTPException(404, "未找到对应的计算任务")
+        return _sanitize_json(job)
+
+    @app.delete("/api/backtest/jobs/{job_id}")
+    async def delete_compute_job_endpoint(job_id: str):
+        monitor.delete_compute_job(job_id)
+        return _sanitize_json({"ok": True})
+
+    @app.post("/api/backtest/run-python/start")
+    async def start_python_strategy_job_endpoint(payload: PythonStrategyRunRequest):
+        try:
+            job = monitor.start_python_strategy_task(payload)
+        except (ValueError, FileNotFoundError) as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json(job)
+
+    @app.get("/api/backtest/run-python/jobs")
+    async def list_python_strategy_jobs_endpoint():
+        return _sanitize_json({"jobs": monitor.list_python_strategy_jobs()})
+
+    @app.get("/api/backtest/run-python/jobs/{job_id}")
+    async def get_python_strategy_job_endpoint(job_id: str):
+        job = monitor.get_python_strategy_job(job_id)
+        if job is None:
+            raise HTTPException(404, "未找到对应的脚本回测任务")
+        return _sanitize_json(job)
+
+    @app.post("/api/backtest/check-causality")
+    async def check_python_causality_endpoint(payload: PythonCausalityCheckRequest):
+        try:
+            result = await monitor.check_python_causality_job(payload)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json(result)
+
+    @app.get("/api/backtest/experiments")
+    async def list_experiments_endpoint():
+        return _sanitize_json(monitor.list_experiments())
+
+    @app.get("/api/backtest/experiments/{exp_id}/result")
+    async def get_experiment_result_endpoint(exp_id: str):
+        res = monitor.get_experiment_result(exp_id)
+        if res is None:
+            raise HTTPException(404, "未找到指定的实验记录")
+        return _sanitize_json(res)
+
+    @app.delete("/api/backtest/experiments/{exp_id}")
+    async def delete_experiment_endpoint(exp_id: str):
+        if not monitor.delete_experiment(exp_id):
+            raise HTTPException(404, "未找到指定的实验记录")
+        return _sanitize_json({"ok": True, **monitor.list_experiments()})
+
+    @app.post("/api/backtest/experiments/compare")
+    async def compare_experiments_endpoint(payload: ExperimentCompareRequest):
+        try:
+            result = monitor.compare_experiments_job(payload)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json(result)
+
+    @app.get("/api/backtest/workbench")
+    async def backtest_workbench_get():
+        return _sanitize_json(monitor.backtest_workbench_state())
+
+    @app.get("/api/backtest/workbench/schema")
+    async def backtest_workbench_schema():
+        return _sanitize_json(monitor.backtest_workbench_schema())
+
+    @app.post("/api/backtest/workbench/action")
+    async def backtest_workbench_action(payload: BacktestWorkbenchActionRequest):
+        try:
+            result = await monitor.execute_workbench_action(payload)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        _wake_all_sockets()
+        return _sanitize_json(result)
+
+    @app.post("/api/backtest/workbench/clear-log")
+    async def backtest_workbench_clear_log():
+        result = monitor.clear_backtest_workbench_log()
+        _wake_all_sockets()
+        return _sanitize_json(result)
+
+    @app.get("/api/cache/backtest")
+    async def backtest_cache_info():
+        return _sanitize_json(monitor.backtest_cache_stats())
+
+    @app.post("/api/cache/backtest/clear")
+    async def clear_backtest_cache_endpoint():
+        return _sanitize_json(monitor.clear_backtest_cache())
+
+    # ------------------------------------------------------------------
+    # 阶段 4：历史 K 线额度治理、查看热度上报与 T2/T3 按需加载（本机专用）
+    # ------------------------------------------------------------------
+    @app.get("/api/history/status")
+    async def history_status_endpoint(request: Request):
+        payload = monitor.history_governance_status()
+        if request.state.agent:
+            payload = _for_agent(payload)
+        return _sanitize_json(payload)
+
+    @app.post("/api/stock/{symbol}/view")
+    async def record_stock_view_endpoint(symbol: str):
+        try:
+            return _sanitize_json(monitor.record_stock_view(symbol))
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+
+    @app.post("/api/stock/{symbol}/history/load")
+    async def load_stock_history_endpoint(symbol: str):
+        try:
+            return _sanitize_json(await monitor.load_stock_history_on_demand(symbol))
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
 
     @app.websocket("/api/stream")
     async def stream(socket: WebSocket):
         scope = access_scope(socket)
-        expected = lan_token if scope == "lan" else token
+        cookie_val = socket.cookies.get("signaldesk_session", "")
+        lan_device_id: str | None = None
         if scope is None or not local_origin(
             socket.headers.get("origin"), socket.headers.get("host")
-        ) or not secrets.compare_digest(socket.cookies.get("signaldesk_session", ""), expected):
+        ):
             await socket.close(code=1008)
             return
+        if scope == "lan":
+            peer = socket.client.host if socket.client else ""
+            lan_device_id = lan_auth.verify_token(cookie_val, client_ip=peer)
+            if not lan_device_id:
+                await socket.close(code=1008)
+                return
+        elif not secrets.compare_digest(cookie_val, token):
+            await socket.close(code=1008)
+            return
+        if app.state.shutting_down:
+            await socket.close(code=1001)
+            return
         await socket.accept()
+        active_sockets.add(socket)
+        wake_ev = asyncio.Event()
+        socket_wake_events.add(wake_ev)
         last_digest = ""
         last_sent = 0.0
         try:
-            while True:
+            while not app.state.shutting_down:
+                wake_ev.clear()
+                if scope == "lan" and (
+                    not is_lan_enabled()
+                    or not lan_device_id
+                    or not lan_auth.is_device_active(lan_device_id)
+                ):
+                    await socket.close(code=1008)
+                    return
                 payload = await monitor.snapshot()
+                if app.state.shutting_down:
+                    break
                 payload = _sanitize_json(_for_lan(payload) if scope == "lan" else payload)
                 digest = _snapshot_fingerprint(payload)
                 now_mono = time.monotonic()
@@ -427,9 +1138,23 @@ def create_app(directory: Path | None = None, background: bool = True, *, lan: b
                     await socket.send_text(text)
                     last_digest = digest
                     last_sent = now_mono
-                await asyncio.sleep(2)
-        except (WebSocketDisconnect, RuntimeError):
+                wait_tasks = [
+                    asyncio.create_task(shutdown_event.wait()),
+                    asyncio.create_task(wake_ev.wait()),
+                ]
+                try:
+                    await asyncio.wait(wait_tasks, timeout=2.0, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for wt in wait_tasks:
+                        if not wt.done():
+                            wt.cancel()
+                if shutdown_event.is_set():
+                    break
+        except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
             return
+        finally:
+            socket_wake_events.discard(wake_ev)
+            active_sockets.discard(socket)
 
     frontend = Path(__file__).resolve().parent.parent / "frontend/dist"
     if (frontend / "assets").exists():

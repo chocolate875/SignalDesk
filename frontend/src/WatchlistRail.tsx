@@ -23,7 +23,10 @@ type SortMode = "rating" | "alert" | "extended" | "gainers" | "losers";
 
 const LABEL_LEGEND: { label: string; tone: string; desc: string }[] = [
   { label: "跌破止损", tone: "danger", desc: "收盘价已低于您设定的止损/失效价" },
-  { label: "亏损警示", tone: "danger", desc: "仅上市公司：滚动 PE ≤ 0（ETF/基金不按单股 PE 判定）" },
+  { label: "亏损警示", tone: "danger", desc: "上市公司 PE ≤ 0 且叠加弱势、低流动或负净资产" },
+  { label: "未盈利·观察", tone: "warning", desc: "上市公司 PE ≤ 0 但体量、流动性与趋势尚可，已切替代估值观察" },
+  { label: "巨震冷静", tone: "warning", desc: "个股单日跌超 3×ATR 或短波跃升急跌触发防接飞刀冷静期，暂缓低吸" },
+  { label: "暂缓低吸", tone: "warning", desc: "个股趋势偏强，但全市场触发流动性挤兑红灯，暂缓低吸追买" },
   { label: "触及目标", tone: "warning", desc: "收盘价已达目标价，可评估分批止盈" },
   { label: "对冲观察", tone: "warning", desc: "反向做空杠杆 ETF，仅作短期波段或对冲观察" },
   { label: "弱势观望 / 转弱警惕", tone: "warning", desc: "日线结构偏弱或技术风险提示较多" },
@@ -327,7 +330,11 @@ export default function WatchlistRail({
           const actionText = s.verdict?.action ?? s.long_plan?.status ?? "观察";
           const actionTip =
             s.verdict?.action_meaning || s.verdict?.headline || actionText;
-          const instrument = s.market.code === "US" ? undefined : s.instrument;
+          const nonEquityType =
+            s.instrument && s.instrument.asset_type !== "stock"
+              ? s.instrument.type_label
+              : "";
+          const showStatusChip = Boolean(s.verdict?.action) || s.market.code === "US";
           const changeClass =
             s.change_percent == null
               ? "muted"
@@ -373,12 +380,14 @@ export default function WatchlistRail({
                   <b className="stock-row-ticker" title={ticker(s.symbol)}>{s.market.code === "CN" ? s.symbol.slice(0, -3) : ticker(s.symbol)}</b>
                 </div>
                 <span
-                  className={`stock-row-tag ${instrument ? "market-badge" : `verdict-chip tone-${tone}`}`}
-                  title={instrument
-                    ? [instrument.type_label, instrument.risk_notice].filter(Boolean).join(" · ")
-                    : `${actionText}：${actionTip}`}
+                  className={`stock-row-tag ${showStatusChip ? `verdict-chip tone-${tone}` : "market-badge"}`}
+                  title={
+                    showStatusChip
+                      ? `${actionText}：${actionTip}${nonEquityType ? `（${nonEquityType}）` : ""}`
+                      : [s.instrument?.type_label, s.instrument?.risk_notice].filter(Boolean).join(" · ")
+                  }
                 >
-                  <span>{instrument?.type_label ?? actionText}</span>
+                  <span>{showStatusChip ? actionText : (s.instrument?.type_label ?? actionText)}</span>
                 </span>
                 <strong className="stock-row-price">
                   {s.quote?.last != null ? pricePrefix(s.currency) + fmt(s.quote.last, 2) : "—"}
@@ -390,6 +399,14 @@ export default function WatchlistRail({
                   <span className="market-badge" data-market={s.market.code} title={`${s.market.name} · ${s.symbol}`}>
                     {s.market.code === "CN" ? (s.symbol.endsWith(".SH") ? "沪A" : "深A") : s.market.name}
                   </span>
+                  {nonEquityType && (
+                    <span
+                      className="market-badge stock-row-type-badge"
+                      title={[nonEquityType, s.instrument?.risk_notice].filter(Boolean).join(" · ")}
+                    >
+                      {nonEquityType}
+                    </span>
+                  )}
                   <span className="stock-row-name" title={[s.name, s.instrument?.type_label].filter(Boolean).join(" · ")}>
                     {s.name || (s.market.code === "US" ? "观察标的" : "名称待同步")}
                   </span>
