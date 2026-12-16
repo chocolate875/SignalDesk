@@ -370,10 +370,14 @@ export function StrategyLab({
     result: FactorAuditResult | null;
   }>({ revision: 0, result: null });
 
-  // 时间区间选择（快速档位 + 自定义起止日期）
-  const [datePreset, setDatePreset] = useState<DatePresetId>("all");
-  const [startDate, setStartDate] = useState<string>("");
-  const [endDate, setEndDate] = useState<string>("");
+  // 时间区间选择（快速档位 + 自定义起止日期，默认近 2 年）
+  const initialDateRange = useMemo(
+    () => computePresetDates("2y", formatUtcIso(new Date())),
+    [],
+  );
+  const [datePreset, setDatePreset] = useState<DatePresetId>("2y");
+  const [startDate, setStartDate] = useState<string>(initialDateRange.start);
+  const [endDate, setEndDate] = useState<string>(initialDateRange.end);
 
   // 标的智能搜索与自选浏览器
   const [symbolQuery, setSymbolQuery] = useState("");

@@ -807,6 +807,25 @@ def create_app(
             raise HTTPException(400, str(error)) from None
         return _sanitize_json(result)
 
+    @app.post("/api/backtest/run-python/start")
+    async def start_python_strategy_job_endpoint(payload: PythonStrategyRunRequest):
+        try:
+            job = monitor.start_python_strategy_task(payload)
+        except (ValueError, FileNotFoundError) as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json(job)
+
+    @app.get("/api/backtest/run-python/jobs")
+    async def list_python_strategy_jobs_endpoint():
+        return _sanitize_json({"jobs": monitor.list_python_strategy_jobs()})
+
+    @app.get("/api/backtest/run-python/jobs/{job_id}")
+    async def get_python_strategy_job_endpoint(job_id: str):
+        job = monitor.get_python_strategy_job(job_id)
+        if job is None:
+            raise HTTPException(404, "未找到对应的脚本回测任务")
+        return _sanitize_json(job)
+
     @app.post("/api/backtest/check-causality")
     async def check_python_causality_endpoint(payload: PythonCausalityCheckRequest):
         try:

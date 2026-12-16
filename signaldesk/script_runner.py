@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -695,8 +696,16 @@ def run_python_strategy(
     names_by_symbol: dict[str, str] | None = None,
     lot_sizes: dict[str, int] | None = None,
     timeout_seconds: float = 15.0,
+    progress_cb: Callable[[int, str, str], None] | None = None,
 ) -> dict[str, Any]:
     """端到端运行自由 Python 策略脚本：AST 审查 → DataPortal → 子进程沙箱 → 自动因果体检 → 真实资金撮合。"""
+    def _emit(pct: int, stage: str, detail: str) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb(int(pct), stage, detail)
+            except Exception:
+                pass
+
     try:
         code, script_label, code_hash = resolve_script_source(
             base_dir,
@@ -719,7 +728,10 @@ def run_python_strategy(
     spy_frame = bm_frames.get("SPY.US") if bm_frames.get("SPY.US") is not None else frames_by_symbol.get("SPY.US")
     prepared_map: dict[str, PreparedSymbolData] = {}
     missing_symbols: list[str] = []
-    for sym in symbols:
+    total_syms = max(1, len(symbols))
+    for idx, sym in enumerate(symbols, start=1):
+        pct = 35 + int(23 * (idx - 1) / total_syms)
+        _emit(pct, "计算因子", f"准备技术/学术/波浪特征 ({idx}/{total_syms})：{sym}")
         f = frames_by_symbol.get(sym)
         if f is None:
             f = bm_frames.get(sym)
@@ -738,6 +750,7 @@ def run_python_strategy(
         return {"available": False, "reason": "可用交易日不足 20 天"}
 
     # 计算严格因果宏观序列供脚本 ctx.macro 直接读取
+    _emit(60, "宏观对齐", f"对齐历史宏观四象限状态（{len(all_dates)} 个交易日）")
     m_df = rolling_macro_regime(fred_bundle, bm_frames, all_dates)
     macro_by_date: dict[str, dict[str, Any]] = {
         str(row["date"]): {
@@ -771,6 +784,7 @@ def run_python_strategy(
     if eval_end_idx - eval_start_idx < 10:
         return {"available": False, "reason": "指定起止区间内可用交易日不足 10 天"}
 
+    _emit(68, "沙箱执行", f"隔离进程执行策略脚本（{len(active_syms)} 只标的 · {len(all_dates)} 天）")
     worker_payload = {
         "code": code,
         "dates": all_dates,
@@ -794,6 +808,7 @@ def run_python_strategy(
 
     causality_res: dict[str, Any] = {"checked": False, "passed": True, "reason": "未开启自动因果体检"}
     if request.check_causality:
+        _emit(80, "因果体检", "执行未来函数截断与扰动一致性校验")
         causality_res = run_causality_check(
             code,
             all_dates,
@@ -808,6 +823,7 @@ def run_python_strategy(
 
     # 切出评价区间并送入通用严格因果撮合引擎
     eval_dates = all_dates[eval_start_idx : eval_end_idx + 1]
+    _emit(91, "资金撮合", f"模拟资金仓位、费率与绩效统计（{len(eval_dates)} 个交易日）")
     eval_weights = full_weights[eval_start_idx : eval_end_idx + 1]
     eval_reasons = full_reasons[eval_start_idx : eval_end_idx + 1]
     n_eval = len(eval_dates)

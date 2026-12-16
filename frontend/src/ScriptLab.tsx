@@ -12,8 +12,8 @@ import {
   Play,
   ShieldAlert,
   ShieldCheck,
-  Sparkles,
   Terminal,
+  X,
 } from "lucide-react";
 import { BacktestChart } from "./BacktestChart";
 import ExperimentLedgerView from "./ExperimentLedgerView";
@@ -44,6 +44,29 @@ type ApiFn = <T = Record<string, unknown>>(
 type DatePreset = "6m" | "1y" | "2y" | "3y" | "ytd" | "all" | "custom";
 type ScriptStageTab = "curve" | "horizons" | "experiments" | "compare" | "report";
 
+type ScriptRunJobResponse = {
+  job_id: string;
+  script_file: string;
+  status: "running" | "done" | "error";
+  progress: number;
+  stage: string;
+  detail: string;
+  elapsed_sec: number;
+  error?: string;
+  result?: BacktestResult;
+};
+
+type ActiveRunProgress = {
+  jobId: string;
+  scriptKey: string;
+  scriptFile: string;
+  code: string;
+  progress: number;
+  stage: string;
+  detail: string;
+  elapsedSec: number;
+};
+
 type Props = {
   active: boolean;
   api: ApiFn;
@@ -51,6 +74,10 @@ type Props = {
   reverse: boolean;
   isMobile?: boolean;
   workbenchMeta?: WorkbenchMeta | null;
+  notify?: (msg: string) => void;
+  onRunStatusChange?: (
+    status: { running: boolean; progress: number; stage: string; scriptFile: string } | null,
+  ) => void;
 };
 
 const EMPTY_SYMBOLS: string[] = [];
@@ -116,6 +143,8 @@ export function ScriptLab({
   reverse,
   isMobile = false,
   workbenchMeta = null,
+  notify,
+  onRunStatusChange,
 }: Props) {
   // 独立脚本编辑器状态（绝不与内置策略回测共享任何 result 或 tab 状态）
   const [pyFilename, setPyFilename] = useState("dual_momentum_rotation.py");
@@ -127,10 +156,11 @@ export function ScriptLab({
   const [causalityByScript, setCausalityByScript] = useState<Record<string, CausalityCheckResult>>({});
   const [lastRunCodeByScript, setLastRunCodeByScript] = useState<Record<string, string>>({});
 
-  // 真实资金、多市场费率、滑点、DTB3 与时间区间
-  const [datePreset, setDatePreset] = useState<DatePreset>("all");
-  const [startDate, setStartDate] = useState("");
-  const [endDate, setEndDate] = useState("");
+  // 真实资金、多市场费率、滑点、DTB3 与时间区间（默认近 2 年）
+  const initialRange = useMemo(() => computePresetDates("2y"), []);
+  const [datePreset, setDatePreset] = useState<DatePreset>("2y");
+  const [startDate, setStartDate] = useState(initialRange.start);
+  const [endDate, setEndDate] = useState(initialRange.end);
   const [benchmark, setBenchmark] = useState<BenchmarkId>("SPY.US");
   const [initialCapital, setInitialCapital] = useState<number>(100000);
   const [feeModel, setFeeModel] = useState<FeeModelId>("fixed_bps");
@@ -144,10 +174,10 @@ export function ScriptLab({
   // 右侧分析画布状态（脚本专属 5 个页签）
   const [stageTab, setStageTab] = useState<ScriptStageTab>("curve");
   const [chartMode, setChartMode] = useState<"equity" | "drawdown">("equity");
-  const [running, setRunning] = useState(false);
+  const [activeRun, setActiveRun] = useState<ActiveRunProgress | null>(null);
+  const running = activeRun !== null;
   const [checkingCausality, setCheckingCausality] = useState(false);
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
   const [expRefreshToken, setExpRefreshToken] = useState(0);
   const [compareResult, setCompareResult] = useState<BacktestCompareResult | null>(null);
   const [externalHorizonSync, setExternalHorizonSync] = useState<{
@@ -158,6 +188,148 @@ export function ScriptLab({
   }>({ revision: 0, matrix: null });
 
   const lastSyncedRevRef = useRef<number>(0);
+  const activePropRef = useRef<boolean>(active);
+  activePropRef.current = active;
+  const pollTimerRef = useRef<number | null>(null);
+  const activeRunRef = useRef<ActiveRunProgress | null>(null);
+  activeRunRef.current = activeRun;
+
+  const pushNotice = useCallback(
+    (msg: string) => {
+      if (msg.trim()) notify?.(msg);
+    },
+    [notify],
+  );
+
+  // 向顶栏同步当前脚本后台运行进度（切去其他页面也能看到实时百分比）
+  useEffect(() => {
+    if (!onRunStatusChange) return;
+    if (activeRun) {
+      onRunStatusChange({
+        running: true,
+        progress: activeRun.progress,
+        stage: activeRun.stage,
+        scriptFile: activeRun.scriptFile,
+      });
+    } else {
+      onRunStatusChange(null);
+    }
+  }, [activeRun, onRunStatusChange]);
+
+  const stopPolling = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  const pollJob = useCallback(
+    (jobMeta: { jobId: string; scriptKey: string; scriptFile: string; code: string }) => {
+      stopPolling();
+      const tick = async () => {
+        try {
+          const job = await api<ScriptRunJobResponse>(
+            `/backtest/run-python/jobs/${encodeURIComponent(jobMeta.jobId)}`,
+            { timeoutMs: 15000 },
+          );
+          if (job.status === "running") {
+            setActiveRun({
+              jobId: job.job_id,
+              scriptKey: jobMeta.scriptKey,
+              scriptFile: job.script_file || jobMeta.scriptFile,
+              code: jobMeta.code,
+              progress: job.progress,
+              stage: job.stage || "运行中",
+              detail: job.detail || "正在执行脚本回测…",
+              elapsedSec: job.elapsed_sec ?? 0,
+            });
+            pollTimerRef.current = window.setTimeout(() => {
+              void tick();
+            }, 450);
+            return;
+          }
+
+          stopPolling();
+          setActiveRun(null);
+
+          if (job.status === "done" && job.result?.available) {
+            const res = job.result;
+            const key = jobMeta.scriptKey;
+            setResultsByScript((prev) => ({ ...prev, [key]: res }));
+            if (jobMeta.code) {
+              setLastRunCodeByScript((prev) => ({ ...prev, [key]: jobMeta.code }));
+            }
+            if (res.causality_check) {
+              setCausalityByScript((prev) => ({ ...prev, [key]: res.causality_check! }));
+            }
+            setExpRefreshToken((v) => v + 1);
+            if (activePropRef.current) {
+              setStageTab("curve");
+            }
+            pushNotice(
+              res.causality_check?.passed === false
+                ? `「${job.script_file || jobMeta.scriptFile}」回测已完成，但检测到未来函数警告，请查看详情`
+                : `已完成「${job.script_file || jobMeta.scriptFile}」回测（用时 ${job.elapsed_sec.toFixed(1)}s，零未来函数通过）`,
+            );
+          } else {
+            const reason = job.error || job.result?.reason || "Python 策略运行未完成";
+            setError(reason);
+            pushNotice(`脚本「${job.script_file || jobMeta.scriptFile}」运行失败：${reason}`);
+          }
+        } catch (err) {
+          stopPolling();
+          setActiveRun(null);
+          const msg = err instanceof Error ? err.message : "查询脚本运行进度失败";
+          setError(msg);
+          pushNotice(`脚本运行进度查询中断：${msg}`);
+        }
+      };
+
+      pollTimerRef.current = window.setTimeout(() => {
+        void tick();
+      }, 300);
+    },
+    [api, pushNotice, stopPolling],
+  );
+
+  // 挂载时自动探测后端是否仍有正在执行的脚本任务（即便刷新页面也可无感续接进度）
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const resp = await api<{ jobs: ScriptRunJobResponse[] }>("/backtest/run-python/jobs", {
+          timeoutMs: 8000,
+        });
+        if (cancelled) return;
+        const runningJob = (resp.jobs ?? []).find((j) => j.status === "running");
+        if (runningJob && !activeRunRef.current) {
+          const fname = runningJob.script_file || "当前脚本";
+          setActiveRun({
+            jobId: runningJob.job_id,
+            scriptKey: fname.trim() || "__inline__",
+            scriptFile: fname,
+            code: "",
+            progress: runningJob.progress,
+            stage: runningJob.stage || "运行中",
+            detail: runningJob.detail || "正在后台执行脚本回测…",
+            elapsedSec: runningJob.elapsed_sec ?? 0,
+          });
+          pollJob({
+            jobId: runningJob.job_id,
+            scriptKey: fname.trim() || "__inline__",
+            scriptFile: fname,
+            code: "",
+          });
+        }
+      } catch {
+        // 忽略探测异常
+      }
+    })();
+    return () => {
+      cancelled = true;
+      stopPolling();
+    };
+  }, [api, pollJob, stopPolling]);
 
   const scriptKey = pyFilename.trim() || "__inline__";
   const result = resultsByScript[scriptKey] ?? null;
@@ -188,11 +360,20 @@ export function ScriptLab({
         return;
       }
       const key = effFile.trim() || "__inline__";
-      setRunning(true);
+      const displayFile = effFile.trim() || "当前脚本";
       setError("");
-      setNotice("");
+      setActiveRun({
+        jobId: "",
+        scriptKey: key,
+        scriptFile: displayFile,
+        code: effCode,
+        progress: 5,
+        stage: "提交任务",
+        detail: `正在启动「${displayFile}」后台回测…`,
+        elapsedSec: 0,
+      });
       try {
-        const res = await api<BacktestResult>("/backtest/run-python", {
+        const started = await api<ScriptRunJobResponse>("/backtest/run-python/start", {
           method: "POST",
           body: JSON.stringify({
             script_file: effFile.trim() || null,
@@ -215,28 +396,27 @@ export function ScriptLab({
             check_causality: true,
             save_experiment: true,
           }),
-          timeoutMs: 60000,
+          timeoutMs: 20000,
         });
-        if (!res.available) {
-          setError(res.reason || "Python 策略运行未完成");
-          return;
-        }
-        setResultsByScript((prev) => ({ ...prev, [key]: res }));
-        setLastRunCodeByScript((prev) => ({ ...prev, [key]: effCode }));
-        if (res.causality_check) {
-          setCausalityByScript((prev) => ({ ...prev, [key]: res.causality_check! }));
-        }
-        setExpRefreshToken((v) => v + 1);
-        setStageTab("curve");
-        setNotice(
-          res.causality_check?.passed === false
-            ? "脚本回测已完成，但检测到未来函数警告，请查看红框详情！"
-            : `已完成「${effFile.trim() || "当前脚本"}」回测并记入实验账本（零未来函数体检通过）`,
-        );
+        setActiveRun({
+          jobId: started.job_id,
+          scriptKey: key,
+          scriptFile: started.script_file || displayFile,
+          code: effCode,
+          progress: started.progress ?? 5,
+          stage: started.stage || "已启动",
+          detail: started.detail || `后台运行「${displayFile}」中…`,
+          elapsedSec: started.elapsed_sec ?? 0,
+        });
+        pollJob({
+          jobId: started.job_id,
+          scriptKey: key,
+          scriptFile: started.script_file || displayFile,
+          code: effCode,
+        });
       } catch (err) {
-        setError(err instanceof Error ? err.message : "运行 Python 策略失败");
-      } finally {
-        setRunning(false);
+        setActiveRun(null);
+        setError(err instanceof Error ? err.message : "启动 Python 策略失败");
       }
     },
     [
@@ -247,6 +427,7 @@ export function ScriptLab({
       endDate,
       feeModel,
       initialCapital,
+      pollJob,
       pyCode,
       pyFilename,
       pyHypothesis,
@@ -279,13 +460,13 @@ export function ScriptLab({
         timeoutMs: 45000,
       });
       setCausalityByScript((prev) => ({ ...prev, [key]: res }));
-      setNotice(res.passed ? "未来函数体检通过：全量与截断输出完全一致" : `检测到未来函数风险：${res.reason}`);
+      pushNotice(res.passed ? "未来函数体检通过：全量与截断输出完全一致" : `检测到未来函数风险：${res.reason}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "未来函数体检失败");
     } finally {
       setCheckingCausality(false);
     }
-  }, [api, endDate, pyCode, pyFilename, startDate]);
+  }, [api, endDate, pushNotice, pyCode, pyFilename, startDate]);
 
   // 仅当脚本回测页处于激活状态时响应 Ctrl+Enter / Cmd+Enter
   useEffect(() => {
@@ -371,24 +552,30 @@ export function ScriptLab({
     }
   };
 
-  const handleRollbackExperiment = useCallback((exp: ExperimentRecord) => {
-    if (!exp.script_code) {
-      setError("该条实验记录未保存源码，无法回滚");
-      return;
-    }
-    const fname = exp.script_file || `rollback_${exp.id.slice(-6)}.py`;
-    setPyFilename(fname);
-    setPyCode(exp.script_code);
-    setPyHypothesis(exp.hypothesis || "");
-    setStageTab("curve");
-    setNotice(`已从实验账本载入「${exp.name}」代码至编辑器，点击「运行脚本」即可复现`);
-  }, []);
+  const handleRollbackExperiment = useCallback(
+    (exp: ExperimentRecord) => {
+      if (!exp.script_code) {
+        setError("该条实验记录未保存源码，无法回滚");
+        return;
+      }
+      const fname = exp.script_file || `rollback_${exp.id.slice(-6)}.py`;
+      setPyFilename(fname);
+      setPyCode(exp.script_code);
+      setPyHypothesis(exp.hypothesis || "");
+      setStageTab("curve");
+      pushNotice(`已从实验账本载入「${exp.name}」代码至编辑器，点击「运行脚本」即可复现`);
+    },
+    [pushNotice],
+  );
 
-  const handleCompareExperimentsResult = useCallback((cmp: BacktestCompareResult) => {
-    setCompareResult(cmp);
-    setStageTab("compare");
-    setNotice(`已完成 ${cmp.series?.length ?? 0} 轮实验同屏对比`);
-  }, []);
+  const handleCompareExperimentsResult = useCallback(
+    (cmp: BacktestCompareResult) => {
+      setCompareResult(cmp);
+      setStageTab("compare");
+      pushNotice(`已完成 ${cmp.series?.length ?? 0} 轮实验同屏对比`);
+    },
+    [pushNotice],
+  );
 
   const headline = result?.headline;
   const metrics = result?.metrics;
@@ -467,7 +654,9 @@ export function ScriptLab({
             onClick={() => void handleRunScript()}
           >
             {running ? <Loader2 size={15} className="spin" aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}
-            <span>{running ? "运行中…" : codeChangedSinceRun ? "重跑脚本" : "运行脚本"}</span>
+            <span className="tabular">
+              {running ? `运行中 ${activeRun?.progress ?? 0}%` : codeChangedSinceRun ? "重跑脚本" : "运行脚本"}
+            </span>
           </button>
         </div>
       </div>
@@ -485,15 +674,17 @@ export function ScriptLab({
       )}
 
       {error && (
-        <div className="bt-inline-alert danger">
+        <div className="bt-inline-alert danger" role="alert">
           <AlertTriangle size={15} aria-hidden="true" />
           <span>{error}</span>
-        </div>
-      )}
-      {notice && !error && (
-        <div className="bt-inline-alert info">
-          <Sparkles size={15} aria-hidden="true" />
-          <span>{notice}</span>
+          <button
+            type="button"
+            className="bt-inline-alert-close"
+            onClick={() => setError("")}
+            aria-label="关闭错误提示"
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
         </div>
       )}
 
@@ -521,7 +712,7 @@ export function ScriptLab({
               checkingCausality={checkingCausality}
               onNotice={(m) => {
                 setError("");
-                setNotice(m);
+                pushNotice(m);
               }}
               onError={setError}
             />
@@ -681,36 +872,67 @@ export function ScriptLab({
             </button>
           </div>
 
+          {activeRun && (
+            <div className="sl-progress-card" role="status" aria-live="polite">
+              <div className="sl-progress-top">
+                <div className="sl-progress-title">
+                  <Loader2 size={15} className="spin" aria-hidden="true" />
+                  <strong>正在运行「{activeRun.scriptFile}」</strong>
+                  <span className="sl-progress-stage">{activeRun.stage}</span>
+                </div>
+                <div className="sl-progress-meta tabular">
+                  <strong>{activeRun.progress}%</strong>
+                  <span>已耗时 {activeRun.elapsedSec.toFixed(1)}s</span>
+                </div>
+              </div>
+              <div
+                className="sl-progress-track"
+                role="progressbar"
+                aria-valuenow={activeRun.progress}
+                aria-valuemin={0}
+                aria-valuemax={100}
+              >
+                <div className="sl-progress-fill" style={{ width: `${Math.max(4, activeRun.progress)}%` }} />
+              </div>
+              <div className="sl-progress-foot">
+                <span>{activeRun.detail}</span>
+                <span className="sl-progress-bg-hint">后台独立运行中，切换页面不会中断</span>
+              </div>
+            </div>
+          )}
+
           {stageTab === "curve" && (
             <>
               {!result ? (
-                <div className="bt-chart-card sl-empty-stage">
-                  <Code2 size={28} aria-hidden="true" />
-                  <h3>尚未运行当前脚本「{pyFilename || "未命名脚本"}」</h3>
-                  <p>
-                    脚本回测页与内置策略回测完全隔离，切换本地 <code>.py</code> 脚本或示范模板时不会混入内置策略结果。
-                    点击右上角「运行脚本」（或按 <code>Ctrl+Enter</code>）即可在隔离沙箱中运行当前脚本并自动完成零未来函数体检。
-                  </p>
-                  <div className="sl-empty-actions">
-                    <button
-                      type="button"
-                      className="button primary"
-                      disabled={running || !pyCode.trim()}
-                      onClick={() => void handleRunScript()}
-                    >
-                      <Play size={14} aria-hidden="true" />
-                      <span>立即运行当前脚本</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="button secondary"
-                      onClick={() => setStageTab("experiments")}
-                    >
-                      <History size={14} aria-hidden="true" />
-                      <span>查看历史实验账本</span>
-                    </button>
+                activeRun ? null : (
+                  <div className="bt-chart-card sl-empty-stage">
+                    <Code2 size={28} aria-hidden="true" />
+                    <h3>尚未运行当前脚本「{pyFilename || "未命名脚本"}」</h3>
+                    <p>
+                      脚本回测页与内置策略回测完全隔离，切换本地 <code>.py</code> 脚本或示范模板时不会混入内置策略结果。
+                      点击右上角「运行脚本」（或按 <code>Ctrl+Enter</code>）即可在隔离沙箱中运行当前脚本并自动完成零未来函数体检。
+                    </p>
+                    <div className="sl-empty-actions">
+                      <button
+                        type="button"
+                        className="button primary"
+                        disabled={running || !pyCode.trim()}
+                        onClick={() => void handleRunScript()}
+                      >
+                        <Play size={14} aria-hidden="true" />
+                        <span>立即运行当前脚本</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="button secondary"
+                        onClick={() => setStageTab("experiments")}
+                      >
+                        <History size={14} aria-hidden="true" />
+                        <span>查看历史实验账本</span>
+                      </button>
+                    </div>
                   </div>
-                </div>
+                )
               ) : (
                 <>
                   <div className="bt-result-banner">

@@ -5,8 +5,10 @@ import hashlib
 import json
 import math
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from threading import RLock
+from uuid import uuid4
 
 from . import demo
 from .agent_bridge import AgentHub, AntigravityAcpBridge
@@ -131,6 +133,8 @@ class Monitor:
         self.horizon_result_cache: dict[str, dict] = {}
         self.workbench_revision = 0
         self.workbench_state: dict[str, object] = self._initial_workbench_state()
+        self.script_jobs: dict[str, dict] = {}
+        self.script_job_tasks: dict[str, asyncio.Task] = {}
         self.frame_lock = RLock()
         self.quotes = {}
         self.feed = None
@@ -2811,7 +2815,11 @@ class Monitor:
     async def stop(self):
         for task in self.tasks:
             task.cancel()
-        await asyncio.gather(*self.tasks, return_exceptions=True)
+        bg_tasks = list(self.script_job_tasks.values())
+        for task in bg_tasks:
+            task.cancel()
+        await asyncio.gather(*self.tasks, *bg_tasks, return_exceptions=True)
+        self.script_job_tasks.clear()
         await self._stop_broker_workers()
         if self.feed:
             self.feed.close()
@@ -3644,9 +3652,22 @@ class Monitor:
         self.store.save_experiment(record)
         return record
 
-    async def run_python_strategy_job(self, req: PythonStrategyRunRequest) -> dict:
+    async def run_python_strategy_job(
+        self,
+        req: PythonStrategyRunRequest,
+        *,
+        progress_cb: Callable[[int, str, str], None] | None = None,
+    ) -> dict:
+        def _emit(pct: int, stage: str, detail: str) -> None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(int(pct), stage, detail)
+                except Exception:
+                    pass
+
         mode = self.settings.mode
         s_root = self.strategies_directory()
+        _emit(5, "解析脚本", "校验脚本语法与安全沙箱规则")
         code, script_label, _ = resolve_script_source(
             self.store.directory,
             script_file=req.script_file,
@@ -3661,11 +3682,15 @@ class Monitor:
 
         frames_by_symbol: dict[str, object] = {}
         missing_reasons: dict[str, str] = {}
-        for sym in symbols:
+        total_syms = max(1, len(symbols))
+        for idx, sym in enumerate(symbols, start=1):
+            pct = 10 + int(20 * (idx - 1) / total_syms)
+            _emit(pct, "拉取行情", f"加载标的日线 ({idx}/{total_syms})：{sym}")
             fr = await self.ensure_backtest_frame(sym, mode=mode, reasons_out=missing_reasons)
             if fr is not None:
                 frames_by_symbol[sym] = fr
 
+        _emit(32, "拉取行情", "加载基准与宏观日线数据")
         benchmark_frames: dict[str, object] = {}
         with self.frame_lock:
             for bm_sym, bm_df in self.macro_frames.items():
@@ -3688,11 +3713,13 @@ class Monitor:
             fred_bundle=fred_bundle,
             names_by_symbol=self._names_lookup(mode),
             lot_sizes=self._lot_sizes_lookup(),
+            progress_cb=progress_cb,
         )
         if missing_reasons:
             result["missing_reasons"] = missing_reasons
 
         if result.get("available") and req.save_experiment:
+            _emit(97, "写入账本", "保存回测实验记录")
             exp = self._record_experiment(
                 result=result,
                 actor=req.actor,
@@ -3712,7 +3739,143 @@ class Monitor:
                 },
             )
             result["experiment"] = {k: v for k, v in exp.items() if k not in {"equity_curve", "script_code"}}
+        _emit(100, "已完成", "脚本回测完成")
         return result
+
+    def _serialize_script_job(self, job: dict, *, include_result: bool = False) -> dict:
+        started_mono = float(job.get("_started_mono") or time.monotonic())
+        finished_mono = job.get("_finished_mono")
+        elapsed = (
+            float(finished_mono) - started_mono
+            if finished_mono is not None
+            else max(0.0, time.monotonic() - started_mono)
+        )
+        payload = {
+            "job_id": job["job_id"],
+            "script_file": job["script_file"],
+            "status": job["status"],
+            "progress": int(job["progress"]),
+            "stage": job["stage"],
+            "detail": job["detail"],
+            "started_at": job["started_at"],
+            "updated_at": job["updated_at"],
+            "elapsed_sec": round(elapsed, 1),
+            "error": job.get("error") or "",
+        }
+        if include_result and job.get("result") is not None:
+            payload["result"] = job["result"]
+        return payload
+
+    def start_python_strategy_task(self, req: PythonStrategyRunRequest) -> dict:
+        """在后端独立事件循环中异步启动 Python 策略脚本，前端切换页面或刷新均不会中断。"""
+        s_root = self.strategies_directory()
+        code, script_label, _ = resolve_script_source(
+            self.store.directory,
+            script_file=req.script_file,
+            script_code=req.script_code,
+            strategies_root=s_root,
+        )
+        ast_info = validate_python_script_ast(code)
+        raw_syms = [normalize_symbol(s) for s in (req.symbols or ast_info["declared_universe"])]
+        symbols = list(dict.fromkeys(s for s in raw_syms if s))[:30]
+        if not symbols:
+            raise ValueError("请在脚本中声明 UNIVERSE = [...]（例如 UNIVERSE = ['NVDA.US', 'MSFT.US']）")
+
+        job_id = uuid4().hex[:12]
+        now_iso = utcnow().isoformat()
+        now_mono = time.monotonic()
+        job_entry: dict = {
+            "job_id": job_id,
+            "script_file": script_label,
+            "status": "running",
+            "progress": 5,
+            "stage": "已启动",
+            "detail": f"准备运行「{script_label}」（{len(symbols)} 只标的）",
+            "started_at": now_iso,
+            "updated_at": now_iso,
+            "_started_mono": now_mono,
+            "_finished_mono": None,
+            "result": None,
+            "error": "",
+        }
+        with self.frame_lock:
+            self.script_jobs[job_id] = job_entry
+            if len(self.script_jobs) > 20:
+                finished_ids = [
+                    jid
+                    for jid, j in self.script_jobs.items()
+                    if jid != job_id and j.get("status") != "running"
+                ]
+                for old_id in finished_ids[: max(0, len(self.script_jobs) - 20)]:
+                    self.script_jobs.pop(old_id, None)
+
+        def _on_progress(pct: int, stage: str, detail: str) -> None:
+            with self.frame_lock:
+                cur = self.script_jobs.get(job_id)
+                if cur is None or cur.get("status") != "running":
+                    return
+                cur["progress"] = max(int(cur.get("progress") or 0), min(99, int(pct)))
+                cur["stage"] = stage
+                cur["detail"] = detail
+                cur["updated_at"] = utcnow().isoformat()
+
+        async def _runner() -> None:
+            try:
+                res = await self.run_python_strategy_job(req, progress_cb=_on_progress)
+                with self.frame_lock:
+                    cur = self.script_jobs.get(job_id)
+                    if cur is not None:
+                        cur["result"] = res
+                        cur["progress"] = 100
+                        cur["stage"] = "已完成" if res.get("available") else "运行未完成"
+                        cur["detail"] = (
+                            f"已完成「{script_label}」回测"
+                            if res.get("available")
+                            else str(res.get("reason") or "Python 策略运行未完成")
+                        )
+                        cur["status"] = "done" if res.get("available") else "error"
+                        cur["error"] = "" if res.get("available") else str(res.get("reason") or "Python 策略运行未完成")
+                        cur["_finished_mono"] = time.monotonic()
+                        cur["updated_at"] = utcnow().isoformat()
+            except asyncio.CancelledError:
+                with self.frame_lock:
+                    cur = self.script_jobs.get(job_id)
+                    if cur is not None:
+                        cur["status"] = "error"
+                        cur["stage"] = "已取消"
+                        cur["error"] = "服务关闭，任务已取消"
+                        cur["_finished_mono"] = time.monotonic()
+                        cur["updated_at"] = utcnow().isoformat()
+                raise
+            except Exception as exc:
+                with self.frame_lock:
+                    cur = self.script_jobs.get(job_id)
+                    if cur is not None:
+                        cur["status"] = "error"
+                        cur["stage"] = "执行失败"
+                        cur["detail"] = str(exc)
+                        cur["error"] = str(exc)
+                        cur["_finished_mono"] = time.monotonic()
+                        cur["updated_at"] = utcnow().isoformat()
+            finally:
+                self.script_job_tasks.pop(job_id, None)
+
+        task = asyncio.create_task(_runner(), name=f"signaldesk-script-{job_id}")
+        self.script_job_tasks[job_id] = task
+        return self._serialize_script_job(job_entry, include_result=False)
+
+    def get_python_strategy_job(self, job_id: str) -> dict | None:
+        with self.frame_lock:
+            job = self.script_jobs.get(job_id)
+            if job is None:
+                return None
+            return self._serialize_script_job(job, include_result=True)
+
+    def list_python_strategy_jobs(self) -> list[dict]:
+        with self.frame_lock:
+            jobs = list(self.script_jobs.values())
+            jobs.sort(key=lambda j: float(j.get("_started_mono") or 0.0), reverse=True)
+            return [self._serialize_script_job(j, include_result=False) for j in jobs[:10]]
 
     async def check_python_causality_job(self, req: PythonCausalityCheckRequest) -> dict:
         mode = self.settings.mode

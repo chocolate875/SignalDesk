@@ -12,6 +12,7 @@ import {
   FlaskConical,
   LineChart,
   List,
+  Loader2,
   Monitor,
   Moon,
   MoreHorizontal,
@@ -643,7 +644,13 @@ export default function App() {
   const [detail, setDetail] = useState<Detail | null>(null);
   const [settings, setSettings] = useState(false);
   const [first, setFirst] = useState(!localStorage.getItem("sd-onboarded"));
-  const [toast, setToast] = useState("");
+  const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
+  const [scriptRunStatus, setScriptRunStatus] = useState<{
+    running: boolean;
+    progress: number;
+    stage: string;
+    scriptFile: string;
+  } | null>(null);
   const [editor, setEditor] = useState<
     | {
         stock: Stock | null;
@@ -791,7 +798,11 @@ export default function App() {
     [isMobile],
   );
 
-  const notify = (s: string) => setToast(s);
+  const notify = useCallback((s: string) => {
+    const trimmed = s.trim();
+    if (!trimmed) return;
+    setToast({ id: Date.now() + Math.random(), text: trimmed });
+  }, []);
   const runLocal = (action: () => void) => {
     if (lanView) notify("局域网看板为只读，请在主机上操作");
     else action();
@@ -801,7 +812,7 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(""), 6500);
+    const t = setTimeout(() => setToast(null), 5500);
     return () => clearTimeout(t);
   }, [toast]);
 
@@ -824,9 +835,9 @@ export default function App() {
       );
     }
     if (meta.last_summary) {
-      setToast(`${meta.last_actor || "Agent"}：${meta.last_summary}`);
+      notify(`${meta.last_actor || "Agent"}：${meta.last_summary}`);
     }
-  }, [data?.workbench_meta, switchWorkspaceView]);
+  }, [data?.workbench_meta, notify, switchWorkspaceView]);
 
   useEffect(() => {
     if (
@@ -1285,20 +1296,46 @@ export default function App() {
                     role="tab"
                     aria-selected={backtestSubView === "scripts"}
                     className={backtestSubView === "scripts" ? "active" : ""}
-                    title="脚本回测：本地 .py 自由策略 · 沙箱 · 实验账本"
+                    title={
+                      scriptRunStatus?.running
+                        ? `脚本「${scriptRunStatus.scriptFile}」后台运行中：${scriptRunStatus.stage} (${scriptRunStatus.progress}%)`
+                        : "脚本回测：本地 .py 自由策略 · 沙箱 · 实验账本"
+                    }
                     onClick={() => switchBacktestSubView("scripts")}
                   >
-                    <Code2 size={13} aria-hidden="true" />
+                    {scriptRunStatus?.running ? (
+                      <Loader2 size={13} className="spin" aria-hidden="true" />
+                    ) : (
+                      <Code2 size={13} aria-hidden="true" />
+                    )}
                     <span>脚本</span>
                   </button>
                 </div>
               ) : (
                 <button
                   type="button"
-                  onClick={() => switchWorkspaceView("backtest")}
+                  title={
+                    scriptRunStatus?.running
+                      ? `脚本「${scriptRunStatus.scriptFile}」后台运行中：${scriptRunStatus.stage} (${scriptRunStatus.progress}%)`
+                      : "进入策略与回测工作台"
+                  }
+                  onClick={() =>
+                    switchWorkspaceView(
+                      "backtest",
+                      scriptRunStatus?.running ? "scripts" : undefined,
+                    )
+                  }
                 >
-                  <FlaskConical size={13} aria-hidden="true" />
-                  <span>策略与回测</span>
+                  {scriptRunStatus?.running ? (
+                    <Loader2 size={13} className="spin" aria-hidden="true" />
+                  ) : (
+                    <FlaskConical size={13} aria-hidden="true" />
+                  )}
+                  <span>
+                    {scriptRunStatus?.running
+                      ? `脚本 ${scriptRunStatus.progress}%`
+                      : "策略与回测"}
+                  </span>
                 </button>
               )}
             </nav>
@@ -2094,6 +2131,8 @@ export default function App() {
                   reverse={reverse}
                   isMobile={isMobile}
                   workbenchMeta={data?.workbench_meta ?? null}
+                  notify={notify}
+                  onRunStatusChange={setScriptRunStatus}
                 />
               </ErrorBoundary>
             </div>
@@ -2309,12 +2348,12 @@ export default function App() {
       )}
 
       {toast && (
-        <div className="toast" role="status">
+        <div className="toast" role="status" key={toast.id}>
           <CircleDot size={17} />
-          <span>{toast}</span>
+          <span>{toast.text}</span>
           <button
             type="button"
-            onClick={() => setToast("")}
+            onClick={() => setToast(null)}
             aria-label="关闭提示"
           >
             <X size={16} />

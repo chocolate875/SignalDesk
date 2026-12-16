@@ -439,6 +439,37 @@ def test_bt_v2_api_scripts_experiments_factor_audit_agent_and_lan_403(tmp_path):
         assert client.put("/api/settings", json=cur_settings).status_code == 200
         assert client.get("/api/backtest/scripts").json()["is_custom"] is False
 
+        # 异步后台任务启动 + 进度轮询 + 列表查询
+        start_resp = client.post(
+            "/api/backtest/run-python/start",
+            json={
+                "script_file": "agent_alpha.py",
+                "symbols": ["NVDA.US", "MSFT.US"],
+                "check_causality": True,
+                "save_experiment": False,
+            },
+        )
+        assert start_resp.status_code == 200
+        job_id = start_resp.json()["job_id"]
+        assert job_id
+        jobs_list = client.get("/api/backtest/run-python/jobs")
+        assert jobs_list.status_code == 200
+        assert any(j["job_id"] == job_id for j in jobs_list.json()["jobs"])
+        import time as _time
+
+        final_job = None
+        for _ in range(80):
+            jr = client.get(f"/api/backtest/run-python/jobs/{job_id}")
+            assert jr.status_code == 200
+            final_job = jr.json()
+            if final_job["status"] in {"done", "error"}:
+                break
+            _time.sleep(0.1)
+        assert final_job is not None
+        assert final_job["status"] == "done", final_job
+        assert final_job["progress"] == 100
+        assert final_job["result"]["available"] is True
+
         # 删除脚本与实验
         assert client.delete("/api/backtest/scripts/agent_alpha.py").status_code == 200
         assert client.delete(f"/api/backtest/experiments/{exp1_id}").status_code == 200
@@ -451,6 +482,8 @@ def test_bt_v2_api_scripts_experiments_factor_audit_agent_and_lan_403(tmp_path):
         assert lan_client.get("/api/backtest/scripts").status_code == 403
         assert lan_client.post("/api/backtest/scripts", json={"filename": "a.py", "code": "def on_bar(c): return {}"}, headers=headers).status_code == 403
         assert lan_client.post("/api/backtest/run-python", json={"script_code": "def on_bar(c): return {}"}, headers=headers).status_code == 403
+        assert lan_client.post("/api/backtest/run-python/start", json={"script_code": "def on_bar(c): return {}"}, headers=headers).status_code == 403
+        assert lan_client.get("/api/backtest/run-python/jobs").status_code == 403
         assert lan_client.post("/api/backtest/check-causality", json={"script_code": "def on_bar(c): return {}"}, headers=headers).status_code == 403
         assert lan_client.post("/api/backtest/factor-audit", json={}, headers=headers).status_code == 403
         assert lan_client.get("/api/backtest/experiments").status_code == 403
