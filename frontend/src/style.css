@@ -8943,6 +8943,7 @@ html.theme-switching *::after {
   flex-direction: column;
   gap: 12px;
   padding: 14px;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   background: var(--panel);
@@ -9592,6 +9593,7 @@ html.theme-switching *::after {
   flex-direction: column;
   gap: 14px;
   padding: 16px 18px 24px;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   min-width: 0;

@@ -486,7 +486,7 @@ export function ScriptLab({
   const yearlyRows = useMemo(() => result?.yearly_returns ?? [], [result?.yearly_returns]);
 
   return (
-    <div className="bt-page sl-page">
+    <div className="bt-shell sl-page">
       {/* 顶部脚本专属控制栏 */}
       <div className="bt-command-bar sl-command-bar">
         <div className="bt-cmd-left">
