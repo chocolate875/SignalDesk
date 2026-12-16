@@ -147,6 +147,7 @@ class Monitor:
         self.horizon_result_cache: dict[str, dict] = {}
         self.backtest_result_cache: dict[str, dict] = {}
         self.python_result_cache: dict[str, dict] = {}
+        self._script_worker_sem: asyncio.Semaphore | None = None
         self.workbench_revision = 0
         self.workbench_state: dict[str, object] = self._initial_workbench_state()
         self.script_jobs: dict[str, dict] = {}
@@ -3061,13 +3062,27 @@ class Monitor:
                     out[sym] = int(ls)
         return out
 
+    def _get_script_worker_sem(self) -> asyncio.Semaphore:
+        if self._script_worker_sem is None:
+            self._script_worker_sem = asyncio.Semaphore(2)
+        return self._script_worker_sem
+
     def backtest_cache_stats(self) -> dict:
         live_stat = self.store.bar_source_stats("backtest-live")
         demo_stat = self.store.bar_source_stats("backtest-demo")
-        total_bytes = live_stat["bytes_estimate"] + demo_stat["bytes_estimate"]
+        sim_stat = self.store.sim_cache_stats()
+        with self.frame_lock:
+            mem_counts = {
+                "builtin": len(self.backtest_result_cache),
+                "python": len(self.python_result_cache),
+                "horizons": len(self.horizon_result_cache),
+                "prepared": len(self.horizon_prepared_cache),
+            }
+        total_bytes = live_stat["bytes_estimate"] + demo_stat["bytes_estimate"] + sim_stat["bytes_estimate"]
         return {
             "live": live_stat,
             "demo": demo_stat,
+            "sim_cache": {**sim_stat, "memory": mem_counts},
             "total_rows": live_stat["rows"] + demo_stat["rows"],
             "total_symbols": live_stat["symbols"] + demo_stat["symbols"],
             "total_bytes_estimate": total_bytes,
@@ -3075,17 +3090,21 @@ class Monitor:
         }
 
     def clear_backtest_cache(self) -> dict:
-        """仅清空回测临时缓存分区（backtest-live-fwd-v3 / backtest-demo），绝不触碰实盘或分析归档。"""
+        """清空回测临时 K 线缓存、持久化仿真结果快照及全部内存回测缓存，保留自选持仓与实验账本元数据。"""
         r_live = self.store.clear_bar_source("backtest-live")
         r_demo = self.store.clear_bar_source("backtest-demo")
+        r_sim = self.store.clear_simulation_caches()
         self.history_budget.clear_provider_prefix("backtest-live")
         with self.frame_lock:
             self.horizon_prepared_cache.clear()
             self.horizon_result_cache.clear()
+            self.backtest_result_cache.clear()
+            self.python_result_cache.clear()
         return {
             "ok": True,
             "deleted_rows": r_live["deleted_rows"] + r_demo["deleted_rows"],
             "deleted_symbols": r_live["deleted_symbols"] + r_demo["deleted_symbols"],
+            "deleted_sim_snapshots": r_sim["deleted_snapshots"],
             "stats": self.backtest_cache_stats(),
         }
 
@@ -3496,41 +3515,105 @@ class Monitor:
                 if spy_df is not None:
                     bm_py["SPY.US"] = spy_df
             fred_py = demo_fred_bundle(utcnow()) if mode == "demo" else self.store.get("macro-fred:live")
-            _emit(50, "多起点模拟", f"沙箱逐月独立模拟（{len(symbols_py)} 只标的）")
             req_fields = set(req.model_fields_set)
-            res_py = await asyncio.to_thread(
-                run_python_horizon_matrix,
-                base_dir=self.store.directory,
-                script_file=resolved.script_file,
-                script_code=resolved.script_code,
-                symbols=symbols_py,
-                frames_by_symbol=frames_by_symbol_py,
-                benchmark_frames=bm_py,
-                fred_bundle=fred_py,
-                names_by_symbol=self._names_lookup(mode),
-                horizon_months=resolved.horizon_months,
-                window_mode=resolved.window_mode,
-                cost_bps=resolved.cost_bps if "cost_bps" in req_fields else None,
-                initial_capital=resolved.initial_capital if "initial_capital" in req_fields else None,
-                fee_model=resolved.fee_model if "fee_model" in req_fields else None,
-                share_rounding=resolved.share_rounding if "share_rounding" in req_fields else None,
-                slippage_mode=resolved.slippage_mode if "slippage_mode" in req_fields else None,
-                slippage_bps=resolved.slippage_bps if "slippage_bps" in req_fields else None,
-                use_dtb3_rf=resolved.use_dtb3_rf if "use_dtb3_rf" in req_fields else None,
-                cash_interest=resolved.cash_interest if "cash_interest" in req_fields else None,
-                qty_step=resolved.qty_step if "qty_step" in req_fields else None,
-                custom_commission_bps=resolved.custom_commission_bps if "custom_commission_bps" in req_fields else None,
-                custom_min_fee=resolved.custom_min_fee if "custom_min_fee" in req_fields else None,
-                custom_sell_stamp_bps=resolved.custom_sell_stamp_bps if "custom_sell_stamp_bps" in req_fields else None,
-                custom_per_share_fee=resolved.custom_per_share_fee if "custom_per_share_fee" in req_fields else None,
-                custom_fee=resolved.custom_fee if "custom_fee" in req_fields else None,
-                session_mode=resolved.session_mode if "session_mode" in req_fields else None,
-                start_date=resolved.start_date,
-                end_date=resolved.end_date,
-                min_warmup_bars=resolved.min_warmup_bars,
-                lot_sizes=self._lot_sizes_lookup(),
-                strategies_root=s_root,
+            lot_sizes_py = self._lot_sizes_lookup()
+
+            # 为 Python 多起点矩阵建立严格因果内存缓存：同脚本/参数/期限/滚动模式直接命中免重算
+            hm_py_key_payload = json.dumps(
+                {
+                    "v": BACKTEST_VERSION,
+                    "kind": "python_horizon",
+                    "mode": mode,
+                    "code_hash": ast_info.get("code_hash") or "",
+                    "symbols": symbols_py,
+                    "horizon_months": resolved.horizon_months,
+                    "window_mode": resolved.window_mode,
+                    "start_date": resolved.start_date,
+                    "end_date": resolved.end_date,
+                    "min_warmup_bars": resolved.min_warmup_bars,
+                    "overrides": {
+                        k: getattr(resolved, k)
+                        for k in (
+                            "cost_bps",
+                            "initial_capital",
+                            "fee_model",
+                            "share_rounding",
+                            "slippage_mode",
+                            "slippage_bps",
+                            "use_dtb3_rf",
+                            "cash_interest",
+                            "qty_step",
+                            "custom_commission_bps",
+                            "custom_min_fee",
+                            "custom_sell_stamp_bps",
+                            "custom_per_share_fee",
+                            "custom_fee",
+                            "session_mode",
+                        )
+                        if k in req_fields
+                    },
+                    "sym_sigs": {s: self._frame_fingerprint(frames_by_symbol_py.get(s)) for s in sorted(frames_by_symbol_py)},
+                    "bm_sigs": {s: self._frame_fingerprint(bm_py.get(s)) for s in sorted(bm_py)},
+                    "fred_sig": (
+                        f"demo:{utcnow().strftime('%Y-%m-%d')}"
+                        if mode == "demo"
+                        else ((fred_py or {}).get("fetched_at") if fred_py else None)
+                    ),
+                    "lot_sizes": {s: lot_sizes_py.get(s) for s in sorted(frames_by_symbol_py)},
+                },
+                sort_keys=True,
+                ensure_ascii=False,
             )
+            hm_py_cache_key = hashlib.sha256(hm_py_key_payload.encode("utf-8")).hexdigest()
+            with self.frame_lock:
+                cached_py_hm = self.horizon_result_cache.get(hm_py_cache_key)
+            if cached_py_hm is not None:
+                _emit(100, "已完成", "命中相同多起点缓存，已直接读取结果")
+                return {**copy.deepcopy(cached_py_hm), "cached": True}
+
+            sem = self._get_script_worker_sem()
+            if sem.locked():
+                _emit(42, "排队等待", "另一项脚本计算进行中，正在等待沙箱并发槽位")
+            async with sem:
+                _emit(50, "多起点模拟", f"沙箱逐月独立模拟（{len(symbols_py)} 只标的）")
+                res_py = await asyncio.to_thread(
+                    run_python_horizon_matrix,
+                    base_dir=self.store.directory,
+                    script_file=resolved.script_file,
+                    script_code=resolved.script_code,
+                    symbols=symbols_py,
+                    frames_by_symbol=frames_by_symbol_py,
+                    benchmark_frames=bm_py,
+                    fred_bundle=fred_py,
+                    names_by_symbol=self._names_lookup(mode),
+                    horizon_months=resolved.horizon_months,
+                    window_mode=resolved.window_mode,
+                    cost_bps=resolved.cost_bps if "cost_bps" in req_fields else None,
+                    initial_capital=resolved.initial_capital if "initial_capital" in req_fields else None,
+                    fee_model=resolved.fee_model if "fee_model" in req_fields else None,
+                    share_rounding=resolved.share_rounding if "share_rounding" in req_fields else None,
+                    slippage_mode=resolved.slippage_mode if "slippage_mode" in req_fields else None,
+                    slippage_bps=resolved.slippage_bps if "slippage_bps" in req_fields else None,
+                    use_dtb3_rf=resolved.use_dtb3_rf if "use_dtb3_rf" in req_fields else None,
+                    cash_interest=resolved.cash_interest if "cash_interest" in req_fields else None,
+                    qty_step=resolved.qty_step if "qty_step" in req_fields else None,
+                    custom_commission_bps=resolved.custom_commission_bps if "custom_commission_bps" in req_fields else None,
+                    custom_min_fee=resolved.custom_min_fee if "custom_min_fee" in req_fields else None,
+                    custom_sell_stamp_bps=resolved.custom_sell_stamp_bps if "custom_sell_stamp_bps" in req_fields else None,
+                    custom_per_share_fee=resolved.custom_per_share_fee if "custom_per_share_fee" in req_fields else None,
+                    custom_fee=resolved.custom_fee if "custom_fee" in req_fields else None,
+                    session_mode=resolved.session_mode if "session_mode" in req_fields else None,
+                    start_date=resolved.start_date,
+                    end_date=resolved.end_date,
+                    min_warmup_bars=resolved.min_warmup_bars,
+                    lot_sizes=lot_sizes_py,
+                    strategies_root=s_root,
+                )
+            if res_py.get("available"):
+                with self.frame_lock:
+                    if len(self.horizon_result_cache) >= 24:
+                        self.horizon_result_cache.pop(next(iter(self.horizon_result_cache)))
+                    self.horizon_result_cache[hm_py_cache_key] = copy.deepcopy(res_py)
             _emit(100, "已完成", "脚本多起点矩阵完成")
             return res_py
         if not req.symbols and req.portfolio_id:
@@ -3543,14 +3626,22 @@ class Monitor:
                 updates["strategy_id"] = found["default_strategy_id"]
             resolved = req.model_copy(update=updates)
 
-        symbols = list(dict.fromkeys(normalize_symbol(s) for s in resolved.symbols if normalize_symbol(s)))
+        symbols = list(
+            dict.fromkeys(
+                normalize_symbol(s)
+                for s in (resolved.symbols or [it.symbol for it in resolved.items])
+                if normalize_symbol(s)
+            )
+        )
         if not symbols:
             raise ValueError("请至少选择 1 只标的进行多起点回测")
         resolved = resolved.model_copy(update={"symbols": symbols})
 
-        need_macro = bool(resolved.overlays.macro_headwind_defense)
-        need_wave = resolved.strategy_id in {"wave_pullback", "wave_breakout", "level_band"}
-        need_levels = resolved.strategy_id == "level_band"
+        need_macro = bool(resolved.overlays.macro_headwind_defense or resolved.use_dtb3_rf or resolved.cash_interest)
+        item_sids = {it.strategy_id for it in (resolved.items or []) if it.strategy_id}
+        all_sids = {resolved.strategy_id, *item_sids}
+        need_wave = bool(all_sids & {"wave_pullback", "wave_breakout", "level_band"})
+        need_levels = "level_band" in all_sids
         need_academic = any(
             (
                 resolved.overlays.residual_mom_positive,
@@ -3560,7 +3651,7 @@ class Monitor:
                 resolved.overlays.vol_target_sizing,
             )
         ) or (
-            resolved.strategy_id == "cross_section_rotation"
+            "cross_section_rotation" in all_sids
             and str((resolved.strategy_params or {}).get("rank_factor", "mom_12_1")) == "residual_mom"
         )
 
@@ -3590,13 +3681,28 @@ class Monitor:
         # 构造严格因果缓存键（覆盖标的、复权数据版本、规则与参数版本、脚本、起点、期限与成本）
         spy_sig = self._frame_fingerprint(benchmark_frames.get("SPY.US"))
         sym_sigs = {sym: self._frame_fingerprint(frames_by_symbol.get(sym)) for sym in symbols}
-        fred_sig = (fred_bundle or {}).get("fetched_at") if need_macro else None
+        fred_sig = (
+            (f"demo:{utcnow().strftime('%Y-%m-%d')}" if mode == "demo" else (fred_bundle or {}).get("fetched_at"))
+            if need_macro
+            else None
+        )
         key_payload = json.dumps(
             {
                 "v": BACKTEST_VERSION,
                 "mode": mode,
                 "rules": self.settings.rules.model_dump(),
                 "symbols": symbols,
+                "items": [it.model_dump() for it in (resolved.items or [])],
+                "weight_mode": resolved.weight_mode,
+                "rebalance": resolved.rebalance,
+                "include_portfolio_row": bool(resolved.include_portfolio_row),
+                "initial_capital": resolved.initial_capital,
+                "fee_model": resolved.fee_model,
+                "share_rounding": resolved.share_rounding,
+                "slippage_mode": resolved.slippage_mode,
+                "slippage_bps": resolved.slippage_bps,
+                "use_dtb3_rf": resolved.use_dtb3_rf,
+                "cash_interest": resolved.cash_interest,
                 "sym_sigs": sym_sigs,
                 "spy_sig": spy_sig,
                 "fred_sig": fred_sig,
@@ -4014,18 +4120,22 @@ class Monitor:
                     out_cached["missing_reasons"] = missing_reasons
                 return out_cached
 
-        result = await asyncio.to_thread(
-            run_python_strategy,
-            req,
-            self.store.directory,
-            frames_by_symbol,
-            strategies_root=s_root,
-            benchmark_frames=benchmark_frames,
-            fred_bundle=fred_bundle,
-            names_by_symbol=self._names_lookup(mode),
-            lot_sizes=lot_sizes,
-            progress_cb=progress_cb,
-        )
+        sem = self._get_script_worker_sem()
+        if sem.locked():
+            _emit(38, "排队等待", "另一项脚本计算进行中，正在等待沙箱并发槽位")
+        async with sem:
+            result = await asyncio.to_thread(
+                run_python_strategy,
+                req,
+                self.store.directory,
+                frames_by_symbol,
+                strategies_root=s_root,
+                benchmark_frames=benchmark_frames,
+                fred_bundle=fred_bundle,
+                names_by_symbol=self._names_lookup(mode),
+                lot_sizes=lot_sizes,
+                progress_cb=progress_cb,
+            )
         if missing_reasons:
             result["missing_reasons"] = missing_reasons
 

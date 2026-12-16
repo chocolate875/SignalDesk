@@ -455,6 +455,17 @@ export function ScriptLab({
   const [error, setError] = useState("");
   const [expRefreshToken, setExpRefreshToken] = useState(0);
   const [compareResult, setCompareResult] = useState<BacktestCompareResult | null>(null);
+  const [horizonsByScript, setHorizonsByScript] = useState<
+    Record<
+      string,
+      {
+        matrix: HorizonMatrixResult;
+        sig: string;
+        horizonMonths: number;
+        windowMode: HorizonWindowMode;
+      }
+    >
+  >({});
   const [externalHorizonSync, setExternalHorizonSync] = useState<{
     revision: number;
     matrix: HorizonMatrixResult | null;
@@ -465,9 +476,12 @@ export function ScriptLab({
   const lastSyncedRevRef = useRef<number>(0);
   const activePropRef = useRef<boolean>(active);
   activePropRef.current = active;
+  const stageTabRef = useRef<ScriptStageTab>(stageTab);
+  stageTabRef.current = stageTab;
 
-  const activeScriptJob = computeJobs?.getRunningByKind("python_script") ?? null;
-  const activeCausalityJob = computeJobs?.getRunningByKind("causality_check") ?? null;
+  const activeScriptJob = computeJobs?.getRunningByKind("python_script", "scripts") ?? null;
+  const activeHorizonJob = computeJobs?.getRunningByKind("horizon_matrix", "scripts") ?? null;
+  const activeCausalityJob = computeJobs?.getRunningByKind("causality_check", "scripts") ?? null;
   const running = submittingRun || Boolean(activeScriptJob);
   const causalityBusy = checkingCausality || Boolean(activeCausalityJob);
 
@@ -493,7 +507,28 @@ export function ScriptLab({
 
   const scriptKey = pyFilename.trim() || "__inline__";
   const result = resultsByScript[scriptKey] ?? null;
+  const persistedHorizon = horizonsByScript[scriptKey] ?? null;
   const pyCausality = causalityByScript[scriptKey] ?? null;
+
+  const handlePersistHorizon = useCallback(
+    (
+      mat: HorizonMatrixResult,
+      sig: string,
+      hm: number,
+      wm: HorizonWindowMode,
+      scopeKey: string,
+    ) => {
+      const k = scopeKey || "__inline__";
+      setHorizonsByScript((prev) => ({
+        ...prev,
+        [k]: { matrix: mat, sig, horizonMonths: hm, windowMode: wm },
+      }));
+      if (stageTabRef.current !== "horizons") {
+        pushNotice(`「${k === "__inline__" ? "当前脚本" : k}」多起点回测已完成，切至「多起点回测」可立即查看`);
+      }
+    },
+    [pushNotice],
+  );
   const codeChangedSinceRun = Boolean(
     result && lastRunCodeByScript[scriptKey] != null && lastRunCodeByScript[scriptKey] !== pyCode,
   );
@@ -583,7 +618,14 @@ export function ScriptLab({
               setCausalityByScript((prev) => ({ ...prev, [key]: res.causality_check! }));
             }
             setExpRefreshToken((v) => v + 1);
-            if (activePropRef.current) setStageTab("curve");
+            // 若用户当前正在查看多起点或实验账本（特别是多起点仍在并行计算时），不强行抢切页签
+            if (activePropRef.current && stageTabRef.current === "curve") {
+              setStageTab("curve");
+            } else {
+              pushNotice(
+                `「${displayFile}」单次回测已完成${res.cached_hit ? "（命中缓存直读）" : ""}，切至「收益与仓位」查看`,
+              );
+            }
           },
           onError: (reason) => {
             setError(reason || "Python 策略运行未完成");
@@ -1381,8 +1423,14 @@ export function ScriptLab({
               className={stageTab === "curve" ? "active" : ""}
               onClick={() => setStageTab("curve")}
             >
-              <Activity size={14} aria-hidden="true" />
-              <span>收益与仓位</span>
+              {activeScriptJob ? (
+                <Loader2 size={14} className="spin" aria-hidden="true" />
+              ) : (
+                <Activity size={14} aria-hidden="true" />
+              )}
+              <span>
+                收益与仓位{activeScriptJob ? ` ${activeScriptJob.progress}%` : ""}
+              </span>
             </button>
             <button
               type="button"
@@ -1391,8 +1439,14 @@ export function ScriptLab({
               className={stageTab === "horizons" ? "active" : ""}
               onClick={() => setStageTab("horizons")}
             >
-              <Grid2x2 size={14} aria-hidden="true" />
-              <span>多起点回测</span>
+              {activeHorizonJob ? (
+                <Loader2 size={14} className="spin" aria-hidden="true" />
+              ) : (
+                <Grid2x2 size={14} aria-hidden="true" />
+              )}
+              <span>
+                多起点回测{activeHorizonJob ? ` ${activeHorizonJob.progress}%` : ""}
+              </span>
             </button>
             <button
               type="button"
@@ -1696,6 +1750,12 @@ export function ScriptLab({
               externalRevision={externalHorizonSync.revision}
               externalHorizonMonths={externalHorizonSync.horizonMonths}
               externalWindowMode={externalHorizonSync.windowMode}
+              persistedMatrix={persistedHorizon?.matrix ?? null}
+              persistedSig={persistedHorizon?.sig ?? ""}
+              persistedHorizonMonths={persistedHorizon?.horizonMonths}
+              persistedWindowMode={persistedHorizon?.windowMode}
+              cacheScopeKey={scriptKey}
+              onMatrixPersist={handlePersistHorizon}
               computeJobs={computeJobs}
               subView="scripts"
             />

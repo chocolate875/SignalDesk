@@ -1007,11 +1007,24 @@ export type HorizonCell = {
 export type HorizonMatrixRow = {
   symbol: string;
   name: string;
+  is_portfolio?: boolean;
   comparable_count: number;
   dual_pass_count: number;
   dual_pass_rate_pct: number | null;
   error: string | null;
   cells: HorizonCell[];
+};
+
+export type HorizonPortfolioSummary = {
+  comparable_count: number;
+  dual_pass_count: number;
+  dual_pass_rate_pct: number | null;
+  beat_return_count: number;
+  beat_return_rate_pct: number | null;
+  entry_rate_pct: number | null;
+  median_excess_pp: number | null;
+  median_dd_improvement_pp: number | null;
+  median_exposure_pct: number | null;
 };
 
 export type HorizonMatrixSummary = {
@@ -1035,6 +1048,10 @@ export type HorizonMatrixSummary = {
 export type HorizonMatrixRequestPayload = {
   portfolio_id?: string | null;
   symbols: string[];
+  items?: StrategyPortfolioItem[];
+  weight_mode?: WeightMode;
+  rebalance?: RebalanceFreq;
+  include_portfolio_row?: boolean;
   strategy_id: StrategyId;
   strategy_params: Record<string, number | boolean | string>;
   overlays: BacktestOverlayOptions;
@@ -1069,6 +1086,7 @@ export type HorizonMatrixResult = {
   min_warmup_bars?: number;
   start_months?: string[];
   rows?: HorizonMatrixRow[];
+  portfolio_summary?: HorizonPortfolioSummary | null;
   summary?: HorizonMatrixSummary;
   data_notes?: string[];
   missing_reasons?: Record<string, string>;
@@ -1502,6 +1520,13 @@ export type BacktestCompareResult = {
 export type BacktestCacheStats = {
   live: { source: string; rows: number; symbols: number; bytes_estimate: number };
   demo: { source: string; rows: number; symbols: number; bytes_estimate: number };
+  sim_cache?: {
+    snapshots: number;
+    kv_rows: number;
+    bytes_estimate: number;
+    mb_estimate: number;
+    memory?: { builtin: number; python: number; horizons: number; prepared: number };
+  };
   total_rows: number;
   total_symbols: number;
   total_bytes_estimate: number;

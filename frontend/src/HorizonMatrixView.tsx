@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
   BookmarkPlus,
   CandlestickChart as CandleIcon,
@@ -16,9 +17,12 @@ import type {
   HorizonMatrixRequestPayload,
   HorizonMatrixResult,
   HorizonWindowMode,
+  RebalanceFreq,
   ShareRoundingMode,
   SlippageMode,
   StrategyId,
+  StrategyPortfolioItem,
+  WeightMode,
 } from "./types";
 import type { ComputeJobsController } from "./useComputeJobs";
 
@@ -30,6 +34,10 @@ type ApiFn = <T = Record<string, unknown>>(
 type Props = {
   api: ApiFn;
   symbols: string[];
+  items?: StrategyPortfolioItem[];
+  weightMode?: WeightMode;
+  rebalance?: RebalanceFreq;
+  includePortfolioRow?: boolean;
   strategyId: StrategyId;
   strategyName: string;
   strategyParams: Record<string, number | boolean | string>;
@@ -50,7 +58,20 @@ type Props = {
   externalRevision?: number;
   externalHorizonMonths?: number;
   externalWindowMode?: HorizonWindowMode;
+  persistedMatrix?: HorizonMatrixResult | null;
+  persistedSig?: string;
+  persistedHorizonMonths?: number;
+  persistedWindowMode?: HorizonWindowMode;
+  cacheScopeKey?: string;
+  onMatrixPersist?: (
+    matrix: HorizonMatrixResult,
+    sig: string,
+    horizonMonths: number,
+    windowMode: HorizonWindowMode,
+    scopeKey: string,
+  ) => void;
   onJumpReplay?: (symbol: string, startDate: string, endDate: string) => void;
+  onJumpPortfolioCurve?: (startDate: string, endDate: string) => void;
   onPrefillDraft?: (symbol: string, effectiveDate: string) => void;
   computeJobs?: ComputeJobsController;
   subView?: "builtin" | "scripts";
@@ -86,6 +107,11 @@ function fmtSigned(v: number | null | undefined, digits = 2): string {
   return `${prefix}${Math.abs(v).toFixed(digits)}`;
 }
 
+function hmToneClass(v: number | null | undefined): string {
+  if (v == null || !Number.isFinite(v) || Math.abs(v) < 1e-6) return "";
+  return v > 0 ? "quote-up" : "quote-down";
+}
+
 function shortMonth(ym: string): string {
   return ym.length >= 7 ? `${ym.slice(2, 4)}.${ym.slice(5, 7)}` : ym;
 }
@@ -101,6 +127,10 @@ function todayIso(): string {
 export function HorizonMatrixView({
   api,
   symbols,
+  items,
+  weightMode,
+  rebalance,
+  includePortfolioRow = false,
   strategyId,
   strategyName,
   strategyParams,
@@ -121,29 +151,52 @@ export function HorizonMatrixView({
   externalRevision = 0,
   externalHorizonMonths,
   externalWindowMode,
+  persistedMatrix = null,
+  persistedSig = "",
+  persistedHorizonMonths,
+  persistedWindowMode,
+  cacheScopeKey = "default",
+  onMatrixPersist,
   onJumpReplay,
+  onJumpPortfolioCurve,
   onPrefillDraft,
   computeJobs,
   subView,
 }: Props) {
+  const initMat = persistedMatrix ?? externalMatrix ?? null;
   const [horizonMonths, setHorizonMonths] = useState<number>(
-    () => externalHorizonMonths ?? externalMatrix?.horizon_months ?? 12,
+    () => persistedHorizonMonths ?? externalHorizonMonths ?? initMat?.horizon_months ?? 12,
   );
   const [windowMode, setWindowMode] = useState<HorizonWindowMode>(
-    () => externalWindowMode ?? externalMatrix?.window_mode ?? "rolling",
+    () => persistedWindowMode ?? externalWindowMode ?? initMat?.window_mode ?? "rolling",
   );
   const [costChoice, setCostChoice] = useState<"sync" | "10" | "25">("sync");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [matrix, setMatrix] = useState<HorizonMatrixResult | null>(() => externalMatrix ?? null);
+  const [matrix, setMatrix] = useState<HorizonMatrixResult | null>(() => initMat);
   const [selectedCell, setSelectedCell] = useState<HorizonCell | null>(() => {
-    if (!externalMatrix) return null;
-    const allCells = (externalMatrix.rows ?? []).flatMap((r) => r.cells);
+    if (!initMat) return null;
+    const allCells = (initMat.rows ?? []).flatMap((r) => r.cells);
     return allCells.find((c) => c.status !== "missing") ?? allCells[0] ?? null;
   });
   const reqIdRef = useRef(0);
   const lastExternalRevRef = useRef<number>(externalMatrix ? externalRevision : 0);
-  const [lastRunSig, setLastRunSig] = useState<string>("");
+  const [lastRunSig, setLastRunSig] = useState<string>(() => persistedSig || "");
+
+  // 切回多起点页签或切换不同脚本时，立即恢复父级保留的该作用域多起点结果（绝不丢失）
+  useEffect(() => {
+    setMatrix(persistedMatrix ?? null);
+    setLastRunSig(persistedSig || "");
+    if (persistedHorizonMonths !== undefined) setHorizonMonths(persistedHorizonMonths);
+    if (persistedWindowMode !== undefined) setWindowMode(persistedWindowMode);
+    if (persistedMatrix) {
+      const allCells = (persistedMatrix.rows ?? []).flatMap((r) => r.cells);
+      setSelectedCell(allCells.find((c) => c.status !== "missing") ?? allCells[0] ?? null);
+    } else {
+      setSelectedCell(null);
+    }
+    setError("");
+  }, [cacheScopeKey, persistedMatrix, persistedSig, persistedHorizonMonths, persistedWindowMode]);
 
   const activeCostBps =
     costChoice === "10" ? 10 : costChoice === "25" ? 25 : defaultCostBps;
@@ -154,6 +207,10 @@ export function HorizonMatrixView({
     () =>
       JSON.stringify({
         symbols,
+        items: isScriptMode ? null : items,
+        weightMode: isScriptMode ? null : weightMode,
+        rebalance: isScriptMode ? null : rebalance,
+        includePortfolioRow: isScriptMode ? false : includePortfolioRow,
         strategyId,
         strategyParams,
         overlays,
@@ -164,13 +221,13 @@ export function HorizonMatrixView({
         endDate,
         scriptFile: isScriptMode ? scriptFile : null,
         scriptCode: isScriptMode ? scriptCode : null,
-        initialCapital: isScriptMode ? initialCapital : null,
-        feeModel: isScriptMode ? feeModel : null,
-        shareRounding: isScriptMode ? shareRounding : null,
-        slippageMode: isScriptMode ? slippageMode : null,
-        slippageBps: isScriptMode ? slippageBps : null,
-        useDtb3Rf: isScriptMode ? useDtb3Rf : null,
-        cashInterest: isScriptMode ? cashInterest : null,
+        initialCapital: initialCapital ?? null,
+        feeModel: feeModel ?? null,
+        shareRounding: shareRounding ?? null,
+        slippageMode: slippageMode ?? null,
+        slippageBps: slippageBps ?? null,
+        useDtb3Rf: useDtb3Rf ?? null,
+        cashInterest: cashInterest ?? null,
       }),
     [
       activeCostBps,
@@ -178,9 +235,12 @@ export function HorizonMatrixView({
       endDate,
       feeModel,
       horizonMonths,
+      includePortfolioRow,
       initialCapital,
       isScriptMode,
+      items,
       overlays,
+      rebalance,
       scriptCode,
       scriptFile,
       shareRounding,
@@ -191,6 +251,7 @@ export function HorizonMatrixView({
       strategyParams,
       symbols,
       useDtb3Rf,
+      weightMode,
       windowMode,
     ],
   );
@@ -214,6 +275,9 @@ export function HorizonMatrixView({
     }
     const myId = ++reqIdRef.current;
     const runSig = configSig;
+    const startScopeKey = cacheScopeKey;
+    const runMonths = horizonMonths;
+    const runWindowMode = windowMode;
     setError("");
     const scriptOverrideFields: Partial<HorizonMatrixRequestPayload> = {};
     if (isScriptMode) {
@@ -227,14 +291,28 @@ export function HorizonMatrixView({
       if (slippageBps !== undefined) scriptOverrideFields.slippage_bps = slippageBps;
       if (useDtb3Rf !== undefined) scriptOverrideFields.use_dtb3_rf = useDtb3Rf;
       if (cashInterest !== undefined) scriptOverrideFields.cash_interest = cashInterest;
+    } else {
+      if (items && items.length > 0) scriptOverrideFields.items = items;
+      if (weightMode) scriptOverrideFields.weight_mode = weightMode;
+      if (rebalance) scriptOverrideFields.rebalance = rebalance;
+      if (includePortfolioRow && symbols.length >= 2) {
+        scriptOverrideFields.include_portfolio_row = true;
+      }
+      if (initialCapital !== undefined) scriptOverrideFields.initial_capital = initialCapital;
+      if (feeModel !== undefined) scriptOverrideFields.fee_model = feeModel;
+      if (shareRounding !== undefined) scriptOverrideFields.share_rounding = shareRounding;
+      if (slippageMode !== undefined) scriptOverrideFields.slippage_mode = slippageMode;
+      if (slippageBps !== undefined) scriptOverrideFields.slippage_bps = slippageBps;
+      if (useDtb3Rf !== undefined) scriptOverrideFields.use_dtb3_rf = useDtb3Rf;
+      if (cashInterest !== undefined) scriptOverrideFields.cash_interest = cashInterest;
     }
     const payload: HorizonMatrixRequestPayload = {
       symbols,
       strategy_id: strategyId,
       strategy_params: strategyParams,
       overlays,
-      horizon_months: horizonMonths,
-      window_mode: windowMode,
+      horizon_months: runMonths,
+      window_mode: runWindowMode,
       ...(isScriptMode ? {} : { cost_bps: activeCostBps }),
       start_date: startDate || null,
       end_date: endDate || null,
@@ -249,6 +327,7 @@ export function HorizonMatrixView({
         setError(res.reason || "未能生成多起点回测矩阵，请检查历史日线长度或缩短评价期限");
         return;
       }
+      onMatrixPersist?.(res, runSig, runMonths, runWindowMode, startScopeKey);
       setMatrix(res);
       setLastRunSig(runSig);
       const allCells = (res.rows ?? []).flatMap((r) => r.cells);
@@ -305,15 +384,20 @@ export function HorizonMatrixView({
   }, [
     activeCostBps,
     api,
+    cacheScopeKey,
     cashInterest,
     computeJobs,
     configSig,
     endDate,
     feeModel,
     horizonMonths,
+    includePortfolioRow,
     initialCapital,
     isScriptMode,
+    items,
+    onMatrixPersist,
     overlays,
+    rebalance,
     scriptCode,
     scriptFile,
     shareRounding,
@@ -326,6 +410,7 @@ export function HorizonMatrixView({
     subView,
     symbols,
     useDtb3Rf,
+    weightMode,
     windowMode,
   ]);
 
@@ -342,6 +427,7 @@ export function HorizonMatrixView({
     setCostChoice("sync");
     setMatrix(externalMatrix);
     setLastRunSig(configSig);
+    onMatrixPersist?.(externalMatrix, configSig, nextMonths, nextMode, cacheScopeKey);
     setError("");
     setLoading(false);
     const allCells = (externalMatrix.rows ?? []).flatMap((r) => r.cells);
@@ -527,6 +613,42 @@ export function HorizonMatrixView({
             </div>
           </div>
 
+          {/* 整体组合多起点对比高亮条（当包含当前整个组合时） */}
+          {matrix.portfolio_summary && matrix.portfolio_summary.comparable_count > 0 && (
+            <div className="hm-portfolio-bar tabular">
+              <span className="hm-port-badge">当前整个组合对比</span>
+              <span>
+                双达标{" "}
+                <b>
+                  {matrix.portfolio_summary.dual_pass_count}/{matrix.portfolio_summary.comparable_count}
+                  {matrix.portfolio_summary.dual_pass_rate_pct != null
+                    ? ` (${matrix.portfolio_summary.dual_pass_rate_pct.toFixed(1)}%)`
+                    : ""}
+                </b>
+              </span>
+              <span>
+                收益差中位数{" "}
+                <b className={hmToneClass(matrix.portfolio_summary.median_excess_pp)}>
+                  {fmtSigned(matrix.portfolio_summary.median_excess_pp, 2)} pp
+                </b>
+              </span>
+              <span>
+                回撤改善中位数{" "}
+                <b className={hmToneClass(matrix.portfolio_summary.median_dd_improvement_pp)}>
+                  {fmtSigned(matrix.portfolio_summary.median_dd_improvement_pp, 2)} pp
+                </b>
+              </span>
+              {matrix.cached && (
+                <span className="bt-meta-pill tone-cache">相同仿真直读 · 免重算</span>
+              )}
+            </div>
+          )}
+          {!matrix.portfolio_summary && matrix.cached && (
+            <div className="hm-cache-bar">
+              <span className="bt-meta-pill tone-cache">已命中多起点缓存 · 免重复计算</span>
+            </div>
+          )}
+
           {/* 矩阵滚动容器（窄屏固定股票列，矩阵内部横向滚动） */}
           <div
             className="hm-scroll"
@@ -551,10 +673,10 @@ export function HorizonMatrixView({
               </thead>
               <tbody>
                 {rows.map((row) => (
-                  <tr key={row.symbol}>
+                  <tr key={row.symbol} className={row.is_portfolio ? "hm-row-portfolio" : ""}>
                     <th className="hm-sticky-col" scope="row" title={`${row.symbol} ${row.name}`}>
                       <span className="hm-sym" translate="no">
-                        {row.symbol.replace(/\.US$/, "")}
+                        {row.is_portfolio ? "整个组合" : row.symbol.replace(/\.US$/, "")}
                       </span>
                       <span className="hm-sym-name">{row.name}</span>
                     </th>
@@ -645,34 +767,52 @@ export function HorizonMatrixView({
                 {selectedCell.status !== "missing" &&
                   selectedCell.start_date &&
                   selectedCell.end_date &&
-                  (onJumpReplay || onPrefillDraft) && (
+                  (onJumpReplay || onJumpPortfolioCurve || onPrefillDraft) && (
                     <div className="hm-insp-actions">
-                      {onJumpReplay && (
+                      {selectedCell.symbol === "PORTFOLIO" && onJumpPortfolioCurve ? (
                         <button
                           type="button"
                           className="button secondary hm-act-btn"
                           onClick={() =>
-                            onJumpReplay(
-                              selectedCell.symbol,
+                            onJumpPortfolioCurve(
                               selectedCell.start_date!,
                               selectedCell.end_date!,
                             )
                           }
                         >
-                          <CandleIcon size={14} aria-hidden="true" />
-                          <span>同窗 K 线复盘</span>
+                          <Activity size={14} aria-hidden="true" />
+                          <span>查看组合该窗曲线</span>
                         </button>
-                      )}
-                      {onPrefillDraft && (
-                        <button
-                          type="button"
-                          className="button secondary hm-act-btn"
-                          title="用该标的预填模拟组合草稿，生效日起自今日起显式指定（绝不追认历史生效）"
-                          onClick={() => onPrefillDraft(selectedCell.symbol, todayIso())}
-                        >
-                          <BookmarkPlus size={14} aria-hidden="true" />
-                          <span>预填组合草稿</span>
-                        </button>
+                      ) : (
+                        <>
+                          {onJumpReplay && selectedCell.symbol !== "PORTFOLIO" && (
+                            <button
+                              type="button"
+                              className="button secondary hm-act-btn"
+                              onClick={() =>
+                                onJumpReplay(
+                                  selectedCell.symbol,
+                                  selectedCell.start_date!,
+                                  selectedCell.end_date!,
+                                )
+                              }
+                            >
+                              <CandleIcon size={14} aria-hidden="true" />
+                              <span>同窗 K 线复盘</span>
+                            </button>
+                          )}
+                          {onPrefillDraft && selectedCell.symbol !== "PORTFOLIO" && (
+                            <button
+                              type="button"
+                              className="button secondary hm-act-btn"
+                              title="用该标的预填模拟组合草稿，生效日起自今日起显式指定（绝不追认历史生效）"
+                              onClick={() => onPrefillDraft(selectedCell.symbol, todayIso())}
+                            >
+                              <BookmarkPlus size={14} aria-hidden="true" />
+                              <span>预填组合草稿</span>
+                            </button>
+                          )}
+                        </>
                       )}
                     </div>
                   )}
@@ -686,23 +826,33 @@ export function HorizonMatrixView({
                 <div className="hm-insp-metrics tabular">
                   <div>
                     <span>策略收益</span>
-                    <strong>{fmtSigned(selectedCell.strategy_return_pct, 2)}%</strong>
+                    <strong className={hmToneClass(selectedCell.strategy_return_pct)}>
+                      {fmtSigned(selectedCell.strategy_return_pct, 2)}%
+                    </strong>
                   </div>
                   <div>
                     <span>持有收益</span>
-                    <strong>{fmtSigned(selectedCell.hold_return_pct, 2)}%</strong>
+                    <strong className={hmToneClass(selectedCell.hold_return_pct)}>
+                      {fmtSigned(selectedCell.hold_return_pct, 2)}%
+                    </strong>
                   </div>
                   <div>
                     <span>收益差</span>
-                    <strong>{fmtSigned(selectedCell.excess_return_pp, 2)} pp</strong>
+                    <strong className={hmToneClass(selectedCell.excess_return_pp)}>
+                      {fmtSigned(selectedCell.excess_return_pp, 2)} pp
+                    </strong>
                   </div>
                   <div>
                     <span>策略最大回撤</span>
-                    <strong>{fmtSigned(selectedCell.strategy_max_dd_pct, 2)}%</strong>
+                    <strong className="tone-text-danger">
+                      {fmtSigned(selectedCell.strategy_max_dd_pct, 2)}%
+                    </strong>
                   </div>
                   <div>
                     <span>持有最大回撤</span>
-                    <strong>{fmtSigned(selectedCell.hold_max_dd_pct, 2)}%</strong>
+                    <strong className="tone-text-danger">
+                      {fmtSigned(selectedCell.hold_max_dd_pct, 2)}%
+                    </strong>
                   </div>
                   <div>
                     <span>平均在场 / 平仓</span>

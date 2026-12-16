@@ -343,6 +343,10 @@ class HorizonMatrixRequest(StrictModel):
 
     portfolio_id: str | None = None
     symbols: list[str] = Field(default_factory=list, max_length=24)
+    items: list[StrategyPortfolioItem] = Field(default_factory=list, max_length=24)
+    weight_mode: WeightMode = "equal"
+    rebalance: RebalanceFreq = "none"
+    include_portfolio_row: bool = False
     strategy_id: StrategyId = "wave_pullback"
     strategy_params: dict[str, float | int | bool | str] = Field(default_factory=dict)
     overlays: BacktestOverlayOptions = Field(default_factory=BacktestOverlayOptions)

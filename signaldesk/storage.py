@@ -357,6 +357,42 @@ class Store:
         prefix_len = len("exp-result:")
         return {str(r[0])[prefix_len:] for r in rows}
 
+    def sim_cache_stats(self) -> dict:
+        """统计 SQLite 中持久化的仿真结果快照与缓存索引条目及占用估算。"""
+        with self.lock:
+            row = self.db.execute(
+                """SELECT COUNT(*), COALESCE(SUM(LENGTH(value)), 0)
+                   FROM kv
+                   WHERE key LIKE 'exp-result:%' OR key = 'python-sim-cache-index'"""
+            ).fetchone()
+            snap_row = self.db.execute(
+                "SELECT COUNT(*) FROM kv WHERE key LIKE 'exp-result:%'"
+            ).fetchone()
+        kv_rows = int(row[0] or 0) if row else 0
+        bytes_est = int(row[1] or 0) if row else 0
+        snapshots = int(snap_row[0] or 0) if snap_row else 0
+        return {
+            "snapshots": snapshots,
+            "kv_rows": kv_rows,
+            "bytes_estimate": bytes_est,
+            "mb_estimate": round(bytes_est / (1024 * 1024), 2),
+        }
+
+    def clear_simulation_caches(self) -> dict:
+        """清理 SQLite 中持久化的仿真结果快照（exp-result:*）与同仿真索引，保留实验账本元数据。"""
+        with self.lock, self.db:
+            snap_count = self.db.execute(
+                "DELETE FROM kv WHERE key LIKE 'exp-result:%'"
+            ).rowcount
+            idx_count = self.db.execute(
+                "DELETE FROM kv WHERE key = 'python-sim-cache-index'"
+            ).rowcount
+        return {
+            "deleted_snapshots": int(snap_count or 0),
+            "deleted_index_rows": int(idx_count or 0),
+            "deleted_kv_rows": int((snap_count or 0) + (idx_count or 0)),
+        }
+
     def count_experiments_by_universe(self, universe_key: str) -> int:
         with self.lock:
             row = self.db.execute(

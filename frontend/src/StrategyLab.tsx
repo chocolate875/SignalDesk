@@ -431,6 +431,12 @@ export function StrategyLab({
     months: number;
     mode: HorizonWindowMode;
   }>({ revision: 0, matrix: null, months: 12, mode: "rolling" });
+  const [savedHorizonState, setSavedHorizonState] = useState<{
+    matrix: HorizonMatrixResult;
+    sig: string;
+    horizonMonths: number;
+    windowMode: HorizonWindowMode;
+  } | null>(null);
 
   const initialAutoRan = useRef(false);
   const lastAppliedWorkbenchRevRef = useRef(0);
@@ -960,6 +966,28 @@ export function StrategyLab({
     void executeBacktest(payload);
     setNotice(`已跳转至 ${sym} ${winStart} ~ ${winEnd} 同窗 K 线买卖复盘`);
   };
+
+  const handleJumpPortfolioFromHorizon = (winStart: string, winEnd: string) => {
+    setStartDate(winStart);
+    setEndDate(winEnd);
+    setDatePreset("custom");
+    setStageTab("curve");
+    const payload = buildPayload({
+      start_date: winStart,
+      end_date: winEnd,
+    });
+    void executeBacktest(payload);
+    setNotice(`已跳转查看当前整个组合 ${winStart} ~ ${winEnd} 收益与回撤曲线`);
+  };
+
+  const handlePersistBuiltinHorizon = useCallback(
+    (mat: HorizonMatrixResult, sig: string, hm: number, wm: HorizonWindowMode) => {
+      setSavedHorizonState({ matrix: mat, sig, horizonMonths: hm, windowMode: wm });
+    },
+    [],
+  );
+
+  const activeBuiltinHorizonJob = computeJobs?.getRunningByKind("horizon_matrix", "builtin") ?? null;
 
   const handlePrefillDraftFromHorizon = (sym: string, effectiveDate: string) => {
     setItems((prev) => {
@@ -2428,8 +2456,15 @@ export function StrategyLab({
                   className={stageTab === "horizons" ? "active" : ""}
                   onClick={() => setStageTab("horizons")}
                 >
-                  <Grid2x2 size={14} aria-hidden="true" />
-                  <span>多起点回测</span>
+                  {activeBuiltinHorizonJob ? (
+                    <Loader2 size={14} className="spin" aria-hidden="true" />
+                  ) : (
+                    <Grid2x2 size={14} aria-hidden="true" />
+                  )}
+                  <span>
+                    多起点回测
+                    {activeBuiltinHorizonJob ? ` ${activeBuiltinHorizonJob.progress}%` : ""}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -2841,6 +2876,13 @@ export function StrategyLab({
                 <HorizonMatrixView
                   api={api}
                   symbols={items.map((it) => it.symbol)}
+                  items={items.map((it) => ({
+                    ...it,
+                    strategy_id: perStockStrategy ? it.strategy_id ?? null : null,
+                  }))}
+                  weightMode={weightMode}
+                  rebalance={rebalance}
+                  includePortfolioRow={items.length >= 2}
                   strategyId={strategyId}
                   strategyName={
                     activeStrategy ? shortStrategyTitle(activeStrategy) : strategyId
@@ -2848,13 +2890,27 @@ export function StrategyLab({
                   strategyParams={strategyParams}
                   overlays={overlays}
                   defaultCostBps={costBps}
+                  initialCapital={initialCapital}
+                  feeModel={feeModel}
+                  shareRounding={shareRounding}
+                  slippageMode={slippageMode}
+                  slippageBps={slippageBps}
+                  useDtb3Rf={useDtb3Rf}
+                  cashInterest={cashInterest}
                   startDate={startDate}
                   endDate={endDate}
                   externalMatrix={externalHorizonSync.matrix}
                   externalRevision={externalHorizonSync.revision}
                   externalHorizonMonths={externalHorizonSync.months}
                   externalWindowMode={externalHorizonSync.mode}
+                  persistedMatrix={savedHorizonState?.matrix ?? null}
+                  persistedSig={savedHorizonState?.sig ?? ""}
+                  persistedHorizonMonths={savedHorizonState?.horizonMonths}
+                  persistedWindowMode={savedHorizonState?.windowMode}
+                  cacheScopeKey="builtin"
+                  onMatrixPersist={handlePersistBuiltinHorizon}
                   onJumpReplay={handleJumpFromHorizon}
+                  onJumpPortfolioCurve={handleJumpPortfolioFromHorizon}
                   onPrefillDraft={handlePrefillDraftFromHorizon}
                   computeJobs={computeJobs}
                   subView="builtin"

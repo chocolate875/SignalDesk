@@ -2717,9 +2717,12 @@ def run_horizon_matrix(
     ov = request.overlays or BacktestOverlayOptions()
     strat_meta = STRATEGY_BY_ID.get(request.strategy_id, {})
 
+    items_by_sym: dict[str, StrategyPortfolioItem] = {
+        normalize_symbol(it.symbol): it for it in (request.items or []) if normalize_symbol(it.symbol)
+    }
     symbols: list[str] = []
     seen: set[str] = set()
-    for raw_sym in request.symbols:
+    for raw_sym in (request.symbols or list(items_by_sym.keys())):
         sym = normalize_symbol(raw_sym)
         if sym and sym not in seen:
             seen.add(sym)
@@ -2727,6 +2730,8 @@ def run_horizon_matrix(
     if not symbols:
         return {"available": False, "reason": "请至少选择 1 只标的进行多起点回测"}
 
+    item_sids = {it.strategy_id for it in items_by_sym.values() if it.strategy_id}
+    all_sids = {request.strategy_id, *item_sids}
     need_academic = any(
         (
             ov.residual_mom_positive,
@@ -2736,11 +2741,11 @@ def run_horizon_matrix(
             ov.vol_target_sizing,
         )
     ) or (
-        request.strategy_id == "cross_section_rotation"
+        "cross_section_rotation" in all_sids
         and str((request.strategy_params or {}).get("rank_factor", "mom_12_1")) == "residual_mom"
     )
-    need_levels = request.strategy_id == "level_band"
-    need_wave = need_levels or (request.strategy_id in {"wave_pullback", "wave_breakout"})
+    need_levels = "level_band" in all_sids
+    need_wave = need_levels or bool(all_sids & {"wave_pullback", "wave_breakout"})
     spy_frame = bm_frames.get("SPY.US") if "SPY.US" in bm_frames else frames_by_symbol.get("SPY.US")
 
     prepared_map: dict[str, PreparedSymbolData] = {}
@@ -2857,9 +2862,11 @@ def run_horizon_matrix(
                 continue
 
             # 2) 单格完全独立模拟（与 run_single_asset_strategy 逐日等价）
+            sym_item = items_by_sym.get(sym)
+            sym_strat_id = (sym_item.strategy_id if (sym_item and sym_item.strategy_id) else request.strategy_id)
             res_s = run_single_asset_strategy(
                 prep,
-                request.strategy_id,
+                sym_strat_id,
                 cost_bps=request.cost_bps,
                 params=request.strategy_params,
                 overlays=ov,
@@ -3013,6 +3020,193 @@ def run_horizon_matrix(
             }
         )
 
+    # 可选：在首行增加「当前整个组合」多起点对比行（按实际配权、再平衡、分股策略与真实资金/费率逐窗对比组合买入持有）
+    portfolio_summary: dict[str, Any] | None = None
+    if request.include_portfolio_row and len(symbols) >= 2:
+        port_items = [
+            items_by_sym[s] if s in items_by_sym else StrategyPortfolioItem(symbol=s, weight=round(1.0 / len(symbols), 6))
+            for s in symbols
+        ]
+        port_cells: list[dict[str, Any]] = []
+        p_comp = 0
+        p_dual = 0
+        p_beat = 0
+        p_active = 0
+        p_exc: list[float] = []
+        p_dd_imp: list[float] = []
+        p_exp: list[float] = []
+
+        for m_col in start_months:
+            win_pairs = [
+                (cells_by_sym[s][m_col]["start_date"], cells_by_sym[s][m_col]["end_date"], cells_by_sym[s][m_col]["trading_days"])
+                for s in symbols
+                if m_col in cells_by_sym[s]
+                and cells_by_sym[s][m_col]["status"] != "missing"
+                and cells_by_sym[s][m_col]["start_date"]
+                and cells_by_sym[s][m_col]["end_date"]
+            ]
+            if not win_pairs:
+                port_cells.append(
+                    {
+                        "symbol": "PORTFOLIO",
+                        "start_month": m_col,
+                        "start_date": None,
+                        "end_date": None,
+                        "trading_days": 0,
+                        "status": "missing",
+                        "missing_reason": "该起始月组合标的缺少有效对齐区间",
+                        "active": False,
+                        "dual_pass": False,
+                        "strategy_return_pct": None,
+                        "hold_return_pct": None,
+                        "excess_return_pp": None,
+                        "strategy_max_dd_pct": None,
+                        "hold_max_dd_pct": None,
+                        "dd_improvement_pp": None,
+                        "avg_exposure_pct": None,
+                        "closed_trades": 0,
+                    }
+                )
+                continue
+
+            w_start = min(p[0] for p in win_pairs)
+            w_end = max(p[1] for p in win_pairs)
+            bt_win_req = BacktestRequest(
+                name=f"当前组合（{len(symbols)}只）",
+                strategy_id=request.strategy_id,
+                items=port_items,
+                weight_mode=request.weight_mode,
+                rebalance=request.rebalance,
+                cost_bps=request.cost_bps,
+                start_date=w_start,
+                end_date=w_end,
+                strategy_params=dict(request.strategy_params or {}),
+                overlays=ov,
+                include_replay_symbol=None,
+                compute_marginal_overlays=False,
+                compute_robustness=False,
+                initial_capital=request.initial_capital,
+                fee_model=request.fee_model,
+                share_rounding=request.share_rounding,
+                slippage_mode=request.slippage_mode,
+                slippage_bps=request.slippage_bps,
+                use_dtb3_rf=request.use_dtb3_rf,
+                cash_interest=request.cash_interest,
+                qty_step=request.qty_step,
+                custom_commission_bps=request.custom_commission_bps,
+                custom_min_fee=request.custom_min_fee,
+                custom_sell_stamp_bps=request.custom_sell_stamp_bps,
+                custom_per_share_fee=request.custom_per_share_fee,
+                custom_fee=request.custom_fee,
+                session_mode=request.session_mode,
+            )
+            res_p = run_backtest(
+                bt_win_req,
+                frames_by_symbol,
+                benchmark_frames=benchmark_frames,
+                fred_bundle=fred_bundle,
+                names_by_symbol=names,
+            )
+            p_met = res_p.get("metrics") or {}
+            p_bh = res_p.get("buy_hold_metrics") or {}
+            p_ts = res_p.get("trade_stats") or {}
+            if (
+                not res_p.get("available")
+                or p_met.get("total_return_pct") is None
+                or p_bh.get("total_return_pct") is None
+            ):
+                port_cells.append(
+                    {
+                        "symbol": "PORTFOLIO",
+                        "start_month": m_col,
+                        "start_date": w_start,
+                        "end_date": w_end,
+                        "trading_days": int(res_p.get("trading_days") or 0),
+                        "status": "missing",
+                        "missing_reason": str(res_p.get("reason") or "组合窗口模拟不可用"),
+                        "active": False,
+                        "dual_pass": False,
+                        "strategy_return_pct": None,
+                        "hold_return_pct": None,
+                        "excess_return_pp": None,
+                        "strategy_max_dd_pct": None,
+                        "hold_max_dd_pct": None,
+                        "dd_improvement_pp": None,
+                        "avg_exposure_pct": None,
+                        "closed_trades": 0,
+                    }
+                )
+                continue
+
+            s_ret = float(p_met["total_return_pct"])
+            h_ret = float(p_bh["total_return_pct"])
+            s_dd = float(p_met.get("max_drawdown_pct") or 0.0)
+            h_dd = float(p_bh.get("max_drawdown_pct") or 0.0)
+            avg_exp_p = float(p_ts.get("avg_exposure_pct") or 0.0)
+            trades_p = int(p_ts.get("trade_count") or 0)
+            active_p = avg_exp_p > 0.1 or trades_p > 0
+            exc_p = s_ret - h_ret
+            dd_imp_p = s_dd - h_dd
+            st_p, dual_p = _classify_horizon_cell(active_p, exc_p, dd_imp_p)
+
+            p_comp += 1
+            if active_p:
+                p_active += 1
+            if dual_p:
+                p_dual += 1
+            if exc_p > 1e-7 and active_p:
+                p_beat += 1
+            p_exc.append(exc_p)
+            p_dd_imp.append(dd_imp_p)
+            p_exp.append(avg_exp_p)
+
+            port_cells.append(
+                {
+                    "symbol": "PORTFOLIO",
+                    "start_month": m_col,
+                    "start_date": res_p.get("start_date") or w_start,
+                    "end_date": res_p.get("end_date") or w_end,
+                    "trading_days": int(res_p.get("trading_days") or 0),
+                    "status": st_p,
+                    "missing_reason": None,
+                    "active": active_p,
+                    "dual_pass": dual_p,
+                    "strategy_return_pct": round(s_ret, 2),
+                    "hold_return_pct": round(h_ret, 2),
+                    "excess_return_pp": round(exc_p, 2),
+                    "strategy_max_dd_pct": round(s_dd, 2),
+                    "hold_max_dd_pct": round(h_dd, 2),
+                    "dd_improvement_pp": round(dd_imp_p, 2),
+                    "avg_exposure_pct": round(avg_exp_p, 1),
+                    "closed_trades": trades_p,
+                }
+            )
+
+        rows_out.insert(
+            0,
+            {
+                "symbol": "PORTFOLIO",
+                "name": f"当前整个组合（{len(symbols)}只）",
+                "is_portfolio": True,
+                "comparable_count": p_comp,
+                "dual_pass_count": p_dual,
+                "dual_pass_rate_pct": round(100.0 * p_dual / p_comp, 1) if p_comp > 0 else None,
+                "error": None,
+                "cells": port_cells,
+            },
+        )
+        portfolio_summary = {
+            "comparable_count": p_comp,
+            "dual_pass_count": p_dual,
+            "dual_pass_rate_pct": round(100.0 * p_dual / p_comp, 1) if p_comp > 0 else None,
+            "beat_return_count": p_beat,
+            "beat_return_rate_pct": round(100.0 * p_beat / p_comp, 1) if p_comp > 0 else None,
+            "entry_rate_pct": round(100.0 * p_active / p_comp, 1) if p_comp > 0 else None,
+            "median_excess_pp": _median_or_none(p_exc),
+            "median_dd_improvement_pp": _median_or_none(p_dd_imp),
+            "median_exposure_pct": _median_or_none(p_exp),
+        }
+
     overlap_warning = (
         "当前为逐月滚动窗口，相邻窗口区间高度重叠，同月不同标的亦可能高度相关；"
         "严禁将各格最优策略拼接为单一收益曲线，也不应把单一历史窗口的胜出直接外推为未来绑定规则。"
@@ -3036,6 +3230,7 @@ def run_horizon_matrix(
         "min_warmup_bars": request.min_warmup_bars,
         "start_months": start_months,
         "rows": rows_out,
+        "portfolio_summary": portfolio_summary,
         "summary": {
             "symbol_count": len(symbols),
             "month_count": len(start_months),

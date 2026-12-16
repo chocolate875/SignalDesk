@@ -1214,10 +1214,10 @@ export default function SettingsPanel({
 
                     <div className="setting-row">
                       <div>
-                        <b>回测临时缓存</b>
+                        <b>回测与仿真缓存</b>
                         <small>
                           {btCache
-                            ? `${btCache.total_symbols} 只标的 · ${btCache.total_rows.toLocaleString()} 条日线（约 ${btCache.total_mb_estimate.toFixed(2)} MB），不影响持仓与自选。`
+                            ? `${btCache.total_symbols} 只标的 · ${btCache.total_rows.toLocaleString()} 条回测日线 · ${btCache.sim_cache?.snapshots ?? 0} 条仿真快照（约 ${btCache.total_mb_estimate.toFixed(2)} MB），不影响持仓、自选与实验元数据。`
                             : btCacheErr
                               ? "读取失败，请重新打开设置重试。"
                               : "正在统计缓存占用…"}
@@ -1226,12 +1226,19 @@ export default function SettingsPanel({
                       <button
                         type="button"
                         className="button secondary"
-                        disabled={btCacheBusy || !btCache || btCache.total_rows === 0}
+                        disabled={
+                          btCacheBusy ||
+                          !btCache ||
+                          (btCache.total_rows === 0 &&
+                            (btCache.sim_cache?.kv_rows ?? 0) === 0 &&
+                            Object.values(btCache.sim_cache?.memory ?? {}).every((v) => v === 0))
+                        }
                         onClick={async () => {
                           setBtCacheBusy(true);
                           try {
                             const res = await api<{
                               deleted_rows: number;
+                              deleted_sim_snapshots?: number;
                               stats: BacktestCacheStats;
                             }>("/cache/backtest/clear", { method: "POST" });
                             setBtCache(res.stats);
@@ -1243,7 +1250,9 @@ export default function SettingsPanel({
                             } catch {
                               // 忽略治理状态刷新异常
                             }
-                            notify(`已清理 ${res.deleted_rows.toLocaleString()} 条回测临时缓存`);
+                            notify(
+                              `已清理 ${res.deleted_rows.toLocaleString()} 条回测日线、${res.deleted_sim_snapshots ?? 0} 条仿真快照及全部内存计算缓存`,
+                            );
                           } catch (e: any) {
                             notify(e.message || "清理回测缓存失败");
                           } finally {

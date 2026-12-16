@@ -729,3 +729,33 @@ def test_docs_agent_workbench_api_examples_execute_against_live_app(tmp_path, mo
         b2 = admin_client.post("/api/backtest", json=bt_body).json()
         assert b2["available"] is True and b2.get("cached_hit") is True
         assert b2["headline"]["total_return_pct"] == b1["headline"]["total_return_pct"]
+
+        # 内置策略多起点矩阵支持「当前整个组合对比」首行 + 重复请求命中缓存 + 清理缓存后重算
+        hm_body = {
+            "symbols": ["NVDA.US", "AAPL.US"],
+            "items": [
+                {"symbol": "NVDA.US", "weight": 0.6, "strategy_id": "ma200_trend"},
+                {"symbol": "AAPL.US", "weight": 0.4, "strategy_id": "buy_and_hold"},
+            ],
+            "weight_mode": "custom",
+            "rebalance": "quarterly",
+            "include_portfolio_row": True,
+            "strategy_id": "ma200_trend",
+            "horizon_months": 12,
+            "window_mode": "disjoint",
+        }
+        h1 = admin_client.post("/api/backtest/horizons", json=hm_body).json()
+        assert h1["available"] is True
+        assert h1["rows"][0]["symbol"] == "PORTFOLIO"
+        assert h1["rows"][0]["is_portfolio"] is True
+        assert h1["portfolio_summary"]["comparable_count"] > 0
+        assert len(h1["rows"]) == 3  # PORTFOLIO + NVDA + AAPL
+
+        h2 = admin_client.post("/api/backtest/horizons", json=hm_body).json()
+        assert h2["available"] is True and h2.get("cached") is True
+
+        # 清理回测缓存同时清空内存缓存与 SQLite 仿真快照
+        clr = admin_client.post("/api/cache/backtest/clear").json()
+        assert clr["ok"] is True
+        b3 = admin_client.post("/api/backtest", json=bt_body).json()
+        assert b3["available"] is True and not b3.get("cached_hit")
