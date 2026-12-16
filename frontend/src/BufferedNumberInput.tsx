@@ -167,7 +167,8 @@ export function BufferedNumberInput({
     setDraft(formatted);
     draftRef.current = formatted;
     setError(null);
-  }, [precision]);
+    onDraftChange?.(formatted);
+  }, [onDraftChange, precision]);
 
   useEffect(() => {
     if (!registry || !fieldId) return;

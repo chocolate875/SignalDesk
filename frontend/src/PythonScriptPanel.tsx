@@ -47,6 +47,7 @@ type Props = {
   code: string;
   hypothesis: string;
   running: boolean;
+  dirty?: boolean;
   causalityResult: CausalityCheckResult | null;
   onChangeFilename: (name: string) => void;
   onChangeCode: (code: string) => void;
@@ -66,6 +67,7 @@ export default function PythonScriptPanel({
   code,
   hypothesis,
   running,
+  dirty = false,
   causalityResult,
   onChangeFilename,
   onChangeCode,
@@ -521,12 +523,12 @@ export default function PythonScriptPanel({
         </button>
         <button
           type="button"
-          className="bt-primary-btn compact"
+          className={`bt-primary-btn compact ${dirty ? "is-dirty" : ""}`}
           disabled={running || !code.trim()}
           onClick={onRunScript}
         >
           <Play size={13} aria-hidden="true" />
-          <span>{running ? "沙箱运行中…" : "运行 Python 策略"}</span>
+          <span>{running ? "沙箱运行中…" : dirty ? "更新回测" : "运行 Python 策略"}</span>
         </button>
       </div>
 

@@ -8919,7 +8919,8 @@ html.theme-switching *::after {
   white-space: nowrap;
 }
 
-.bt-cmd-run.is-dirty {
+.bt-cmd-run.is-dirty,
+.bt-primary-btn.is-dirty {
   box-shadow: 0 0 0 2px var(--soft-blue-bd);
 }
 

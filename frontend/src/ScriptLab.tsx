@@ -368,7 +368,9 @@ export function ScriptLab({
 
   const [resultsByScript, setResultsByScript] = useState<Record<string, BacktestResult>>({});
   const [causalityByScript, setCausalityByScript] = useState<Record<string, CausalityCheckResult>>({});
-  const [lastRunCodeByScript, setLastRunCodeByScript] = useState<Record<string, string>>({});
+  const [lastRunSnapshotByScript, setLastRunSnapshotByScript] = useState<
+    Record<string, { code: string; startDate: string; endDate: string; paramsSig: string }>
+  >({});
 
   // 时间区间（默认近 2 年）
   const initialRange = useMemo(() => computePresetDates("2y"), []);
@@ -381,6 +383,9 @@ export function ScriptLab({
     ...INITIAL_FIELD_MODES,
   });
   const [manualValues, setManualValues] = useState({ ...SYSTEM_DEFAULT_CONFIG });
+  const [draftNumeric, setDraftNumeric] = useState<
+    Partial<Record<"initial_capital" | "cost_bps" | "slippage_bps", number>>
+  >({});
   const numRegistryRef = useRef<NumericFieldRegistry>(new NumericFieldRegistry());
 
   const parsedScriptMeta = useMemo(() => parseScriptMetaFromCode(pyCode), [pyCode]);
@@ -431,12 +436,87 @@ export function ScriptLab({
 
   const resetFieldToScript = useCallback((key: PanelFieldKey) => {
     setFieldModes((prev) => ({ ...prev, [key]: "script" }));
+    if (key === "initial_capital" || key === "cost_bps" || key === "slippage_bps") {
+      setDraftNumeric((prev) => {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
   }, []);
 
   const resetAllToScript = useCallback(() => {
     setFieldModes({ ...INITIAL_FIELD_MODES });
+    setDraftNumeric({});
     notify?.("已全部恢复为「根据脚本」（未声明项自动采用系统默认）");
   }, [notify]);
+
+  const handleNumericDraft = useCallback(
+    (field: "initial_capital" | "cost_bps" | "slippage_bps", raw: string) => {
+      const cleaned = raw.trim().replace(/,/g, "");
+      const parsed = cleaned === "" ? NaN : Number(cleaned);
+      setDraftNumeric((prev) => {
+        if (!Number.isFinite(parsed)) {
+          if (!(field in prev)) return prev;
+          const next = { ...prev };
+          delete next[field];
+          return next;
+        }
+        if (prev[field] === parsed) return prev;
+        return { ...prev, [field]: parsed };
+      });
+    },
+    [],
+  );
+
+  const serializeParamsSig = useCallback(
+    (numericOverrides?: Partial<Record<"initial_capital" | "cost_bps" | "slippage_bps", number>>) => {
+      const cap =
+        fieldModes.initial_capital === "override"
+          ? (numericOverrides?.initial_capital ?? effCapital.value)
+          : effCapital.value;
+      const fm = effFeeModel.value;
+      const cbps =
+        fm === "fixed_bps"
+          ? fieldModes.cost_bps === "override"
+            ? (numericOverrides?.cost_bps ?? effCostBps.value)
+            : effCostBps.value
+          : null;
+      const sm = effSlippageMode.value;
+      const sbps =
+        sm === "fixed_bps"
+          ? fieldModes.slippage_bps === "override"
+            ? (numericOverrides?.slippage_bps ?? effSlippageBps.value)
+            : effSlippageBps.value
+          : null;
+      return JSON.stringify({
+        initial_capital: Number(cap),
+        fee_model: fm,
+        cost_bps: cbps != null ? Number(cbps) : null,
+        share_rounding: effRounding.value,
+        slippage_mode: sm,
+        slippage_bps: sbps != null ? Number(sbps) : null,
+        benchmark: effBenchmark.value,
+        use_dtb3_rf: Boolean(effDtb3.value),
+        cash_interest: Boolean(effCashInterest.value),
+      });
+    },
+    [
+      effBenchmark.value,
+      effCapital.value,
+      effCashInterest.value,
+      effCostBps.value,
+      effDtb3.value,
+      effFeeModel.value,
+      effRounding.value,
+      effSlippageBps.value,
+      effSlippageMode.value,
+      fieldModes.cost_bps,
+      fieldModes.initial_capital,
+      fieldModes.slippage_bps,
+    ],
+  );
 
   const handleScriptLoaded = useCallback((evt: ScriptLoadedEvent) => {
     setBackendDeclaredCfg(evt.declared_config ?? {});
@@ -444,6 +524,7 @@ export function ScriptLab({
     // 切换文件或模板时清空上一份脚本的临时手动覆盖；外部更新或保存时保留已有手动覆盖、跟随项自动刷新
     if (evt.source === "select" || evt.source === "template" || evt.source === "init") {
       setFieldModes({ ...INITIAL_FIELD_MODES });
+      setDraftNumeric({});
     }
   }, []);
 
@@ -529,9 +610,27 @@ export function ScriptLab({
     },
     [pushNotice],
   );
-  const codeChangedSinceRun = Boolean(
-    result && lastRunCodeByScript[scriptKey] != null && lastRunCodeByScript[scriptKey] !== pyCode,
+  const currentParamsSig = useMemo(
+    () => serializeParamsSig(draftNumeric),
+    [draftNumeric, serializeParamsSig],
   );
+  const lastRunSnap = lastRunSnapshotByScript[scriptKey] ?? null;
+  const codeDirty = Boolean(result && lastRunSnap && lastRunSnap.code !== pyCode);
+  const dateDirty = Boolean(
+    result &&
+      lastRunSnap &&
+      (lastRunSnap.startDate !== (startDate || "") || lastRunSnap.endDate !== (endDate || "")),
+  );
+  const paramsDirty = Boolean(result && lastRunSnap && lastRunSnap.paramsSig !== currentParamsSig);
+  const configDirty = codeDirty || dateDirty || paramsDirty;
+  const dirtyReasonText = useMemo(() => {
+    const parts: string[] = [];
+    if (codeDirty) parts.push("脚本代码");
+    if (dateDirty) parts.push("时间区间");
+    if (paramsDirty) parts.push("资金或执行参数");
+    if (!parts.length) return "配置已修改";
+    return `${parts.join("、")}已修改`;
+  }, [codeDirty, dateDirty, paramsDirty]);
   const dateInvalid = Boolean(startDate && endDate && startDate >= endDate);
 
   const handleSelectFilename = useCallback((nextName: string) => {
@@ -603,6 +702,18 @@ export function ScriptLab({
         payload.cash_interest = manualValues.cash_interest;
       }
 
+      const runSnap = {
+        code: effCode,
+        startDate: effStart || "",
+        endDate: effEnd || "",
+        paramsSig: serializeParamsSig({
+          initial_capital: commitRes.values.initial_capital,
+          cost_bps: commitRes.values.cost_bps,
+          slippage_bps: commitRes.values.slippage_bps,
+        }),
+      };
+      setDraftNumeric({});
+
       setError("");
       if (computeJobs) {
         setSubmittingRun(true);
@@ -613,7 +724,7 @@ export function ScriptLab({
           target: { subView: "scripts", stageTab: "curve" },
           onDone: (res) => {
             setResultsByScript((prev) => ({ ...prev, [key]: res }));
-            setLastRunCodeByScript((prev) => ({ ...prev, [key]: effCode }));
+            setLastRunSnapshotByScript((prev) => ({ ...prev, [key]: runSnap }));
             if (res.causality_check) {
               setCausalityByScript((prev) => ({ ...prev, [key]: res.causality_check! }));
             }
@@ -648,7 +759,7 @@ export function ScriptLab({
           return;
         }
         setResultsByScript((prev) => ({ ...prev, [key]: res }));
-        setLastRunCodeByScript((prev) => ({ ...prev, [key]: effCode }));
+        setLastRunSnapshotByScript((prev) => ({ ...prev, [key]: runSnap }));
         if (res.causality_check) {
           setCausalityByScript((prev) => ({ ...prev, [key]: res.causality_check! }));
         }
@@ -671,6 +782,7 @@ export function ScriptLab({
       pyCode,
       pyFilename,
       pyHypothesis,
+      serializeParamsSig,
       startDate,
     ],
   );
@@ -760,6 +872,15 @@ export function ScriptLab({
         const key = (nextFile || "__inline__").trim() || "__inline__";
         if (state.last_script_backtest) {
           setResultsByScript((prev) => ({ ...prev, [key]: state.last_script_backtest! }));
+          setLastRunSnapshotByScript((prev) => ({
+            ...prev,
+            [key]: {
+              code: cfg.script_code || pyCode,
+              startDate: cfg.start_date ?? "",
+              endDate: cfg.end_date ?? "",
+              paramsSig: currentParamsSig,
+            },
+          }));
           setExpRefreshToken((v) => v + 1);
         }
         if (state.last_causality) {
@@ -810,6 +931,7 @@ export function ScriptLab({
       setPyCode(exp.script_code);
       setPyHypothesis(exp.hypothesis || "");
       setFieldModes({ ...INITIAL_FIELD_MODES });
+      setDraftNumeric({});
       setStageTab("curve");
       pushNotice(`已从实验账本载入「${exp.name}」代码至编辑器，点击「运行脚本」即可复现`);
     },
@@ -832,13 +954,21 @@ export function ScriptLab({
       if (exp.script_file) setPyFilename(exp.script_file);
       if (exp.script_code) {
         setPyCode(exp.script_code);
-        setLastRunCodeByScript((prev) => ({ ...prev, [key]: exp.script_code! }));
       }
       if (exp.hypothesis) setPyHypothesis(exp.hypothesis);
       if (exp.start_date) setStartDate(exp.start_date);
       if (exp.end_date) setEndDate(exp.end_date);
       if (exp.start_date || exp.end_date) setDatePreset("custom");
       setResultsByScript((prev) => ({ ...prev, [key]: res }));
+      setLastRunSnapshotByScript((prev) => ({
+        ...prev,
+        [key]: {
+          code: exp.script_code ?? pyCode,
+          startDate: exp.start_date ?? startDate,
+          endDate: exp.end_date ?? endDate,
+          paramsSig: currentParamsSig,
+        },
+      }));
       if (res.causality_check) {
         setCausalityByScript((prev) => ({ ...prev, [key]: res.causality_check! }));
       }
@@ -847,7 +977,7 @@ export function ScriptLab({
         exp.start_date && exp.end_date ? `（${exp.start_date} ~ ${exp.end_date}）` : "";
       pushNotice(`已直接回看第 ${exp.trial_count} 轮实验结果${rangeTxt}`);
     },
-    [pushNotice, pyFilename],
+    [currentParamsSig, endDate, pushNotice, pyCode, pyFilename, startDate],
   );
 
   const headline = result?.headline;
@@ -941,7 +1071,7 @@ export function ScriptLab({
           </button>
           <button
             type="button"
-            className={`button primary bt-cmd-run ${codeChangedSinceRun ? "is-dirty" : ""}`}
+            className={`button primary bt-cmd-run ${configDirty ? "is-dirty" : ""}`}
             disabled={running || dateInvalid || !pyCode.trim()}
             title="运行当前 Python 脚本策略（快捷键 Ctrl+Enter）"
             onClick={() => void handleRunScript()}
@@ -950,8 +1080,8 @@ export function ScriptLab({
             <span className="tabular">
               {running
                 ? `运行中${activeScriptJob ? ` ${activeScriptJob.progress}%` : "…"}`
-                : codeChangedSinceRun
-                  ? "重跑脚本"
+                : configDirty
+                  ? "更新回测"
                   : "运行脚本"}
             </span>
           </button>
@@ -1000,6 +1130,7 @@ export function ScriptLab({
               code={pyCode}
               hypothesis={pyHypothesis}
               running={running}
+              dirty={configDirty}
               causalityResult={pyCausality}
               onChangeFilename={handleSelectFilename}
               onChangeCode={(nextCode) => {
@@ -1100,7 +1231,15 @@ export function ScriptLab({
                     max={100000000}
                     precision={2}
                     ariaLabel="手动覆盖初始资金"
-                    onCommit={(v) => setManualValues((p) => ({ ...p, initial_capital: v }))}
+                    onDraftChange={(raw) => handleNumericDraft("initial_capital", raw)}
+                    onCommit={(v) => {
+                      setManualValues((p) => ({ ...p, initial_capital: v }));
+                      setDraftNumeric((prev) => {
+                        const next = { ...prev };
+                        delete next.initial_capital;
+                        return next;
+                      });
+                    }}
                   />
                 ) : (
                   <div className="sl-effective-readout tabular">
@@ -1183,7 +1322,15 @@ export function ScriptLab({
                       max={100}
                       precision={2}
                       ariaLabel="手动覆盖单边费率 bps"
-                      onCommit={(v) => setManualValues((p) => ({ ...p, cost_bps: v }))}
+                      onDraftChange={(raw) => handleNumericDraft("cost_bps", raw)}
+                      onCommit={(v) => {
+                        setManualValues((p) => ({ ...p, cost_bps: v }));
+                        setDraftNumeric((prev) => {
+                          const next = { ...prev };
+                          delete next.cost_bps;
+                          return next;
+                        });
+                      }}
                     />
                   ) : (
                     <div className="sl-effective-readout tabular">
@@ -1292,7 +1439,15 @@ export function ScriptLab({
                       max={50}
                       precision={2}
                       ariaLabel="手动覆盖单边滑点 bps"
-                      onCommit={(v) => setManualValues((p) => ({ ...p, slippage_bps: v }))}
+                      onDraftChange={(raw) => handleNumericDraft("slippage_bps", raw)}
+                      onCommit={(v) => {
+                        setManualValues((p) => ({ ...p, slippage_bps: v }));
+                        setDraftNumeric((prev) => {
+                          const next = { ...prev };
+                          delete next.slippage_bps;
+                          return next;
+                        });
+                      }}
                     />
                   ) : (
                     <div className="sl-effective-readout tabular">
@@ -1487,7 +1642,7 @@ export function ScriptLab({
                   <Code2 size={28} aria-hidden="true" />
                   <h3>尚未运行「{pyFilename || "未命名脚本"}」</h3>
                   <p>
-                    按 <code>Ctrl+Enter</code> 或点击下方按钮开始回测（默认 $5,000 · 长桥费率 · 整股/整手）。
+                    按 <code>Ctrl+Enter</code> 或点击下方按钮开始回测。
                   </p>
                   <div className="sl-empty-actions">
                     <button
@@ -1555,11 +1710,22 @@ export function ScriptLab({
                           相同仿真直读 · 免重算
                         </span>
                       )}
-                      {codeChangedSinceRun && (
-                        <span className="bt-meta-pill tone-warn">代码已编辑 · 点「重跑脚本」刷新</span>
-                      )}
                     </div>
                   </div>
+
+                  {configDirty && !running && (
+                    <div className="bt-dirty-banner" role="status">
+                      <span>{dirtyReasonText}，当前仍显示上次结果。</span>
+                      <button
+                        type="button"
+                        className="bt-link-btn"
+                        disabled={running || dateInvalid || !pyCode.trim()}
+                        onClick={() => void handleRunScript()}
+                      >
+                        立即重新运行
+                      </button>
+                    </div>
+                  )}
 
                   <div className="bt-kpi-grid">
                     <article className="bt-kpi-card">
@@ -1846,6 +2012,19 @@ export function ScriptLab({
                 </div>
               ) : (
                 <div className="bt-report-body">
+                  {configDirty && !running && (
+                    <div className="bt-dirty-banner" role="status">
+                      <span>{dirtyReasonText}，当前仍显示上次结果。</span>
+                      <button
+                        type="button"
+                        className="bt-link-btn"
+                        disabled={running || dateInvalid || !pyCode.trim()}
+                        onClick={() => void handleRunScript()}
+                      >
+                        立即重新运行
+                      </button>
+                    </div>
+                  )}
                   <div className="bt-metrics-grid tabular">
                     <div>
                       <span>年化收益 (CAGR)</span>
