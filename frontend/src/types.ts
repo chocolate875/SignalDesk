@@ -1579,12 +1579,26 @@ export type FactorAuditResult = {
   trailing_stop_comparison?: Record<string, Record<string, number | null>>;
 };
 
+export type ScriptDeclaredConfig = {
+  initial_capital?: number;
+  fee_model?: FeeModelId;
+  cost_bps?: number;
+  share_rounding?: ShareRoundingMode;
+  slippage_mode?: SlippageMode;
+  slippage_bps?: number;
+  benchmark?: BenchmarkId;
+  use_dtb3_rf?: boolean;
+  cash_interest?: boolean;
+};
+
 export type LocalScriptFile = {
   filename: string;
   size_bytes: number;
   updated_at: number;
   code_hash: string;
   summary: string;
+  declared_universe?: string[];
+  declared_config?: ScriptDeclaredConfig;
 };
 
 export type StarterScript = {
@@ -1592,6 +1606,8 @@ export type StarterScript = {
   title: string;
   description: string;
   code: string;
+  declared_universe?: string[];
+  declared_config?: ScriptDeclaredConfig;
 };
 
 export type LocalScriptsList = {

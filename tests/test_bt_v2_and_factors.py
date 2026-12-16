@@ -521,3 +521,57 @@ def test_bt_v2_api_scripts_experiments_factor_audit_agent_and_lan_403(tmp_path):
         assert lan_client.post("/api/backtest/factor-audit", json={}, headers=headers).status_code == 403
         assert lan_client.get("/api/backtest/experiments").status_code == 403
         assert lan_client.post("/api/backtest/experiments/compare", json={"experiment_ids": ["a", "b"]}, headers=headers).status_code == 403
+
+
+def test_script_declared_config_echo_and_override(tmp_path):
+    from signaldesk.models import PythonStrategyRunRequest
+    from signaldesk.script_runner import (
+        apply_script_config_defaults,
+        extract_script_metadata,
+        read_local_script,
+        save_local_script,
+    )
+
+    code = (
+        'UNIVERSE = ["nvda", "00700.hk", "600519.SH"]\n'
+        'INITIAL_CAPITAL = 250000\n'
+        'CONFIG = {\n'
+        '    "fee_model": "us_tiered",\n'
+        '    "share_rounding": "whole",\n'
+        '    "benchmark": "QQQ",\n'
+        '    "use_dtb3_rf": True,\n'
+        '}\n'
+        'def on_bar(ctx):\n'
+        '    return {"NVDA.US": 0.5}\n'
+    )
+    meta = extract_script_metadata(code)
+    assert meta["declared_universe"] == ["NVDA.US", "00700.HK", "600519.SH"]
+    assert meta["declared_config"]["initial_capital"] == 250000.0
+    assert meta["declared_config"]["fee_model"] == "us_tiered"
+    assert meta["declared_config"]["share_rounding"] == "whole"
+    assert meta["declared_config"]["benchmark"] == "QQQ.US"
+    assert meta["declared_config"]["use_dtb3_rf"] is True
+
+    # 保存与读取均携带 declared_universe / declared_config
+    saved = save_local_script(tmp_path, "cfg_demo.py", code)
+    assert saved["declared_config"]["benchmark"] == "QQQ.US"
+    loaded = read_local_script(tmp_path, "cfg_demo.py")
+    assert loaded["declared_universe"] == ["NVDA.US", "00700.HK", "600519.SH"]
+    assert loaded["declared_config"]["fee_model"] == "us_tiered"
+
+    # 未显式传参时自动继承脚本 CONFIG；显式传参（如面板修改）优先生效
+    req_default = PythonStrategyRunRequest(script_file="cfg_demo.py")
+    eff_default = apply_script_config_defaults(req_default, meta["declared_config"])
+    assert eff_default.initial_capital == 250000.0
+    assert eff_default.fee_model == "us_tiered"
+    assert eff_default.benchmark == "QQQ.US"
+
+    req_override = PythonStrategyRunRequest(
+        script_file="cfg_demo.py",
+        fee_model="fixed_bps",
+        benchmark="60_40",
+    )
+    eff_override = apply_script_config_defaults(req_override, meta["declared_config"])
+    assert eff_override.initial_capital == 250000.0  # 未覆写字段仍继承脚本
+    assert eff_override.fee_model == "fixed_bps"     # 面板显式修改字段优先
+    assert eff_override.benchmark == "60_40"         # 面板显式修改字段优先

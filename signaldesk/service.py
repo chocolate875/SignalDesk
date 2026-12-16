@@ -78,6 +78,7 @@ from .research import (
     research_context,
 )
 from .script_runner import (
+    apply_script_config_defaults,
     delete_local_script,
     list_local_scripts,
     read_local_script,
@@ -3423,6 +3424,11 @@ class Monitor:
                 strategies_root=s_root,
             )
             ast_info = validate_python_script_ast(code)
+            declared_cfg = ast_info.get("declared_config") or {}
+            hm_explicit = set(resolved.model_fields_set)
+            hm_updates = {k: v for k, v in declared_cfg.items() if k not in hm_explicit and hasattr(resolved, k)}
+            if hm_updates:
+                resolved = resolved.model_copy(update=hm_updates)
             raw_syms = [normalize_symbol(s) for s in (resolved.symbols or ast_info["declared_universe"])]
             symbols_py = list(dict.fromkeys(s for s in raw_syms if s))[:24]
             if not symbols_py:
@@ -3860,6 +3866,7 @@ class Monitor:
             strategies_root=s_root,
         )
         ast_info = validate_python_script_ast(code)
+        req = apply_script_config_defaults(req, ast_info.get("declared_config") or {})
         raw_syms = [normalize_symbol(s) for s in (req.symbols or ast_info["declared_universe"])]
         symbols = list(dict.fromkeys(s for s in raw_syms if s))[:30]
         if not symbols:

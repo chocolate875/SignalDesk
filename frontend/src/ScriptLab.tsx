@@ -18,7 +18,7 @@ import {
 import { BacktestChart } from "./BacktestChart";
 import ExperimentLedgerView from "./ExperimentLedgerView";
 import { HorizonMatrixView } from "./HorizonMatrixView";
-import PythonScriptPanel from "./PythonScriptPanel";
+import PythonScriptPanel, { type ScriptLoadedEvent } from "./PythonScriptPanel";
 import WeightStackChart from "./WeightStackChart";
 import type {
   BacktestCompareResult,
@@ -31,6 +31,7 @@ import type {
   FeeModelId,
   HorizonMatrixResult,
   HorizonWindowMode,
+  ScriptDeclaredConfig,
   ShareRoundingMode,
   SlippageMode,
   WorkbenchMeta,
@@ -58,6 +59,122 @@ type Props = {
 };
 
 const EMPTY_SYMBOLS: string[] = [];
+
+const DEFAULT_SCRIPT_PANEL_CONFIG: Required<ScriptDeclaredConfig> = {
+  initial_capital: 100000,
+  fee_model: "fixed_bps",
+  cost_bps: 10,
+  share_rounding: "fractional",
+  slippage_mode: "none",
+  slippage_bps: 0,
+  benchmark: "SPY.US",
+  use_dtb3_rf: false,
+  cash_interest: false,
+};
+
+function normalizeDisplayTicker(raw: string): string {
+  const s = raw.trim().toUpperCase();
+  if (!s) return "";
+  if (s.includes(".")) return s;
+  if (/^\d{1,5}$/.test(s)) return `${s.padStart(5, "0")}.HK`;
+  if (/^\d{6}$/.test(s)) return s.startsWith("6") ? `${s}.SH` : `${s}.SZ`;
+  return `${s}.US`;
+}
+
+function parseScriptMetaFromCode(code: string): {
+  universe: string[];
+  config: ScriptDeclaredConfig;
+} {
+  const universe: string[] = [];
+  const uMatch = code.match(/(?:^|\n)\s*UNIVERSE\s*=\s*[\[(]([\s\S]*?)[\])]/);
+  if (uMatch) {
+    const strRe = /["']([^"'\n]+)["']/g;
+    let m: RegExpExecArray | null;
+    while ((m = strRe.exec(uMatch[1])) !== null) {
+      const sym = normalizeDisplayTicker(m[1]);
+      if (sym && !universe.includes(sym)) universe.push(sym);
+    }
+  }
+
+  const rawCfg: Record<string, unknown> = {};
+  const assignKeyVal = (key: string, valRaw: string) => {
+    const v = valRaw.trim();
+    if (/^(True|False)$/i.test(v)) {
+      rawCfg[key] = /^True$/i.test(v);
+    } else if (/^["']([^"']+)["']$/.test(v)) {
+      rawCfg[key] = v.slice(1, -1).trim();
+    } else if (/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(v.replace(/_/g, ""))) {
+      const n = Number(v.replace(/_/g, ""));
+      if (Number.isFinite(n)) rawCfg[key] = n;
+    }
+  };
+
+  const topMap: Record<string, string> = {
+    INITIAL_CAPITAL: "initial_capital",
+    FEE_MODEL: "fee_model",
+    COST_BPS: "cost_bps",
+    SHARE_ROUNDING: "share_rounding",
+    SLIPPAGE_MODE: "slippage_mode",
+    SLIPPAGE_BPS: "slippage_bps",
+    BENCHMARK: "benchmark",
+    USE_DTB3_RF: "use_dtb3_rf",
+    CASH_INTEREST: "cash_interest",
+  };
+  for (const [constName, fieldKey] of Object.entries(topMap)) {
+    const re = new RegExp(`(?:^|\\n)\\s*${constName}\\s*=\\s*([^\\n#]+)`);
+    const m = code.match(re);
+    if (m) assignKeyVal(fieldKey, m[1]);
+  }
+
+  const cfgMatch = code.match(/(?:^|\n)\s*CONFIG\s*=\s*\{([\s\S]*?)\}/);
+  if (cfgMatch) {
+    const entryRe = /["']([a-zA-Z0-9_]+)["']\s*:\s*([^,\n}#]+)/g;
+    let m: RegExpExecArray | null;
+    while ((m = entryRe.exec(cfgMatch[1])) !== null) {
+      assignKeyVal(m[1].toLowerCase(), m[2]);
+    }
+  }
+
+  const config: ScriptDeclaredConfig = {};
+  if (typeof rawCfg.initial_capital === "number") {
+    config.initial_capital = Math.max(100, Math.min(100_000_000, rawCfg.initial_capital));
+  }
+  if (
+    typeof rawCfg.fee_model === "string" &&
+    ["fixed_bps", "auto", "us_tiered", "hk_tiered", "cn_a_share"].includes(rawCfg.fee_model.toLowerCase())
+  ) {
+    config.fee_model = rawCfg.fee_model.toLowerCase() as FeeModelId;
+  }
+  if (typeof rawCfg.cost_bps === "number") {
+    config.cost_bps = Math.max(0, Math.min(100, rawCfg.cost_bps));
+  }
+  if (
+    typeof rawCfg.share_rounding === "string" &&
+    ["fractional", "whole", "lot"].includes(rawCfg.share_rounding.toLowerCase())
+  ) {
+    config.share_rounding = rawCfg.share_rounding.toLowerCase() as ShareRoundingMode;
+  }
+  if (
+    typeof rawCfg.slippage_mode === "string" &&
+    ["none", "fixed_bps", "amihud"].includes(rawCfg.slippage_mode.toLowerCase())
+  ) {
+    config.slippage_mode = rawCfg.slippage_mode.toLowerCase() as SlippageMode;
+  }
+  if (typeof rawCfg.slippage_bps === "number") {
+    config.slippage_bps = Math.max(0, Math.min(50, rawCfg.slippage_bps));
+  }
+  if (typeof rawCfg.benchmark === "string") {
+    const u = rawCfg.benchmark.toUpperCase();
+    const bm = u === "SPY" ? "SPY.US" : u === "QQQ" ? "QQQ.US" : u === "60/40" ? "60_40" : u;
+    if (bm === "SPY.US" || bm === "QQQ.US" || bm === "60_40") {
+      config.benchmark = bm;
+    }
+  }
+  if (typeof rawCfg.use_dtb3_rf === "boolean") config.use_dtb3_rf = rawCfg.use_dtb3_rf;
+  if (typeof rawCfg.cash_interest === "boolean") config.cash_interest = rawCfg.cash_interest;
+
+  return { universe: universe.slice(0, 30), config };
+}
 
 const EMPTY_OVERLAYS: BacktestOverlayOptions = {
   residual_mom_positive: false,
@@ -148,6 +265,85 @@ export function ScriptLab({
   const [slippageBps, setSlippageBps] = useState<number>(0);
   const [useDtb3Rf, setUseDtb3Rf] = useState<boolean>(false);
   const [cashInterest, setCashInterest] = useState<boolean>(false);
+
+  // 脚本内声明的 UNIVERSE 与 CONFIG 实时解析（用于标的回显与脚本优先同步）
+  const parsedScriptMeta = useMemo(() => parseScriptMetaFromCode(pyCode), [pyCode]);
+  const scriptUniverse = parsedScriptMeta.universe;
+  const scriptConfig = parsedScriptMeta.config;
+  const scriptHasConfig = Object.keys(scriptConfig).length > 0;
+
+  const applyConfigToPanel = useCallback((cfg: ScriptDeclaredConfig, resetUndeclared: boolean) => {
+    const base = resetUndeclared ? DEFAULT_SCRIPT_PANEL_CONFIG : null;
+    if (cfg.initial_capital != null) setInitialCapital(cfg.initial_capital);
+    else if (base) setInitialCapital(base.initial_capital);
+    if (cfg.fee_model != null) setFeeModel(cfg.fee_model);
+    else if (base) setFeeModel(base.fee_model);
+    if (cfg.cost_bps != null) setCostBps(cfg.cost_bps);
+    else if (base) setCostBps(base.cost_bps);
+    if (cfg.share_rounding != null) setShareRounding(cfg.share_rounding);
+    else if (base) setShareRounding(base.share_rounding);
+    if (cfg.slippage_mode != null) setSlippageMode(cfg.slippage_mode);
+    else if (base) setSlippageMode(base.slippage_mode);
+    if (cfg.slippage_bps != null) setSlippageBps(cfg.slippage_bps);
+    else if (base) setSlippageBps(base.slippage_bps);
+    if (cfg.benchmark != null) setBenchmark(cfg.benchmark);
+    else if (base) setBenchmark(base.benchmark);
+    if (cfg.use_dtb3_rf != null) setUseDtb3Rf(cfg.use_dtb3_rf);
+    else if (base) setUseDtb3Rf(base.use_dtb3_rf);
+    if (cfg.cash_interest != null) setCashInterest(cfg.cash_interest);
+    else if (base) setCashInterest(base.cash_interest);
+  }, []);
+
+  const handleScriptLoaded = useCallback(
+    (evt: ScriptLoadedEvent) => {
+      const cfg =
+        evt.declared_config && Object.keys(evt.declared_config).length > 0
+          ? evt.declared_config
+          : parseScriptMetaFromCode(evt.code).config;
+      // 切换文件、载入模板或检测到磁盘外部更新时，优先按脚本声明回显面板（未声明字段恢复默认）
+      applyConfigToPanel(cfg, evt.source !== "save");
+    },
+    [applyConfigToPanel],
+  );
+
+  // 内置编辑器内修改 CONFIG / 顶层常量时，也实时回显到面板（不影响用户后续在面板上的临时修改）
+  const prevScriptCfgSigRef = useRef<string>("");
+  useEffect(() => {
+    const sig = JSON.stringify(scriptConfig);
+    if (sig === prevScriptCfgSigRef.current) return;
+    const isInitialEmpty = prevScriptCfgSigRef.current === "" && sig === "{}";
+    prevScriptCfgSigRef.current = sig;
+    if (!isInitialEmpty && Object.keys(scriptConfig).length > 0) {
+      applyConfigToPanel(scriptConfig, false);
+    }
+  }, [applyConfigToPanel, scriptConfig]);
+
+  // 对比面板当前值与脚本声明值，判断是否被用户临时手动修改
+  const panelOverriddenFromScript = useMemo(() => {
+    if (!scriptHasConfig) return false;
+    if (scriptConfig.initial_capital != null && initialCapital !== scriptConfig.initial_capital) return true;
+    if (scriptConfig.fee_model != null && feeModel !== scriptConfig.fee_model) return true;
+    if (scriptConfig.cost_bps != null && costBps !== scriptConfig.cost_bps) return true;
+    if (scriptConfig.share_rounding != null && shareRounding !== scriptConfig.share_rounding) return true;
+    if (scriptConfig.slippage_mode != null && slippageMode !== scriptConfig.slippage_mode) return true;
+    if (scriptConfig.slippage_bps != null && slippageBps !== scriptConfig.slippage_bps) return true;
+    if (scriptConfig.benchmark != null && benchmark !== scriptConfig.benchmark) return true;
+    if (scriptConfig.use_dtb3_rf != null && useDtb3Rf !== scriptConfig.use_dtb3_rf) return true;
+    if (scriptConfig.cash_interest != null && cashInterest !== scriptConfig.cash_interest) return true;
+    return false;
+  }, [
+    benchmark,
+    cashInterest,
+    costBps,
+    feeModel,
+    initialCapital,
+    scriptConfig,
+    scriptHasConfig,
+    shareRounding,
+    slippageBps,
+    slippageMode,
+    useDtb3Rf,
+  ]);
 
   // 右侧分析画布状态（脚本专属 5 个页签）
   const [stageTab, setStageTab] = useState<ScriptStageTab>("curve");
@@ -463,10 +659,11 @@ export function ScriptLab({
       setPyFilename(fname);
       setPyCode(exp.script_code);
       setPyHypothesis(exp.hypothesis || "");
+      applyConfigToPanel(parseScriptMetaFromCode(exp.script_code).config, true);
       setStageTab("curve");
       pushNotice(`已从实验账本载入「${exp.name}」代码至编辑器，点击「运行脚本」即可复现`);
     },
-    [pushNotice],
+    [applyConfigToPanel, pushNotice],
   );
 
   const handleCompareExperimentsResult = useCallback(
@@ -608,6 +805,7 @@ export function ScriptLab({
             </div>
             <PythonScriptPanel
               api={api as <T = unknown>(path: string, init?: RequestInit & { timeoutMs?: number }) => Promise<T>}
+              active={active}
               filename={pyFilename}
               code={pyCode}
               hypothesis={pyHypothesis}
@@ -615,6 +813,7 @@ export function ScriptLab({
               causalityResult={pyCausality}
               onChangeFilename={handleSelectFilename}
               onChangeCode={setPyCode}
+              onScriptLoaded={handleScriptLoaded}
               onChangeHypothesis={setPyHypothesis}
               onRunScript={() => void handleRunScript()}
               onCheckCausality={() => void handleCheckCausality()}
@@ -630,8 +829,39 @@ export function ScriptLab({
           <section className="bt-step-card">
             <div className="bt-step-head">
               <span className="bt-step-num">2</span>
-              <h2>资金、费率与基准</h2>
+              <h2>标的、资金与费率</h2>
+              {panelOverriddenFromScript ? (
+                <button
+                  type="button"
+                  className="bt-link-btn sl-restore-btn"
+                  onClick={() => applyConfigToPanel(scriptConfig, true)}
+                  title="恢复为脚本 CONFIG 中声明的默认参数"
+                >
+                  恢复脚本值
+                </button>
+              ) : scriptHasConfig ? (
+                <span className="bt-step-hint">已同步脚本 CONFIG</span>
+              ) : null}
             </div>
+
+            <div className="sl-universe-echo">
+              <div className="sl-universe-head">
+                <span>脚本标的（UNIVERSE）</span>
+                <span className="tabular">{scriptUniverse.length} 只</span>
+              </div>
+              {scriptUniverse.length > 0 ? (
+                <div className="sl-universe-chips">
+                  {scriptUniverse.map((sym) => (
+                    <span key={sym} className="sl-universe-chip tabular" title={sym}>
+                      {sym.replace(/\.US$/, "")}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <span className="sl-universe-warn">未检测到 UNIVERSE = [...]，运行前请在脚本顶部声明</span>
+              )}
+            </div>
+
             <div className="bt-cap-grid">
               <label className="bt-cap-field">
                 <span>初始资金</span>

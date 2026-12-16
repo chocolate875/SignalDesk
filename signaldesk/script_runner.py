@@ -140,6 +140,14 @@ STARTER_SCRIPTS: list[dict[str, str]] = [
 
 UNIVERSE = ["NVDA.US", "MSFT.US", "AAPL.US", "QQQ.US", "GLD.US"]
 WARMUP_BARS = 60
+CONFIG = {
+    "initial_capital": 100000,
+    "fee_model": "fixed_bps",
+    "cost_bps": 10,
+    "share_rounding": "fractional",
+    "slippage_mode": "none",
+    "benchmark": "SPY.US",
+}
 
 
 def on_bar(ctx):
@@ -179,6 +187,13 @@ import pandas as pd
 
 UNIVERSE = ["NVDA.US", "AAPL.US", "MSFT.US", "QQQ.US"]
 WARMUP_BARS = 65
+CONFIG = {
+    "initial_capital": 100000,
+    "fee_model": "us_tiered",
+    "share_rounding": "whole",
+    "slippage_mode": "none",
+    "benchmark": "QQQ.US",
+}
 
 
 def compute_indicators(data):
@@ -225,6 +240,15 @@ def on_bar(ctx):
 
 UNIVERSE = ["SPY.US", "QQQ.US", "GLD.US", "TLT.US"]
 WARMUP_BARS = 40
+CONFIG = {
+    "initial_capital": 100000,
+    "fee_model": "fixed_bps",
+    "cost_bps": 5,
+    "share_rounding": "fractional",
+    "benchmark": "60_40",
+    "use_dtb3_rf": True,
+    "cash_interest": True,
+}
 
 
 def on_bar(ctx):
@@ -270,6 +294,129 @@ def validate_script_filename(filename: str) -> str:
     if not SCRIPT_FILENAME_RE.match(clean):
         raise ScriptSecurityError("脚本文件名仅允许 1–64 位字母、数字、下划线或连字符，且以 .py 结尾")
     return clean
+
+
+_ALLOWED_FEE_MODELS = {"fixed_bps", "auto", "us_tiered", "hk_tiered", "cn_a_share", "custom"}
+_ALLOWED_ROUNDINGS = {"fractional", "whole", "lot"}
+_ALLOWED_SLIPPAGES = {"none", "fixed_bps", "amihud"}
+_ALLOWED_BENCHMARKS = {"SPY.US", "QQQ.US", "60_40"}
+_TOP_LEVEL_CONFIG_MAP = {
+    "INITIAL_CAPITAL": "initial_capital",
+    "FEE_MODEL": "fee_model",
+    "COST_BPS": "cost_bps",
+    "SHARE_ROUNDING": "share_rounding",
+    "SLIPPAGE_MODE": "slippage_mode",
+    "SLIPPAGE_BPS": "slippage_bps",
+    "BENCHMARK": "benchmark",
+    "USE_DTB3_RF": "use_dtb3_rf",
+    "CASH_INTEREST": "cash_interest",
+    "CUSTOM_COMMISSION_BPS": "custom_commission_bps",
+    "CUSTOM_MIN_FEE": "custom_min_fee",
+    "CUSTOM_SELL_STAMP_BPS": "custom_sell_stamp_bps",
+    "CUSTOM_PER_SHARE_FEE": "custom_per_share_fee",
+}
+
+
+def _sanitize_script_config(raw: dict[str, Any]) -> dict[str, Any]:
+    """仅保留白名单且数值合法的资金/费率/滑点/基准配置字段，绝不执行任意代码。"""
+    out: dict[str, Any] = {}
+    if "initial_capital" in raw and isinstance(raw["initial_capital"], (int, float)) and not isinstance(raw["initial_capital"], bool):
+        val = float(raw["initial_capital"])
+        if math.isfinite(val):
+            out["initial_capital"] = max(100.0, min(100_000_000.0, val))
+    if "fee_model" in raw and isinstance(raw["fee_model"], str):
+        fm = raw["fee_model"].strip().lower()
+        if fm in _ALLOWED_FEE_MODELS:
+            out["fee_model"] = fm
+    if "cost_bps" in raw and isinstance(raw["cost_bps"], (int, float)) and not isinstance(raw["cost_bps"], bool):
+        val = float(raw["cost_bps"])
+        if math.isfinite(val):
+            out["cost_bps"] = max(0.0, min(100.0, val))
+    if "share_rounding" in raw and isinstance(raw["share_rounding"], str):
+        sr = raw["share_rounding"].strip().lower()
+        if sr in _ALLOWED_ROUNDINGS:
+            out["share_rounding"] = sr
+    if "slippage_mode" in raw and isinstance(raw["slippage_mode"], str):
+        sm = raw["slippage_mode"].strip().lower()
+        if sm in _ALLOWED_SLIPPAGES:
+            out["slippage_mode"] = sm
+    if "slippage_bps" in raw and isinstance(raw["slippage_bps"], (int, float)) and not isinstance(raw["slippage_bps"], bool):
+        val = float(raw["slippage_bps"])
+        if math.isfinite(val):
+            out["slippage_bps"] = max(0.0, min(50.0, val))
+    if "benchmark" in raw and isinstance(raw["benchmark"], str):
+        bm_raw = raw["benchmark"].strip().upper()
+        bm_map = {"SPY": "SPY.US", "QQQ": "QQQ.US", "60/40": "60_40"}
+        bm = bm_map.get(bm_raw, bm_raw)
+        if bm in _ALLOWED_BENCHMARKS:
+            out["benchmark"] = bm
+    if "use_dtb3_rf" in raw and isinstance(raw["use_dtb3_rf"], bool):
+        out["use_dtb3_rf"] = raw["use_dtb3_rf"]
+    if "cash_interest" in raw and isinstance(raw["cash_interest"], bool):
+        out["cash_interest"] = raw["cash_interest"]
+    for key, hi in (
+        ("custom_commission_bps", 100.0),
+        ("custom_min_fee", 100.0),
+        ("custom_sell_stamp_bps", 100.0),
+        ("custom_per_share_fee", 5.0),
+    ):
+        if key in raw and isinstance(raw[key], (int, float)) and not isinstance(raw[key], bool):
+            val = float(raw[key])
+            if math.isfinite(val):
+                out[key] = max(0.0, min(hi, val))
+    return out
+
+
+def _extract_config_literal(tree: ast.Module) -> dict[str, Any]:
+    """安全提取脚本顶层 CONFIG = {...} 字典及同名大写常量（严格 ast.literal_eval）。"""
+    top_consts: dict[str, Any] = {}
+    cfg_dict: dict[str, Any] = {}
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        for tgt in node.targets:
+            if not isinstance(tgt, ast.Name):
+                continue
+            if tgt.id == "CONFIG" and isinstance(node.value, ast.Dict):
+                try:
+                    parsed = ast.literal_eval(node.value)
+                    if isinstance(parsed, dict):
+                        for k, v in parsed.items():
+                            if isinstance(k, str):
+                                cfg_dict[k.strip().lower()] = v
+                except (ValueError, TypeError):
+                    pass
+            elif tgt.id in _TOP_LEVEL_CONFIG_MAP:
+                try:
+                    top_consts[_TOP_LEVEL_CONFIG_MAP[tgt.id]] = ast.literal_eval(node.value)
+                except (ValueError, TypeError):
+                    pass
+    merged = {**top_consts, **cfg_dict}
+    return _sanitize_script_config(merged)
+
+
+def extract_script_metadata(code: str) -> dict[str, Any]:
+    """无异常提取脚本声明的 UNIVERSE 与 CONFIG（供列表、读取与前端回显使用）。"""
+    try:
+        tree = ast.parse(str(code or ""), mode="exec")
+    except SyntaxError:
+        return {"declared_universe": [], "declared_config": {}}
+    return {
+        "declared_universe": _extract_universe_literal(tree),
+        "declared_config": _extract_config_literal(tree),
+    }
+
+
+def apply_script_config_defaults(
+    request: PythonStrategyRunRequest,
+    declared_config: dict[str, Any],
+) -> PythonStrategyRunRequest:
+    """方案 1 合并契约：未在请求体显式指定的资金/费率/基准字段，自动继承脚本声明的 CONFIG。"""
+    if not declared_config:
+        return request
+    explicit = set(request.model_fields_set)
+    updates = {k: v for k, v in declared_config.items() if k not in explicit and hasattr(request, k)}
+    return request.model_copy(update=updates) if updates else request
 
 
 def _extract_universe_literal(tree: ast.Module) -> list[str]:
@@ -328,9 +475,11 @@ def validate_python_script_ast(code: str) -> dict[str, Any]:
         raise ScriptSecurityError("策略脚本必须定义入口函数 def on_bar(ctx):")
 
     universe = _extract_universe_literal(tree)
+    declared_config = _extract_config_literal(tree)
     return {
         "valid": True,
         "declared_universe": universe,
+        "declared_config": declared_config,
         "code_hash": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
     }
 
@@ -345,9 +494,14 @@ def list_local_scripts(base_dir: Path, *, strategies_root: Path | None = None) -
             text = p.read_text(encoding="utf-8")
             stat = p.stat()
             first_doc = ""
+            meta = {"declared_universe": [], "declared_config": {}}
             try:
                 mod = ast.parse(text)
                 first_doc = (ast.get_docstring(mod) or "").splitlines()[0].strip() if ast.get_docstring(mod) else ""
+                meta = {
+                    "declared_universe": _extract_universe_literal(mod),
+                    "declared_config": _extract_config_literal(mod),
+                }
             except SyntaxError:
                 first_doc = ""
             files.append(
@@ -357,14 +511,26 @@ def list_local_scripts(base_dir: Path, *, strategies_root: Path | None = None) -
                     "updated_at": float(stat.st_mtime),
                     "code_hash": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
                     "summary": first_doc,
+                    "declared_universe": meta["declared_universe"],
+                    "declared_config": meta["declared_config"],
                 }
             )
         except OSError:
             continue
+    enriched_starters = []
+    for st in STARTER_SCRIPTS:
+        st_meta = extract_script_metadata(st["code"])
+        enriched_starters.append(
+            {
+                **st,
+                "declared_universe": st_meta["declared_universe"],
+                "declared_config": st_meta["declared_config"],
+            }
+        )
     return {
         "directory": str(sdir),
         "files": files,
-        "starters": STARTER_SCRIPTS,
+        "starters": enriched_starters,
     }
 
 
@@ -375,11 +541,15 @@ def read_local_script(base_dir: Path, filename: str, *, strategies_root: Path | 
     if path.parent != sdir or not path.is_file():
         raise FileNotFoundError(f"未找到本地策略脚本：{clean}")
     text = path.read_text(encoding="utf-8")
+    meta = extract_script_metadata(text)
     return {
         "filename": clean,
         "path": str(path),
         "code": text,
         "code_hash": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
+        "updated_at": float(path.stat().st_mtime),
+        "declared_universe": meta["declared_universe"],
+        "declared_config": meta["declared_config"],
     }
 
 
@@ -405,6 +575,7 @@ def save_local_script(
         "path": str(path),
         "code_hash": info["code_hash"],
         "declared_universe": info["declared_universe"],
+        "declared_config": info["declared_config"],
     }
 
 
@@ -759,6 +930,7 @@ def run_python_strategy(
             strategies_root=strategies_root,
         )
         ast_info = validate_python_script_ast(code)
+        request = apply_script_config_defaults(request, ast_info.get("declared_config") or {})
     except (ScriptSecurityError, FileNotFoundError) as exc:
         return {"available": False, "reason": str(exc)}
 
