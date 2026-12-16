@@ -1,0 +1,151 @@
+{
+  "$schema": "nexus-mapper/concept-model/v1",
+  "generated_at": "2026-12-16T03:24:00Z",
+  "repo_path": "d:/Work/Code/Finance/SignalDesk",
+  "generator": "nexus-mapper v2",
+  "nodes": [
+    {
+      "id": "signaldesk.web-runtime",
+      "type": "System",
+      "label": "Web Runtime & LAN Gateway",
+      "responsibility": "承载 FastAPI 路由与 WebSocket 推送、同源会话校验、局域网只读配对、托盘驻留及启停清理",
+      "implementation_status": "implemented",
+      "code_path": "signaldesk/app.py",
+      "evidence_path": null,
+      "evidence_gap": null,
+      "tech_stack": ["fastapi", "uvicorn", "websocket", "python"],
+      "related_reqs": ["v1.0.0", "v1.1.0"],
+      "complexity": "high",
+      "hotspot": true
+    },
+    {
+      "id": "signaldesk.monitor-data",
+      "type": "System",
+      "label": "Monitor Orchestrator & Multi-Source Storage",
+      "responsibility": "核心 Monitor 编排、长桥只读行情与 OAuth、四级历史额度治理、东财腾讯直连源及 SQLite/DPAPI 持久化",
+      "implementation_status": "implemented",
+      "code_path": "signaldesk/service.py",
+      "evidence_path": null,
+      "evidence_gap": null,
+      "tech_stack": ["python", "sqlite-wal", "pydantic", "httpx", "longbridge"],
+      "related_reqs": ["v1.0.0", "hist-1.0.0"],
+      "complexity": "high",
+      "hotspot": true
+    },
+    {
+      "id": "signaldesk.quant-research",
+      "type": "System",
+      "label": "Causal Quant & Macro Risk Engine",
+      "responsibility": "实现 fusion-2.0.0 技术评分、学术因子、126日筹码与中级波浪、亏损分层估值、宏观16序列及跨资产黑天鹅防御",
+      "implementation_status": "implemented",
+      "code_path": "signaldesk/forecast.py",
+      "evidence_path": null,
+      "evidence_gap": null,
+      "tech_stack": ["python", "pandas", "numpy", "ta", "exchange-calendars"],
+      "related_reqs": ["fusion-2.0.0", "macro-1.2.0", "ext-1.0.0"],
+      "complexity": "high",
+      "hotspot": true
+    },
+    {
+      "id": "signaldesk.backtest-studio",
+      "type": "System",
+      "label": "Backtest, Factor Audit & Python Sandbox",
+      "responsibility": "提供零未来函数多策略回测、多市场真实费率撮合、16因子板块体检、多起点矩阵及三层隔离本地 Python 脚本沙箱",
+      "implementation_status": "implemented",
+      "code_path": "signaldesk/backtest.py",
+      "evidence_path": null,
+      "evidence_gap": null,
+      "tech_stack": ["python", "numpy", "pandas", "ast", "subprocess"],
+      "related_reqs": ["bt-1.2.0", "bt-2.0.0"],
+      "complexity": "high",
+      "hotspot": true
+    },
+    {
+      "id": "signaldesk.agent-notify",
+      "type": "System",
+      "label": "Official Agent Bridges & Notifications",
+      "responsibility": "通过官方 agy acp 与 codex exec 提供手动脱敏长期复核，配合事件冷却状态机与桌面/QQ 脱敏通知通道",
+      "implementation_status": "implemented",
+      "code_path": "signaldesk/agent_bridge.py",
+      "evidence_path": null,
+      "evidence_gap": null,
+      "tech_stack": ["python", "json-rpc", "stdio", "httpx"],
+      "related_reqs": ["v1.0.0", "v1.2.0"],
+      "complexity": "medium",
+      "hotspot": false
+    },
+    {
+      "id": "signaldesk.frontend-ui",
+      "type": "System",
+      "label": "React Multi-Viewport Workbench UI",
+      "responsibility": "React 19 + ECharts 6 三栏桌面与手机竖屏看盘工作台、独立策略与脚本回测界面、宏观板块热力及系统设置",
+      "implementation_status": "implemented",
+      "code_path": "frontend/src/",
+      "evidence_path": null,
+      "evidence_gap": null,
+      "tech_stack": ["react-19", "typescript", "vite-6", "echarts-6"],
+      "related_reqs": ["v1.1.0", "v1.2.8"],
+      "complexity": "high",
+      "hotspot": true
+    },
+    {
+      "id": "signaldesk.screener",
+      "type": "System",
+      "label": "Explainable Stock Screener Workbench",
+      "responsibility": "规划中的第三独立工作台：场景预设筛选、正交因子组合、板块集中度诊断与行业中性防扎堆排序",
+      "implementation_status": "planned",
+      "code_path": null,
+      "evidence_path": "TODO.md",
+      "evidence_gap": "阶段 3（v1.3.0 / screen-1.0.0）仅存在于 TODO.md 路线图，仓库中尚未创建选股引擎或前端页面",
+      "tech_stack": ["python", "react-19", "typescript"],
+      "related_reqs": ["screen-1.0.0"],
+      "complexity": "medium",
+      "hotspot": false
+    }
+  ],
+  "edges": [
+    {
+      "source": "signaldesk.frontend-ui",
+      "target": "signaldesk.web-runtime",
+      "type": "calls",
+      "description": "浏览器通过同源 REST API 与 /api/stream WebSocket 与 FastAPI 通信"
+    },
+    {
+      "source": "signaldesk.web-runtime",
+      "target": "signaldesk.monitor-data",
+      "type": "depends_on",
+      "description": "app.py 将全部业务查询、设置变更与工作台动作委托给 Monitor 实例"
+    },
+    {
+      "source": "signaldesk.monitor-data",
+      "target": "signaldesk.quant-research",
+      "type": "depends_on",
+      "description": "Monitor 调度 indicators/factors/wave_trend/macro/forecast 生成看板与试算结果"
+    },
+    {
+      "source": "signaldesk.monitor-data",
+      "target": "signaldesk.backtest-studio",
+      "type": "depends_on",
+      "description": "Monitor 封装数据门户与缓存，调度 backtest/script_runner/factor_eval 与实验账本"
+    },
+    {
+      "source": "signaldesk.monitor-data",
+      "target": "signaldesk.agent-notify",
+      "type": "depends_on",
+      "description": "Monitor 通过 safe_snapshot 脱敏后触发官方 Agent 复核、事件状态机与通知发送"
+    },
+    {
+      "source": "signaldesk.backtest-studio",
+      "target": "signaldesk.quant-research",
+      "type": "depends_on",
+      "description": "回测与 Python 脚本数据门户复用同源因果波浪、点位、学术因子与宏观滚动状态"
+    }
+  ],
+  "metadata": {
+    "total_files": 86,
+    "total_lines": 53537,
+    "languages": ["python", "tsx", "typescript", "javascript"],
+    "git_commits_analyzed": 108,
+    "analysis_days": 90
+  }
+}

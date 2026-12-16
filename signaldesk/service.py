@@ -100,6 +100,7 @@ class Monitor:
         self.vault = Vault(store.directory)
         self.oauth = BrokerOAuth(self.vault)
         self.settings = Settings.model_validate(store.get("settings", {}))
+        self.ensure_strategies_directory()
         # 一次性平滑迁移旧默认规则权重（0.40/0.30/0.30 -> 0.45/0.40/0.15），用户自定义权重保留不动
         if not store.get("migration:fusion_2_weights"):
             cur_rules = self.settings.rules
@@ -3515,6 +3516,15 @@ class Monitor:
 
     def strategies_directory(self):
         return resolve_strategies_directory(self.store.directory, self.settings.strategies_dir)
+
+    def ensure_strategies_directory(self):
+        """冷启动与更新设置时自动确保本地策略目录存在（不依赖 git 追踪空目录）。"""
+        sdir = self.strategies_directory()
+        try:
+            sdir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        return sdir
 
     def list_python_scripts(self) -> dict:
         s_root = self.strategies_directory()

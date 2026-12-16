@@ -415,6 +415,8 @@ def test_bt_v2_api_scripts_experiments_factor_audit_agent_and_lan_403(tmp_path):
         )
 
         assert default_strategies_directory(default_system_data_directory()) == (project_root() / "strategies").resolve()
+        # 冷启动保障：新建隔离目录的 Monitor 在尚未调用脚本接口前即自动创建 strategies 目录
+        assert (tmp_path / "strategies").is_dir()
         custom_sdir = tmp_path / "custom_quant_strategies"
         s_get = client.get("/api/settings")
         assert s_get.status_code == 200

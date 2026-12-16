@@ -1,0 +1,231 @@
+{
+  "analysis_period_days": 90,
+  "stats": {
+    "total_commits": 108,
+    "total_authors": 2
+  },
+  "hotspots": [
+    {
+      "path": "docs/verification.md",
+      "changes": 53,
+      "risk": "high"
+    },
+    {
+      "path": "README.md",
+      "changes": 51,
+      "risk": "high"
+    },
+    {
+      "path": "TODO.md",
+      "changes": 44,
+      "risk": "high"
+    },
+    {
+      "path": "frontend/src/style.css",
+      "changes": 40,
+      "risk": "high"
+    },
+    {
+      "path": "docs/signals.md",
+      "changes": 34,
+      "risk": "high"
+    },
+    {
+      "path": "signaldesk/service.py",
+      "changes": 33,
+      "risk": "high"
+    },
+    {
+      "path": "frontend/src/types.ts",
+      "changes": 29,
+      "risk": "high"
+    },
+    {
+      "path": "frontend/src/App.tsx",
+      "changes": 26,
+      "risk": "high"
+    },
+    {
+      "path": "frontend/src/StockInspector.tsx",
+      "changes": 26,
+      "risk": "high"
+    },
+    {
+      "path": "signaldesk/app.py",
+      "changes": 23,
+      "risk": "high"
+    },
+    {
+      "path": "signaldesk/security.py",
+      "changes": 22,
+      "risk": "high"
+    },
+    {
+      "path": "AGENTS.md",
+      "changes": 18,
+      "risk": "high"
+    },
+    {
+      "path": "signaldesk/models.py",
+      "changes": 17,
+      "risk": "high"
+    },
+    {
+      "path": "frontend/src/Chart.tsx",
+      "changes": 17,
+      "risk": "high"
+    },
+    {
+      "path": "frontend/src/Settings.tsx",
+      "changes": 15,
+      "risk": "high"
+    },
+    {
+      "path": "signaldesk/providers.py",
+      "changes": 14,
+      "risk": "medium"
+    },
+    {
+      "path": "frontend/src/WatchlistRail.tsx",
+      "changes": 14,
+      "risk": "medium"
+    },
+    {
+      "path": "signaldesk/forecast.py",
+      "changes": 14,
+      "risk": "medium"
+    },
+    {
+      "path": "frontend/src/StrategyLab.tsx",
+      "changes": 12,
+      "risk": "medium"
+    },
+    {
+      "path": "signaldesk/demo.py",
+      "changes": 12,
+      "risk": "medium"
+    }
+  ],
+  "coupling_pairs": [
+    {
+      "file_a": "README.md",
+      "file_b": "docs/verification.md",
+      "co_changes": 41,
+      "coupling_score": 0.804
+    },
+    {
+      "file_a": "README.md",
+      "file_b": "TODO.md",
+      "co_changes": 39,
+      "coupling_score": 0.886
+    },
+    {
+      "file_a": "TODO.md",
+      "file_b": "docs/verification.md",
+      "co_changes": 35,
+      "coupling_score": 0.795
+    },
+    {
+      "file_a": "docs/signals.md",
+      "file_b": "docs/verification.md",
+      "co_changes": 34,
+      "coupling_score": 1.0
+    },
+    {
+      "file_a": "README.md",
+      "file_b": "docs/signals.md",
+      "co_changes": 31,
+      "coupling_score": 0.912
+    },
+    {
+      "file_a": "TODO.md",
+      "file_b": "docs/signals.md",
+      "co_changes": 29,
+      "coupling_score": 0.853
+    },
+    {
+      "file_a": "docs/verification.md",
+      "file_b": "frontend/src/style.css",
+      "co_changes": 29,
+      "coupling_score": 0.725
+    },
+    {
+      "file_a": "frontend/src/types.ts",
+      "file_b": "signaldesk/service.py",
+      "co_changes": 26,
+      "coupling_score": 0.897
+    },
+    {
+      "file_a": "docs/verification.md",
+      "file_b": "signaldesk/service.py",
+      "co_changes": 24,
+      "coupling_score": 0.727
+    },
+    {
+      "file_a": "frontend/src/style.css",
+      "file_b": "frontend/src/types.ts",
+      "co_changes": 24,
+      "coupling_score": 0.828
+    },
+    {
+      "file_a": "frontend/src/style.css",
+      "file_b": "signaldesk/service.py",
+      "co_changes": 24,
+      "coupling_score": 0.727
+    },
+    {
+      "file_a": "frontend/src/App.tsx",
+      "file_b": "frontend/src/style.css",
+      "co_changes": 24,
+      "coupling_score": 0.923
+    },
+    {
+      "file_a": "frontend/src/StockInspector.tsx",
+      "file_b": "frontend/src/style.css",
+      "co_changes": 24,
+      "coupling_score": 0.923
+    },
+    {
+      "file_a": "docs/verification.md",
+      "file_b": "frontend/src/types.ts",
+      "co_changes": 22,
+      "coupling_score": 0.759
+    },
+    {
+      "file_a": "frontend/src/App.tsx",
+      "file_b": "frontend/src/types.ts",
+      "co_changes": 22,
+      "coupling_score": 0.846
+    },
+    {
+      "file_a": "docs/signals.md",
+      "file_b": "signaldesk/service.py",
+      "co_changes": 21,
+      "coupling_score": 0.636
+    },
+    {
+      "file_a": "README.md",
+      "file_b": "frontend/src/style.css",
+      "co_changes": 20,
+      "coupling_score": 0.5
+    },
+    {
+      "file_a": "README.md",
+      "file_b": "signaldesk/service.py",
+      "co_changes": 20,
+      "coupling_score": 0.606
+    },
+    {
+      "file_a": "docs/signals.md",
+      "file_b": "frontend/src/types.ts",
+      "co_changes": 20,
+      "coupling_score": 0.69
+    },
+    {
+      "file_a": "signaldesk/app.py",
+      "file_b": "signaldesk/service.py",
+      "co_changes": 20,
+      "coupling_score": 0.87
+    }
+  ]
+}
