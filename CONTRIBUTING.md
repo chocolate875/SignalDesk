@@ -56,6 +56,35 @@ git push origin develop
 
 `codex`、`agent` 及其子分支仅限本地，启用的 pre-push 钩子会阻止推送，CI 也会拒绝它们直接发起 PR。外部贡献或需要独立评审时，可将已审阅的改动放到正式任务分支发 PR。
 
+### 多 Agent / 多会话并行协作
+
+多个 Agent 或多个本地会话同时推进不同子任务时，优先采用 **`git worktree` + 独立本地临时分支** 实现目录、暂存区与构建产物的物理隔离，避免共用同一工作区互相覆盖或把半成品混入提交。
+
+1. **一会话一 worktree、一临时分支**：可从最新 `develop` 创建，也可从当前正在推进的本地集成临时分支（例如 `agent/bt-v2`）再切出子任务分支（仍遵守 `agent/<主题>` / `codex/<主题>` 仅限本地、不跟踪远程的规则）。
+
+```powershell
+# 示例：基于 develop（或当前集成临时分支）并行开出两个独立工作目录
+git worktree add --no-track -b agent/macro-ui ..\SignalDesk-macro develop
+git worktree add --no-track -b agent/async-dock ..\SignalDesk-async develop
+```
+
+2. **依赖与端口隔离**：新建 worktree 不包含被忽略的 `.venv` 与 `frontend/node_modules`。
+   - Python 环境在新目录执行 `uv sync --frozen`（复用本机缓存，快速同步）；
+   - 前端依赖执行 `npm ci`（若不改 `package.json`，也可用 `New-Item -ItemType Junction` 复用主目录 `frontend/node_modules`）；
+   - 同时启动多个本地服务预览时，分别指定不同 `--port`（如 `8765`、`8766`），且只读隔离运行。
+3. **合入与清理**：每个并行会话在各自 worktree 内完成验证并提交后，回到主工作目录按顺序合入目标集成分支（遇到公共文件冲突时统一解决并重新运行完整验证），合入确认后再清理目录与分支：
+
+```powershell
+# 在主工作目录合入并清理
+git merge --no-ff -m "chore(git): 合并宏观面板并行改动" agent/macro-ui
+git merge --no-ff -m "chore(git): 合并异步任务浮层并行改动" agent/async-dock
+git worktree remove ..\SignalDesk-macro
+git worktree remove ..\SignalDesk-async
+git branch -d agent/macro-ui agent/async-dock
+```
+
+4. **同目录并发红线**：若临时在同一目录内启动了多个会话，严禁执行 `git switch` / `git reset` / `git stash` / `git add -A`，避免两边同时编辑 `signaldesk/service.py`、`signaldesk/app.py`、`signaldesk/models.py`、`frontend/src/style.css` 等公共热点文件；应先各自完成修改、暂停各自提交，最后统一检查 `git diff` 并按主题拆分提交。使用平台原生多智能体协作（如 `/teamwork`）时，同样须保持工作副本隔离、不推送临时分支，并在整合后统一验证。
+
 ### 贡献与发布
 
 - **贡献 PR** 向 `develop` 提交时优先采用 Create a merge commit，保留协作历史。合并提交标题应符合下方中文标题要求；若 GitHub 默认标题不符合，请在合并时修改。
