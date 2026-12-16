@@ -24,7 +24,7 @@ export function MacroStripWithGuide({
     const updatePos = () => {
       const rect = btnRef.current?.getBoundingClientRect();
       if (!rect) return;
-      const width = Math.min(560, window.innerWidth - 24);
+      const width = Math.min(460, window.innerWidth - 24);
       const centerLeft = rect.left + rect.width / 2 - width / 2;
       const left = Math.max(12, Math.min(centerLeft, window.innerWidth - width - 12));
       setPos({ top: Math.round(rect.bottom + 8), left: Math.round(left) });
@@ -62,57 +62,6 @@ export function MacroStripWithGuide({
   if (gold?.refresh_failed) warnReasons.push("COMEX黄金更新失败");
   else if (gold?.as_of && !gold.fresh) warnReasons.push("COMEX黄金行情已过期");
 
-  const liveSummary = (() => {
-    const parts: string[] = [];
-    if (spread103m != null) {
-      parts.push(
-        spread103m < 0
-          ? `10Y-3M 为 ${fmt(spread103m, 0)}bp（倒挂${recProb != null ? `，NY Fed 12M 衰退概率 ${fmt(recProb, 1)}%` : ""}）`
-          : `10Y-3M 为 +${fmt(spread103m, 0)}bp（未倒挂${recProb != null ? `，NY Fed 12M 衰退概率 ${fmt(recProb, 1)}%` : ""}）`,
-      );
-    } else if (spread != null) {
-      parts.push(
-        spread < 0
-          ? `10Y-2Y 为 ${fmt(spread, 0)}bp（曲线倒挂，短端资金偏紧，需留意宏观放缓风险）`
-          : `10Y-2Y 为 +${fmt(spread, 0)}bp（利率曲线为正，未倒挂）`,
-      );
-    }
-    if (real10y != null) {
-      parts.push(`10Y 实际利率（TIPS）为 ${fmt(real10y, 2)}%`);
-    }
-    if (chg21 != null) {
-      if (chg21 <= -10) {
-        parts.push(
-          `近 21 日 10Y 下行 ${fmt(Math.abs(chg21), 0)}bp，长端利率回落，通常对美股成长股估值偏友好`,
-        );
-      } else if (chg21 >= 10) {
-        parts.push(
-          `近 21 日 10Y 上行 +${fmt(chg21, 0)}bp，长端利率走高，高估值成长股往往承压`,
-        );
-      } else {
-        parts.push(
-          `近 21 日 10Y 变动 ${chg21 >= 0 ? "+" : ""}${fmt(chg21, 0)}bp，利率整体平稳`,
-        );
-      }
-    }
-    if (goldReady && gold) {
-      const chgTxt =
-        goldChg != null ? `（日 ${goldChg >= 0 ? "+" : ""}${fmt(goldChg, 2)}%` : "（";
-      const chg21Txt =
-        goldChg21 != null
-          ? `${goldChg != null ? "，" : ""}21日 ${goldChg21 >= 0 ? "+" : ""}${fmt(goldChg21, 1)}%）`
-          : goldChg != null
-            ? "）"
-            : "";
-      parts.push(
-        `COMEX 黄金主力现报 $${fmt(gold.price, 2)}/盎司${chgTxt}${chg21Txt}${gold.real_rate_linkage ? `，${gold.real_rate_linkage}` : ""}`,
-      );
-    }
-    return parts.length
-      ? parts.join("；") + "。"
-      : "正在等待美国财政部国债收益率与 COMEX 黄金公开数据。";
-  })();
-
   const goldTitlePart = goldReady
     ? `COMEX黄金 $${fmt(gold?.price, 2)}/oz${goldChg != null ? ` (${goldChg >= 0 ? "+" : ""}${fmt(goldChg, 2)}%)` : ""}`
     : "COMEX黄金待同步";
@@ -126,7 +75,7 @@ export function MacroStripWithGuide({
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
         aria-label="查看美债收益率与COMEX黄金看板说明"
-        title={`美债2Y ${fmt(curve?.two_year, 2)}% · 10Y ${fmt(curve?.ten_year, 2)}% · ${goldTitlePart} · 点击查看完整利率与黄金联动解读`}
+        title={`美债2Y ${fmt(curve?.two_year, 2)}% · 10Y ${fmt(curve?.ten_year, 2)}% · ${goldTitlePart}`}
       >
         <span className="macro-strip-seg">
           美债10Y <b>{fmt(curve?.ten_year, 2)}%</b>
@@ -160,106 +109,99 @@ export function MacroStripWithGuide({
           className="guide-popover macro-popover"
           style={{ top: pos.top, left: pos.left }}
           role="region"
-          aria-label="美债收益率与COMEX黄金看板解读"
+          aria-label="美债与黄金数据看板"
         >
           <div className="guide-pop-head">
             <div>
-              <b>美债收益率与 COMEX 黄金看板</b>
+              <b>美债与 COMEX 黄金</b>
               <small>
-                美债：{curve?.source ?? "美国财政部"}（{curve?.as_of ?? "待更新"}，100bp = 1%）· 期金：
-                {gold?.source ?? "COMEX"}（{gold?.as_of ?? "待更新"}）
+                美债：{curve?.source ?? "东方财富"}（{curve?.as_of ?? "待更新"}）· 期金：
+                {gold?.source ?? "东方财富"}（{gold?.as_of ?? "待更新"}）
               </small>
             </div>
             <button
               type="button"
               className="legend-close-btn"
               onClick={() => setOpen(false)}
-              aria-label="关闭美债与黄金解读"
+              aria-label="关闭美债与黄金面板"
             >
               <X size={15} />
             </button>
           </div>
 
-          <p className="guide-live-note">{liveSummary}</p>
-
           <div className="guide-grid">
             <div className="guide-item">
               <div className="guide-item-head">
-                <b>美债 2Y（2年期收益率）</b>
-                <em>当前 {fmt(curve?.two_year, 2)}%</em>
+                <b>美债 2Y</b>
+                <em>{fmt(curve?.two_year, 2)}%</em>
               </div>
-              <p>
-                反映市场对美联储<strong>短期政策利率与降息/加息</strong>的预期。2Y 走低通常代表降息预期升温，走高代表短期资金偏紧。
-              </p>
+              <p>短端政策利率预期</p>
             </div>
             <div className="guide-item">
               <div className="guide-item-head">
-                <b>美债 10Y（10年期收益率）</b>
-                <em>当前 {fmt(curve?.ten_year, 2)}%</em>
+                <b>美债 10Y</b>
+                <em>{fmt(curve?.ten_year, 2)}%</em>
               </div>
-              <p>
-                全球资产的<strong>“无风险利率锚”</strong>。10Y 走低利好科技/成长股估值扩张；页面中的「股债利差」即 <code>盈利收益率(100/PE) − 10Y</code>。
-              </p>
+              <p>全球无风险利率锚</p>
             </div>
             <div className="guide-item">
               <div className="guide-item-head">
-                <b>10Y-2Y（期限利差）</b>
+                <b>10Y − 2Y</b>
                 <em>
                   {spread != null && spread >= 0 ? "+" : ""}
                   {fmt(spread, 0)}bp
                 </em>
               </div>
-              <p>
-                长债减短债。正常应为正值；若变为负数（<strong>倒挂</strong>），说明短端利率高于长端，历史上常预示信贷收紧或经济放缓担忧。
-              </p>
+              <p>{spread != null && spread < 0 ? "曲线倒挂 · 资金偏紧" : "曲线为正 · 未倒挂"}</p>
             </div>
             <div className="guide-item">
               <div className="guide-item-head">
-                <b>10Y 近21日变动</b>
+                <b>10Y 近21日</b>
                 <em>
                   {chg21 != null && chg21 >= 0 ? "+" : ""}
                   {fmt(chg21, 0)}bp
                 </em>
               </div>
               <p>
-                近约 1 个月长端利率的变化幅度。<strong>负数</strong>表示利率回落、美股估值压力减轻；<strong>大正数</strong>表示利率急升、容易压制高 PE 标的。
+                {chg21 == null
+                  ? "100bp = 1%"
+                  : chg21 <= -10
+                    ? "长端回落 · 偏利好估值"
+                    : chg21 >= 10
+                      ? "长端上行 · 压制高PE"
+                      : "利率区间平稳"}
               </p>
             </div>
             <div className="guide-item">
               <div className="guide-item-head">
-                <b>10Y-3M 与 NY Fed 衰退概率</b>
+                <b>10Y − 3M · 衰退</b>
                 <em>
                   {spread103m != null
                     ? `${spread103m >= 0 ? "+" : ""}${fmt(spread103m, 0)}bp · ${recProb != null ? `${fmt(recProb, 1)}%` : "—"}`
-                    : "待更新"}
+                    : "待同步"}
                 </em>
               </div>
-              <p>
-                相比 10Y-2Y，纽约联储官方模型以 <code>10Y − 3M</code>（当前 3M{" "}
-                {fmt(curve?.three_month, 2)}%）估算未来 12 个月衰退概率；注意历史上<strong>倒挂解除≠风险解除</strong>。
-              </p>
+              <p>3M {fmt(curve?.three_month, 2)}% · NY Fed 12M 概率</p>
             </div>
             <div className="guide-item">
               <div className="guide-item-head">
-                <b>10Y 实际利率（TIPS DFII10）</b>
+                <b>10Y 实际利率</b>
                 <em>{real10y != null ? `${fmt(real10y, 2)}%` : "待同步"}</em>
               </div>
-              <p>
-                扣除通胀预期后的真实资金成本。右侧个股卡片同时对照名义与实际利率利差，避免单纯 Fed Model 的通胀错配。
-              </p>
+              <p>TIPS DFII10（扣除通胀）</p>
             </div>
             <div className="guide-item guide-item-wide gold-guide-card">
               <div className="guide-item-head">
-                <b>COMEX 黄金主力与 10Y TIPS 实际利率联动</b>
+                <b>COMEX 黄金主力</b>
                 <em>
                   {goldReady
-                    ? `$${fmt(gold?.price, 2)}/盎司${goldChg != null ? ` (${goldChg >= 0 ? "+" : ""}${fmt(goldChg, 2)}%)` : ""}`
+                    ? `$${fmt(gold?.price, 2)}/oz${goldChg != null ? ` (${goldChg >= 0 ? "+" : ""}${fmt(goldChg, 2)}%)` : ""}`
                     : "待同步"}
                 </em>
               </div>
               <div className="gold-guide-metrics">
                 <span>
-                  近21日{" "}
+                  21日{" "}
                   <b
                     className={
                       goldChg21 == null
@@ -278,7 +220,7 @@ export function MacroStripWithGuide({
                   昨收 <b>{gold?.prev_close != null ? `$${fmt(gold.prev_close, 2)}` : "—"}</b>
                 </span>
                 <span>
-                  日内区间{" "}
+                  日内{" "}
                   <b>
                     {gold?.day_low != null && gold?.day_high != null
                       ? `$${fmt(gold.day_low, 2)}–$${fmt(gold.day_high, 2)}`
@@ -286,18 +228,16 @@ export function MacroStripWithGuide({
                   </b>
                 </span>
                 {gold?.real_rate_linkage && (
-                  <span className="gold-linkage-pill">{gold.real_rate_linkage}</span>
+                  <span className="gold-linkage-pill" title={gold.real_rate_note ?? ""}>
+                    {gold.real_rate_linkage}
+                  </span>
                 )}
                 {(gold?.refresh_failed || (gold?.as_of && !gold.fresh)) && (
                   <span className="gold-warn-pill">
-                    {gold?.refresh_failed ? "刷新失败·展示缓存" : "行情已过期"}
+                    {gold?.refresh_failed ? "刷新失败·缓存" : "已过期"}
                   </span>
                 )}
               </div>
-              <p>
-                {gold?.real_rate_note ??
-                  "黄金为无息避险与抗通胀资产，传统上与 10Y TIPS 实际利率负相关；若在高实际利率下金价仍强势，往往指向央行购金或地缘避险溢价主导。"}
-              </p>
             </div>
           </div>
 
@@ -312,7 +252,7 @@ export function MacroStripWithGuide({
                 }}
               >
                 <Compass size={14} aria-hidden="true" />
-                <span>打开「市场大势与宏观流动性全景面板」（六分项与四象限）</span>
+                <span>打开「市场大势全景面板」</span>
               </button>
             </div>
           )}

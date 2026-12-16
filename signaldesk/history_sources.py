@@ -79,30 +79,30 @@ EASTMONEY_STATIC_US_SECID: dict[str, str] = {
     "BRK.B.US": "106.BRK_B",
 }
 
-# 常用美股/ETF 的腾讯代码后缀加速映射（.OQ=纳斯达克, .N=纽交所/Arca）
+# 常用美股/ETF 的腾讯代码后缀加速映射（.OQ=纳斯达克, .N=纽交所, .AM=NYSE Arca/美交所 ETF）
 TENCENT_STATIC_US_CODE: dict[str, str] = {
-    "SPY.US": "usSPY.N",
+    "SPY.US": "usSPY.AM",
     "QQQ.US": "usQQQ.OQ",
-    "RSP.US": "usRSP.N",
-    "IWM.US": "usIWM.N",
-    "HYG.US": "usHYG.N",
+    "RSP.US": "usRSP.AM",
+    "IWM.US": "usIWM.AM",
+    "HYG.US": "usHYG.AM",
     "IEF.US": "usIEF.OQ",
     "TLT.US": "usTLT.OQ",
-    "GLD.US": "usGLD.N",
+    "GLD.US": "usGLD.AM",
     "IBIT.US": "usIBIT.OQ",
-    "COPX.US": "usCOPX.N",
+    "COPX.US": "usCOPX.AM",
     "SOXX.US": "usSOXX.OQ",
-    "XLK.US": "usXLK.N",
-    "XLY.US": "usXLY.N",
-    "XLC.US": "usXLC.N",
-    "XLF.US": "usXLF.N",
-    "XLI.US": "usXLI.N",
-    "XLE.US": "usXLE.N",
-    "XLB.US": "usXLB.N",
-    "XLRE.US": "usXLRE.N",
-    "XLV.US": "usXLV.N",
-    "XLP.US": "usXLP.N",
-    "XLU.US": "usXLU.N",
+    "XLK.US": "usXLK.AM",
+    "XLY.US": "usXLY.AM",
+    "XLC.US": "usXLC.AM",
+    "XLF.US": "usXLF.AM",
+    "XLI.US": "usXLI.AM",
+    "XLE.US": "usXLE.AM",
+    "XLB.US": "usXLB.AM",
+    "XLRE.US": "usXLRE.AM",
+    "XLV.US": "usXLV.AM",
+    "XLP.US": "usXLP.AM",
+    "XLU.US": "usXLU.AM",
     "NVDA.US": "usNVDA.OQ",
     "AAPL.US": "usAAPL.OQ",
     "MSFT.US": "usMSFT.OQ",
@@ -295,7 +295,7 @@ class EastMoneyHistorySource:
     KLINE_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
     SEARCH_URL = "https://searchapi.eastmoney.com/api/suggest/get"
 
-    def __init__(self, store: Store, *, min_interval: float = 0.9, timeout: float = 12.0):
+    def __init__(self, store: Store, *, min_interval: float = 1.5, timeout: float = 12.0):
         self.store = store
         self.min_interval = max(0.0, float(min_interval))
         self.timeout = float(timeout)
@@ -437,7 +437,7 @@ class TencentHistorySource:
     label = "腾讯证券前复权（免代理备源）"
     KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
 
-    def __init__(self, store: Store, *, min_interval: float = 0.9, timeout: float = 12.0):
+    def __init__(self, store: Store, *, min_interval: float = 1.5, timeout: float = 12.0):
         self.store = store
         self.min_interval = max(0.0, float(min_interval))
         self.timeout = float(timeout)
@@ -454,17 +454,18 @@ class TencentHistorySource:
         if sym.endswith(".HK"):
             return [f"hk{sym[:-3].zfill(5)}"]
         out: list[str] = []
-        if sym in self._code_cache:
-            out.append(self._code_cache[sym])
-        if sym in TENCENT_STATIC_US_CODE and TENCENT_STATIC_US_CODE[sym] not in out:
+        # 已验证的静态映射优先于旧缓存，防止历史错误后缀（如 Arca ETF 误缓存 .N）卡死
+        if sym in TENCENT_STATIC_US_CODE:
             out.append(TENCENT_STATIC_US_CODE[sym])
+        if sym in self._code_cache and self._code_cache[sym] not in out:
+            out.append(self._code_cache[sym])
         ticker = sym[:-3] if sym.endswith(".US") else sym
         variants = [ticker]
         norm_ticker = ticker.replace(".", "_").replace("-", "_")
         if norm_ticker != ticker:
             variants.append(norm_ticker)
         for tk in variants:
-            for cand in (f"us{tk}.OQ", f"us{tk}.N", f"us{tk}.AM", f"us{tk}"):
+            for cand in (f"us{tk}.OQ", f"us{tk}.AM", f"us{tk}.N", f"us{tk}"):
                 if cand not in out:
                     out.append(cand)
         return out
@@ -544,8 +545,10 @@ class TencentHistorySource:
                             latest_window_ok = True
                         for b in seg_bars:
                             merged_by_ts[b["timestamp"]] = b
-                # 严禁近期窗口失败时返回缺失近 2 年的陈旧截断序列
+                # 严禁近期窗口失败时返回缺失近 2 年的陈旧截断序列，也拒绝全量拉取只返回异常残缺极少根数
                 if latest_window_ok and merged_by_ts:
+                    if count >= 200 and len(merged_by_ts) < 5:
+                        continue
                     if venue == US and self._code_cache.get(sym) != tx_code:
                         self._code_cache[sym] = tx_code
                         self.store.set("tx-secid-map", dict(self._code_cache))

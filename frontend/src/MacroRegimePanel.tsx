@@ -126,10 +126,6 @@ function SectorHeatmapView({
               </strong>
             </div>
           </div>
-          <p className="sector-kpi-note">
-            {sectors?.summary ??
-              "独立拉取标普 11 大一级行业 ETF 与半导体前瞻，客观反映市场广度与轮动。"}
-          </p>
         </section>
 
         <section className="mr-hero-card sector-kpi-card">
@@ -189,9 +185,6 @@ function SectorHeatmapView({
               </strong>
             </div>
           </div>
-          <p className="sector-kpi-note">
-            可选/必选消费（XLY/XLP）与科技/公用事业（XLK/XLU）同步走强指向风险偏好进攻扩散；同步转弱提示资金退守防御板块。
-          </p>
         </section>
       </div>
 
@@ -268,9 +261,6 @@ function SectorHeatmapView({
               );
             })}
           </div>
-          <p className="sector-scope-foot">
-            口径说明：独立缓存全市场 11 只标普一级行业 ETF（另附 SOXX 半导体作为景气前瞻，不重复计入 11 板块广度），绝不拿用户自选池冒充全市场走势。
-          </p>
         </>
       ) : (
         <>
@@ -302,9 +292,6 @@ function SectorHeatmapView({
           ) : (
             <p className="muted">当前自选列表尚无有效当日涨跌幅数据。</p>
           )}
-          <p className="sector-scope-foot">
-            诚实边界：此处仅聚合你当前看板中的自选/持仓标的当日涨跌（存在选择偏差），不作为全市场广度判定依据。
-          </p>
         </>
       )}
     </div>
@@ -362,21 +349,19 @@ function CrossAssetView({
           <div className="mr-hero-card-head">
             <h3>
               <Waves size={15} />
-              跨资产黑天鹅冲击诊断
+              跨资产冲击诊断
             </h3>
             <span className={`verdict-chip tone-${shock?.tone ?? "muted"}`}>
-              {shock?.label ?? "基准待补齐"}
+              {shock?.label ?? "同步中"}
             </span>
           </div>
-          <p className="ca-shock-summary">
-            {shock?.summary ??
-              "正在同步 SPY / SOXX / IBIT / GLD / TLT / HYG 独立基准日线，完成后自动诊断跨资产冲击类型。"}
-          </p>
-          {shock?.action_hint && (
-            <div className={`ca-action-hint tone-${shock.tone}`}>
-              <b>纪律建议：</b>
+          {shock?.action_hint ? (
+            <div className={`ca-action-hint tone-${shock.tone}`} title={shock.summary ?? ""}>
+              <b>建议：</b>
               <span>{shock.action_hint}</span>
             </div>
+          ) : (
+            <p className="ca-shock-summary">{shock?.summary ?? "基准日线同步中…"}</p>
           )}
           {shock?.triggers && shock.triggers.length > 0 && (
             <ul className="ca-trigger-list">
@@ -474,7 +459,7 @@ function CrossAssetView({
       {/* 跨资产联动矩阵 */}
       <section className="ca-section-card">
         <div className="mr-hero-card-head">
-          <h3>跨资产联动矩阵（股 / AI / 加密 / 黄金 / 长债 / 信用 / 美元）</h3>
+          <h3>跨资产联动矩阵</h3>
           <span className="muted-tag">
             {ca?.as_of ? `截至 ${ca.as_of}` : "同步中"}
           </span>
@@ -531,23 +516,20 @@ function CrossAssetView({
             </tbody>
           </table>
         </div>
-        <p className="sector-scope-foot">
-          {ca?.source ?? "独立跨资产基准 ETF 与 FRED 宏观序列缓存，绝不混入用户自选池。"}
-        </p>
       </section>
 
       {/* 关键跨资产滚动相关性突变 */}
       {correlations.length > 0 && (
         <section className="ca-section-card">
           <div className="mr-hero-card-head">
-            <h3>跨资产滚动相关性突变（20日 vs 60日）</h3>
-            <span className="muted-tag">共同交易日交集 · 零前向填充</span>
+            <h3>滚动相关性（20日 vs 60日）</h3>
           </div>
           <div className="ca-corr-grid">
             {correlations.map((pair) => (
               <article
                 key={pair.key}
                 className={`ca-corr-card ${pair.spike ? "spike" : ""}`}
+                title={pair.hint}
               >
                 <div className="ca-corr-top">
                   <b>{pair.label}</b>
@@ -571,7 +553,6 @@ function CrossAssetView({
                     </b>
                   </span>
                 </div>
-                <p>{pair.hint}</p>
               </article>
             ))}
           </div>
@@ -582,12 +563,11 @@ function CrossAssetView({
       {anchors && (
         <section className="ca-section-card">
           <div className="mr-hero-card-head">
-            <h3>BTC / AI / 黄金大类专属“叙事锚”</h3>
-            <span className="muted-tag">剔除新闻噪音 · 只看定价锚</span>
+            <h3>BTC / AI / 黄金定价锚</h3>
           </div>
           <div className="ca-anchors-grid">
             {anchors.btc && (
-              <article className="ca-anchor-card">
+              <article className="ca-anchor-card" title={anchors.btc.note}>
                 <h4>{anchors.btc.label}</h4>
                 <dl className="ca-anchor-kv">
                   <div>
@@ -611,7 +591,7 @@ function CrossAssetView({
                     </dd>
                   </div>
                   <div>
-                    <dt>短波加速比 / 净流动性</dt>
+                    <dt>短波比 / 净流动性</dt>
                     <dd>
                       {anchors.btc.vol_accel_ratio != null
                         ? `${fmt(anchors.btc.vol_accel_ratio, 2)}x`
@@ -621,11 +601,10 @@ function CrossAssetView({
                     </dd>
                   </div>
                 </dl>
-                <p>{anchors.btc.note}</p>
               </article>
             )}
             {anchors.ai && (
-              <article className="ca-anchor-card">
+              <article className="ca-anchor-card" title={anchors.ai.note}>
                 <h4>{anchors.ai.label}</h4>
                 <dl className="ca-anchor-kv">
                   <div>
@@ -641,13 +620,13 @@ function CrossAssetView({
                     </dd>
                   </div>
                   <div>
-                    <dt>SOXX/SPY 20日相对强弱</dt>
+                    <dt>SOXX/SPY 20日相对</dt>
                     <dd className={pctToneClass(anchors.ai.rs_vs_spy_20d_pct)}>
                       {signedPct(anchors.ai.rs_vs_spy_20d_pct, 1)}
                     </dd>
                   </div>
                   <div>
-                    <dt>10Y TIPS 实际利率 21日</dt>
+                    <dt>实际利率 21日</dt>
                     <dd>
                       {anchors.ai.real_rate_21d_bp != null
                         ? `${anchors.ai.real_rate_21d_bp >= 0 ? "+" : ""}${fmt(anchors.ai.real_rate_21d_bp, 0)}bp`
@@ -655,11 +634,10 @@ function CrossAssetView({
                     </dd>
                   </div>
                 </dl>
-                <p>{anchors.ai.note}</p>
               </article>
             )}
             {anchors.gold && (
-              <article className="ca-anchor-card">
+              <article className="ca-anchor-card" title={anchors.gold.note}>
                 <h4>{anchors.gold.label}</h4>
                 <dl className="ca-anchor-kv">
                   <div>
@@ -675,11 +653,10 @@ function CrossAssetView({
                     </dd>
                   </div>
                   <div>
-                    <dt>实际利率背离诊断</dt>
+                    <dt>实际利率联动</dt>
                     <dd className="ca-gold-state">{anchors.gold.real_rate_linkage}</dd>
                   </div>
                 </dl>
-                <p>{anchors.gold.note}</p>
               </article>
             )}
           </div>
@@ -691,22 +668,22 @@ function CrossAssetView({
         <div className="mr-hero-card-head">
           <h3>
             <Layers size={15} />
-            组合隐形同源风险（去伪分散 · 零股数成本输入）
+            自选同源相关性
           </h3>
           <span className={`verdict-chip tone-${portfolioRisk?.tone ?? "muted"}`}>
-            {portfolioRisk?.label ?? "样本待补齐"}
+            {portfolioRisk?.label ?? "待补齐"}
           </span>
         </div>
 
         <div className="ca-port-kpis">
           <div>
-            <small>纳入观察标的</small>
+            <small>观察标的</small>
             <strong>
               {portfolioRisk?.available ? `${portfolioRisk.symbol_count} 只` : "—"}
             </strong>
           </div>
           <div>
-            <small>有效独立风险因子</small>
+            <small>独立风险因子</small>
             <strong
               className={
                 portfolioRisk?.level === "high"
@@ -722,7 +699,7 @@ function CrossAssetView({
             </strong>
           </div>
           <div>
-            <small>60日平均相关性</small>
+            <small>60日平均相关</small>
             <strong>
               {portfolioRisk?.avg_pair_corr != null
                 ? fmt(portfolioRisk.avg_pair_corr, 2)
@@ -738,11 +715,6 @@ function CrossAssetView({
             </strong>
           </div>
         </div>
-
-        <p className="ca-port-summary">
-          {portfolioRisk?.summary ??
-            "基于看板内标的近 60 个交易日前复权收益率相关性矩阵计算，避免持仓看似分散实则暴露在同一流动性/算力因子。"}
-        </p>
 
         {portfolioRisk?.available && portfolioRisk.clusters.length > 0 && (
           <div className="ca-cluster-list" aria-label="高相关同源聚簇配对">
@@ -811,30 +783,30 @@ const QUADRANT_CELLS: {
 }[] = [
   {
     code: "repair",
-    title: "修复 · 观察见底",
-    axis: "流动性平稳/宽松 × 指数承压",
-    hint: "宏观未恶化但大盘弱势，耐心等待右侧企稳",
+    title: "修复",
+    axis: "流动性稳 × 指数弱",
+    hint: "等待右侧企稳",
     tone: "neutral",
   },
   {
     code: "tailwind",
     title: "顺风",
-    axis: "流动性平稳/宽松 × 指数多头",
-    hint: "环境友好，按个股计划与纪律正常跟踪",
+    axis: "流动性稳 × 指数强",
+    hint: "按个股计划跟踪",
     tone: "positive",
   },
   {
     code: "headwind",
     title: "逆风",
-    axis: "流动性偏紧 × 指数承压",
-    hint: "下行尾部风险偏高，严守仓位与止损纪律",
+    axis: "流动性紧 × 指数弱",
+    hint: "严控仓位与止损",
     tone: "danger",
   },
   {
     code: "divergence",
-    title: "背离 · 警惕见顶",
-    axis: "流动性偏紧 × 指数多头",
-    hint: "指数强但水位转紧，警惕高位背离与追高",
+    title: "背离",
+    axis: "流动性紧 × 指数强",
+    hint: "警惕高位追高",
     tone: "warning",
   },
 ];
@@ -949,7 +921,9 @@ function PillarCard({ pillar }: { pillar: MacroPillar }) {
         )}
       </div>
 
-      <p className="mr-pillar-summary">{pillar.summary}</p>
+      <p className="mr-pillar-summary single-line" title={pillar.summary}>
+        {pillar.summary}
+      </p>
 
       {pillar.details?.length > 0 && (
         <dl className="mr-pillar-kv">
@@ -962,14 +936,13 @@ function PillarCard({ pillar }: { pillar: MacroPillar }) {
         </dl>
       )}
 
-      <div className="mr-pillar-foot">
+      <div className="mr-pillar-foot" title={pillar.caveat || undefined}>
         <span>
           {pillar.source}
-          {pillar.as_of ? ` · 观测 ${pillar.as_of}` : ""}
-          {pillar.as_of && !pillar.fresh ? "（已滞后）" : ""}
+          {pillar.as_of ? ` · ${pillar.as_of}` : ""}
+          {pillar.as_of && !pillar.fresh ? "（滞后）" : ""}
         </span>
       </div>
-      {pillar.caveat && <p className="mr-pillar-caveat">{pillar.caveat}</p>}
     </article>
   );
 }
@@ -1019,14 +992,13 @@ export function MacroRegimeModal({
       >
         <header className="modal-header">
           <div>
-            <h2>市场大势与宏观流动性全景</h2>
+            <h2>市场大势</h2>
             <p className="wt-modal-sub">
-              来源：{macro?.source ?? "等待同步"} · 最新观测：
-              {macro?.as_of ?? "待更新"} · 规则 {macro?.rule_version ?? "macro-1.0.0"}
+              观测 {macro?.as_of ?? "待更新"} · {macro?.source ?? "东财/腾讯/FRED"}
               {macro?.refresh_failed
-                ? " · 最近一次外部宏观拉取失败（沿用本机缓存）"
+                ? " · 沿用本地缓存"
                 : partialErrCount > 0
-                  ? ` · ${partialErrCount} 个序列沿用缓存`
+                  ? ` · ${partialErrCount} 项沿用缓存`
                   : ""}
             </p>
           </div>
@@ -1049,7 +1021,7 @@ export function MacroRegimeModal({
             onClick={() => setTab("overview")}
           >
             <Compass size={14} />
-            大势全景与六分项
+            全景与六分项
           </button>
           <button
             type="button"
@@ -1059,7 +1031,7 @@ export function MacroRegimeModal({
             onClick={() => setTab("sectors")}
           >
             <LayoutGrid size={14} />
-            板块热力与轮动
+            板块热力
           </button>
           <button
             type="button"
@@ -1069,7 +1041,7 @@ export function MacroRegimeModal({
             onClick={() => setTab("cross_asset")}
           >
             <Waves size={14} />
-            跨资产冲击与共振
+            跨资产冲击
           </button>
           <button
             type="button"
@@ -1079,7 +1051,7 @@ export function MacroRegimeModal({
             onClick={() => setTab("methodology")}
           >
             <BookOpen size={14} />
-            口径与学术依据
+            口径说明
           </button>
         </div>
 
@@ -1117,7 +1089,7 @@ export function MacroRegimeModal({
                         >
                           <div className="mr-quad-top">
                             <b>{cell.title}</b>
-                            {active && <em>当前所处</em>}
+                            {active && <em>当前</em>}
                           </div>
                           <small className="mr-quad-axis">{cell.axis}</small>
                           <p>{cell.hint}</p>
@@ -1125,11 +1097,6 @@ export function MacroRegimeModal({
                       );
                     })}
                   </div>
-
-                  <p className="mr-hero-desc">
-                    {q?.description ??
-                      "等待 FRED 宏观数据与基准 ETF 日线同步完成后自动合成四象限。"}
-                  </p>
                 </section>
 
                 {/* 右侧：下行风险水位（红灯计数 / 6） */}
@@ -1179,7 +1146,7 @@ export function MacroRegimeModal({
                       <b>{q?.trend_label ?? "待确认"}</b>
                     </div>
                     <div>
-                      <span>10Y 实际利率（DFII10）</span>
+                      <span>10Y 实际利率</span>
                       <b>
                         {macro?.real_rate?.ten_year_real != null
                           ? `${fmt(macro.real_rate.ten_year_real, 2)}%`
@@ -1190,10 +1157,6 @@ export function MacroRegimeModal({
                       </b>
                     </div>
                   </div>
-
-                  <p className="mr-scope-note">
-                    不做 0–100 黑箱大势总分，也不自动覆盖个股评级；红灯越多表示宏观左尾风险越高，应优先严守仓位与止损纪律。
-                  </p>
                 </section>
               </div>
 
@@ -1219,79 +1182,27 @@ export function MacroRegimeModal({
           {tab === "methodology" && (
             <div className="mr-method-wrap">
               <div className="wt-explain-section">
-                <h4>一、为什么展示「四象限 + 六分项红灯」而不做 0–100 大势总分？</h4>
+                <h4>核心口径速览</h4>
                 <div className="wt-compare-list">
                   <div className="wt-compare-item">
-                    <b>拒绝黑箱加权，只刻画下行风险分布（Growth-at-Risk）</b>
-                    <p>
-                      Welch &amp; Goyal (2008) 证实单一宏观指标很难稳定跑赢样本外择时；而 Adrian, Boyarchenko &amp; Giannone (2019, AER) 表明，金融条件与信用利差收紧对<strong>市场下行左尾风险（暴跌/深回撤概率）</strong>有显著解释力。因此本面板定位为“风险环境底色”，用 6 个独立指示灯和红灯计数代替黑箱总分。
-                    </p>
+                    <b>四象限 + 红灯计数</b>
+                    <p>横轴看指数趋势（SPY/QQQ），纵轴看流动性（净流动性/NFCI/信用）；红灯越多表示下行尾部风险越高，不做黑箱总分。</p>
                   </div>
                   <div className="wt-compare-item">
-                    <b>严格按真实发布时间对齐 + 因果历史分位</b>
-                    <p>
-                      所有 FRED 宏观序列均按官方发布时刻截断（如联储 H.4.1 周三数据于周四 16:30 ET 才可见，芝加哥联储 NFCI 周五数据于次周三 09:30 ET 才可见），10 年历史分位仅使用截至当日的历史窗口、缺失值绝不前向填充，杜绝未来函数。
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              <div className="wt-explain-section">
-                <h4>二、各分项关键口径与反直觉风险点</h4>
-                <div className="wt-compare-list">
-                  <div className="wt-compare-item">
-                    <b>① 净流动性（WALCL − TGA − ON RRP）与管道压力</b>
-                    <p>
-                      净流动性属于从业者经验口径（用于衡量美联储扩表/缩表与财政部发债吸水的净效应），必须配合银行准备金（WRESBAL）与货币市场管道利差（<code>SOFR − IORB</code>）交叉验证。当 <code>SOFR &gt; IORB</code> 时意味着隔夜融资成本突破准备金利率，属于最直接的短期资金管道紧绷信号。
-                    </p>
+                    <b>数据源（免代理优先）</b>
+                    <p>美债收益率、COMEX 黄金与 22 只美股基准/行业 ETF 优先直连东方财富与腾讯；联储资产、NFCI、信用利差与 TIPS 实际利率来自 FRED 官方发布时刻对齐序列。</p>
                   </div>
                   <div className="wt-compare-item">
-                    <b>③ 为什么信用利差处于 10 年极低分位（&lt; 10%）反而标黄？</b>
-                    <p>
-                      Gilchrist &amp; Zakrajšek (2012, AER) 与 López-Salido et al. (2017, QJE) 发现：当信用利差极度压缩至历史 10% 以下时，往往意味着信贷定价过于乐观、风险补偿过薄，随后 1–2 年反而容易出现信用反转与增长放缓，因此低分位提示“过热谨慎”而非标绿。同时因 FRED 的 ICE 高收益 OAS 授权窗口仅近 3 年，10 年分位自动采用 40 年完整的 Moody&apos;s BAA10Y 口径计算。
-                    </p>
+                    <b>两个反直觉预警</b>
+                    <p>信用利差跌至 10 年极低分位（&lt;10%）标黄防过热；10Y−3M 倒挂解除后 6 个月内仍标黄，因历史上衰退常在重新陡峭化初期发生。</p>
                   </div>
                   <div className="wt-compare-item">
-                    <b>④ 10Y−3M 衰退概率与「倒挂解除 ≠ 风险解除」</b>
-                    <p>
-                      采用纽约联储单变量 Probit 基准模型 Φ(-0.5333 − 0.6330 × (10Y−3M))（Estrella &amp; Mishkin 1998）。历史上衰退往往发生在收益率曲线<strong>结束倒挂并重新陡峭化（降息初期）</strong>的 6 个月内，因此近 6 个月曾倒挂时仍保持黄灯提醒。另引入 10 年期 TIPS 实际利率（DFII10），回应 Asness (2003) 对纯名义 Fed Model 通胀错配的批评。
-                    </p>
+                    <b>跨资产吸收率与 VIX 期限</b>
+                    <p>20 日吸收率 ≥ 80% 表示资产坍缩为同涨同跌；VIX / VIX3M &gt; 1.0 倒挂表示短期尾部恐慌定价。</p>
                   </div>
                   <div className="wt-compare-item">
-                    <b>⑤ 全市场基准 ETF 广度与 ⑥ VRP 方差溢价</b>
-                    <p>
-                      绝不用用户自选池冒充全市场广度，而是独立缓存只读基准 ETF：<code>SPY</code>（标普500）、<code>QQQ</code>（纳指100）、<code>RSP/SPY</code>（等权参与度）、<code>IWM/SPY</code>（小盘风险偏好）、<code>HYG/IEF</code>（高收益债/国债偏好）。方差风险溢价 <code>VRP ≈ VIX² − (SPY 20日年化波动)²</code> 转负代表真实波动击穿期权定价（Bollerslev et al. 2009）；若信用利差与高波动同时亮红灯，将触发流动性螺旋警报（Brunnermeier &amp; Pedersen 2009）。
-                    </p>
-                  </div>
-                  <div className="wt-compare-item">
-                    <b>刻意不纳入的数据：M2 与 FINRA 融资余额</b>
-                    <p>
-                      美联储 M2 在 2020 年 5 月更改统计定义产生不可比断点，且与美股中短期相关性极弱；FINRA 融资余额滞后近 1 个月发布，属强滞后指标，故二者均不纳入决策底色。
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              <div className="wt-explain-section">
-                <h4>三、跨资产黑天鹅冲击、波动状态切换与去伪分散（macro-1.2.0）</h4>
-                <div className="wt-compare-list">
-                  <div className="wt-compare-item">
-                    <b>为什么看跨资产共振与吸收率（Absorption Ratio）而不做新闻情绪黑箱打分？</b>
-                    <p>
-                      黑天鹅消息往往真假难辨且极易引发追涨杀跌。Kritzman et al. (2011) 提出的<strong>吸收率（Absorption Ratio）</strong>衡量跨大类资产（美股、AI 半导体、比特币、黄金、长债、高收益债）前两大主成分解释的方差占比：吸收率飙升至 ≥ 80% 意味着市场坍缩为同涨同跌的脆弱状态。通过客观比对股/币/金/债的联动指纹，系统可将冲击定性为「全面流动性挤兑」「避险/地缘衰退」「再通胀杀估值」或「局部拥挤踩踏」，而把消息真伪与基本面归因留给用户手动触发官方本地 Agent 复核。
-                    </p>
-                  </div>
-                  <div className="wt-compare-item">
-                    <b>VIX / VIX3M 期限倒挂与 Yang-Zhang HV10/HV60 状态切换</b>
-                    <p>
-                      VIX 绝对值往往滞后于暴跌，而当近月期权隐波反超三个月隐波（<code>VIX / VIX3M &gt; 1.0</code> 倒挂）时，代表期权市场已定价迫在眉睫的尾部恐慌。个股与基准层面引入短长波动加速比 <code>HV10 / HV60 ≥ 1.6</code>，联合单日暴跌 <code>≥ 3.0×ATR14</code> 未反包触发「防接飞刀冷静期」（仅封顶评级上限至「持有观察」，不篡改客观评分与参考价位）。
-                    </p>
-                  </div>
-                  <div className="wt-compare-item">
-                    <b>组合隐形同源风险（有效独立风险因子 N_eff）</b>
-                    <p>
-                      仅基于看板内标的近 60 日前复权收益率相关性矩阵特征值分布计算有效独立风险因子数，绝不读取持仓股数、成本或资产金额。若看似分散持有多只 AI、半导体与加密概念股，但有效独立因子不足 3 个，黑天鹅冲击下实际仍暴露在同一流动性风险源。
-                    </p>
+                    <b>自选同源相关性</b>
+                    <p>仅用近 60 日收益率相关性矩阵测算有效独立风险因子（零股数/成本输入），识别看似分散实则同源的持仓暴露。</p>
                   </div>
                 </div>
               </div>

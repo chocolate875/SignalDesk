@@ -434,17 +434,45 @@ def test_comex_gold_parsers_and_context_linkage():
 
 
 @pytest.mark.asyncio
-async def test_fetch_comex_gold_dual_source_fallback(monkeypatch):
+async def test_fetch_comex_gold_eastmoney_tencent_priority(monkeypatch):
     import httpx
+
+    from signaldesk.research import (
+        enrich_curve_with_fred,
+        fetch_curve,
+        parse_eastmoney_comex_gold_spot,
+        parse_eastmoney_treasury_curve,
+        parse_tencent_comex_gold,
+    )
 
     now = datetime(2026, 11, 8, 20, 0, tzinfo=timezone.utc)
     yahoo_payload = _sample_yahoo_gold_payload(now)
-    em_payload = _sample_eastmoney_gold_payload()
+    em_kline_payload = _sample_eastmoney_gold_payload()
+    em_spot_payload = {
+        "data": {
+            "f43": 27355,
+            "f44": 27420,
+            "f45": 27180,
+            "f46": 27210,
+            "f58": "COMEX黄金",
+            "f59": 1,
+            "f60": 27200,
+            "f86": int(now.timestamp()),
+            "f170": 57,
+        }
+    }
+    tx_gold_text = 'v_hf_GC="2732.40,0.46,2732.0,2732.8,2742.0,2718.0,18:00:00,2720.0,2721.0,0,2,1,2026-11-08,纽约黄金";'
+
+    parsed_spot = parse_eastmoney_comex_gold_spot(em_spot_payload, now)
+    assert parsed_spot["price"] == 2735.5 and parsed_spot["source"] == "东方财富 (COMEX黄金)"
+    parsed_tx = parse_tencent_comex_gold(tx_gold_text, now)
+    assert parsed_tx["price"] == 2732.4 and parsed_tx["source"] == "腾讯财经 (COMEX黄金)"
 
     class FakeResp:
-        def __init__(self, status_code: int, payload: dict):
+        def __init__(self, status_code: int, payload=None, text: str = ""):
             self.status_code = status_code
             self._payload = payload
+            self.text = text
 
         def raise_for_status(self):
             if self.status_code >= 400:
@@ -455,31 +483,80 @@ async def test_fetch_comex_gold_dual_source_fallback(monkeypatch):
 
     calls: list[str] = []
 
-    async def fake_get_yahoo_fallback(self, url, params=None):
+    # 1) 东方财富主源成功（实时 + 日线 21 日涨幅）
+    async def fake_em_primary(self, url, params=None, headers=None):
         calls.append(url)
-        if "query1" in url:
+        if "push2.eastmoney.com" in url:
+            return FakeResp(200, em_spot_payload)
+        if "push2his.eastmoney.com" in url:
+            return FakeResp(200, em_kline_payload)
+        raise AssertionError(f"unexpected call {url}")
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_em_primary)
+    res1 = await fetch_comex_gold(now)
+    assert res1["source"] == "东方财富 (COMEX黄金)" and res1["price"] == 2735.5 and res1["change_21d_pct"] is not None
+
+    # 2) 东方财富失败 → 腾讯财经热备成功
+    calls.clear()
+
+    async def fake_tx_fallback(self, url, params=None, headers=None):
+        calls.append(url)
+        if "eastmoney.com" in url:
+            raise httpx.ConnectError("em blocked")
+        if "gtimg.cn" in url:
+            return FakeResp(200, text=tx_gold_text)
+        raise AssertionError(f"unexpected call {url}")
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_tx_fallback)
+    res2 = await fetch_comex_gold(now)
+    assert res2["source"] == "腾讯财经 (COMEX黄金)" and res2["price"] == 2732.4
+
+    # 3) 东财与腾讯均失败 → Yahoo 最后兜底
+    calls.clear()
+
+    async def fake_yahoo_last_resort(self, url, params=None, headers=None):
+        calls.append(url)
+        if "eastmoney.com" in url or "gtimg.cn" in url:
             raise httpx.ConnectTimeout("timeout")
         return FakeResp(200, yahoo_payload)
 
-    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get_yahoo_fallback)
-    res1 = await fetch_comex_gold(now)
-    assert res1["source"] == "Yahoo Finance (COMEX)" and len(calls) == 2
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_yahoo_last_resort)
+    res3 = await fetch_comex_gold(now)
+    assert res3["source"] == "Yahoo Finance (COMEX)"
 
-    calls.clear()
-
-    async def fake_get_eastmoney_fallback(self, url, params=None):
-        calls.append(url)
-        if "yahoo.com" in url:
-            return FakeResp(429, {})
-        return FakeResp(200, em_payload)
-
-    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get_eastmoney_fallback)
-    res2 = await fetch_comex_gold(now)
-    assert res2["source"] == "东方财富 (COMEX黄金)" and res2["symbol"] == "GC00Y" and len(calls) == 3
-
-    async def fake_get_all_fail(self, url, params=None):
+    # 4) 全链路失败
+    async def fake_get_all_fail(self, url, params=None, headers=None):
         raise httpx.ConnectError("offline")
 
     monkeypatch.setattr(httpx.AsyncClient, "get", fake_get_all_fail)
     with pytest.raises(ValueError, match="COMEX 黄金公开行情获取失败"):
         await fetch_comex_gold(now)
+
+    # 5) 东方财富美债数据中心优先 + FRED 3M 补齐
+    em_treasury_payload = {
+        "result": {
+            "data": [
+                {"SOLAR_DATE": f"2026-10-{d:02d} 00:00:00", "EMG00001306": 4.2 + d * 0.01, "EMG00001310": 4.5 + d * 0.01}
+                for d in range(1, 26)
+            ]
+        }
+    }
+    parsed_curve_rows = parse_eastmoney_treasury_curve(em_treasury_payload, now.date())
+    assert len(parsed_curve_rows) == 25
+
+    async def fake_em_treasury(self, url, params=None, headers=None):
+        if "datacenter-web.eastmoney.com" in url:
+            return FakeResp(200, em_treasury_payload)
+        raise AssertionError(f"should not hit treasury.gov when eastmoney works: {url}")
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_em_treasury)
+    em_curve = await fetch_curve(now)
+    assert em_curve["source"] == "东方财富 (美债)" and em_curve["two_year"] == pytest.approx(4.45)
+    enriched = enrich_curve_with_fred(
+        em_curve,
+        {"series": {"T10Y3M": [["2026-11-06", 0.40]]}},
+        now,
+    )
+    assert enriched["three_month"] == pytest.approx(4.35)
+    assert enriched["spread_10y_3m_bp"] == pytest.approx(40.0)
+    assert enriched["recession_prob_12m_pct"] is not None

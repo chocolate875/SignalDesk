@@ -55,6 +55,7 @@ from .models import (
     BacktestOverlayOptions,
     BacktestRequest,
     BacktestWorkbenchActionRequest,
+    ComputeJobStartRequest,
     ExperimentCompareRequest,
     FactorAuditRequest,
     HorizonMatrixRequest,
@@ -69,7 +70,13 @@ from .models import (
 )
 from .notifications import NotificationDispatcher
 from .providers import LongPortFeed, probe_fastest_broker_domain
-from .research import fetch_comex_gold, fetch_curve, gold_context, research_context
+from .research import (
+    enrich_curve_with_fred,
+    fetch_comex_gold,
+    fetch_curve,
+    gold_context,
+    research_context,
+)
 from .script_runner import (
     delete_local_script,
     list_local_scripts,
@@ -1892,9 +1899,9 @@ class Monitor:
         return [item.symbol for item in ordered]
 
     @staticmethod
-    def _history_action(frame, expected: datetime, venue: Market) -> str | None:
+    def _history_action(frame, expected: datetime, venue: Market, *, min_bars: int = 20) -> str | None:
         """Decide from the exchange calendar whether a five-bar window can overlap the cache."""
-        if frame is None or frame.empty:
+        if frame is None or frame.empty or len(frame) < min_bars:
             return "full"
         dates = set(frame["timestamp"].tail(200).dt.tz_convert(venue.timezone).dt.date)
         expected_date = expected.astimezone(venue.timezone).date()
@@ -2180,7 +2187,8 @@ class Monitor:
                     else self.macro_frames.get(("live", symbol))
                 )
                 benchmark = self._benchmark_frame("live", symbol) if symbol in MACRO_BENCHMARK_SYMBOLS else None
-            if benchmark is not None and benchmark is not frame and self._history_action(benchmark, end, venue) is None:
+            min_required = 250 if source == "macro-live" else 20
+            if benchmark is not None and benchmark is not frame and self._history_action(benchmark, end, venue, min_bars=min_required) is None:
                 if source == "macro-live":
                     continue
                 if frame is None or frame.empty:
@@ -2194,7 +2202,7 @@ class Monitor:
                             )
                         await self._rebuild_history(symbol, initial=True)
                         continue
-            action = self._history_action(frame, end, venue)
+            action = self._history_action(frame, end, venue, min_bars=min_required)
             if action is None:
                 continue
 
@@ -2228,7 +2236,7 @@ class Monitor:
                     if source == "live"
                     else self.macro_frames.get(("live", symbol))
                 )
-            outstanding = self._history_action(updated, end, venue)
+            outstanding = self._history_action(updated, end, venue, min_bars=min_required)
             if outstanding:
                 delay = 3600 if outstanding == "full" else HISTORY_RETRY_INTERVAL
                 self.history_retry_at[symbol] = time.monotonic() + delay
@@ -2279,13 +2287,15 @@ class Monitor:
                 now_mono = time.monotonic()
                 if now_mono >= curve_retry:
                     try:
-                        curve = await fetch_curve(utcnow())
+                        now_utc = utcnow()
+                        curve = await fetch_curve(now_utc)
                     except asyncio.CancelledError:
                         raise
                     except Exception:
                         self.curve = {**self.curve, "refresh_failed": True}
                         curve_retry = time.monotonic() + 900
                     else:
+                        curve = enrich_curve_with_fred(curve, self.fred, now_utc)
                         self.curve = curve
                         self.store.set("treasury:live", curve)
                         with self.frame_lock:
@@ -2293,7 +2303,8 @@ class Monitor:
                         curve_retry = time.monotonic() + 21600
                 if time.monotonic() >= fred_retry:
                     try:
-                        fred = await fetch_fred_bundle(utcnow(), self.fred)
+                        now_utc = utcnow()
+                        fred = await fetch_fred_bundle(now_utc, self.fred)
                     except asyncio.CancelledError:
                         raise
                     except Exception:
@@ -2302,6 +2313,12 @@ class Monitor:
                     else:
                         self.fred = fred
                         self.store.set("macro-fred:live", fred)
+                        # FRED 到位后同步补齐东财美债曲线缺少的 3M / 10Y-3M 衰退概率
+                        if self.curve and self.curve.get("three_month") is None:
+                            enriched_curve = enrich_curve_with_fred(self.curve, fred, now_utc)
+                            if enriched_curve.get("three_month") is not None:
+                                self.curve = enriched_curve
+                                self.store.set("treasury:live", enriched_curve)
                         with self.frame_lock:
                             self.macro_cache = None
                         fred_retry = time.monotonic() + (900 if fred.get("refresh_failed") else 21600)
@@ -2314,6 +2331,17 @@ class Monitor:
                         self.gold = {**self.gold, "refresh_failed": True}
                         gold_retry = time.monotonic() + 180
                     else:
+                        # 若直连快照暂缺 21 日期货历史，用 GLD.US 前复权 21 日变动补齐参考值（保留东财/腾讯来源）
+                        if gold.get("change_21d_pct") is None:
+                            gld_frame = self._benchmark_frame("live", "GLD.US")
+                            if gld_frame is not None and len(gld_frame) >= 22:
+                                try:
+                                    c_now = float(gld_frame["close"].iloc[-1])
+                                    c_prev = float(gld_frame["close"].iloc[-22])
+                                    if c_now > 0 and c_prev > 0:
+                                        gold["change_21d_pct"] = round((c_now / c_prev - 1.0) * 100.0, 2)
+                                except Exception:
+                                    pass
                         self.gold = gold
                         self.store.set("comex_gold:live", gold)
                         gold_retry = time.monotonic() + 300
@@ -3151,7 +3179,20 @@ class Monitor:
             return req.model_copy(update=updates)
         raise ValueError("请至少选择 1 只标的或指定一个已保存组合")
 
-    async def _collect_backtest_inputs(self, requests: list[BacktestRequest], mode: str):
+    async def _collect_backtest_inputs(
+        self,
+        requests: list[BacktestRequest],
+        mode: str,
+        *,
+        progress_cb: Callable[[int, str, str], None] | None = None,
+    ):
+        def _emit(pct: int, stage: str, detail: str) -> None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(int(pct), stage, detail)
+                except Exception:
+                    pass
+
         symbols: list[str] = []
         need_macro = False
         benchmarks: set[str] = {"SPY.US"}
@@ -3169,11 +3210,14 @@ class Monitor:
 
         frames_by_symbol: dict[str, object] = {}
         missing_reasons: dict[str, str] = {}
-        for sym in symbols:
+        total_syms = max(1, len(symbols))
+        for idx, sym in enumerate(symbols, start=1):
+            _emit(10 + int(35 * (idx - 1) / total_syms), "拉取行情", f"加载标的日线 ({idx}/{total_syms})：{sym}")
             frame = await self.ensure_backtest_frame(sym, mode=mode, reasons_out=missing_reasons)
             if frame is not None:
                 frames_by_symbol[sym] = frame
 
+        _emit(48, "加载基准", "准备基准与宏观数据")
         benchmark_frames: dict[str, object] = {}
         with self.frame_lock:
             for bm_sym, bm_df in self.macro_frames.items():
@@ -3193,14 +3237,27 @@ class Monitor:
                 fred_bundle = self.store.get("macro-fred:live")
         return frames_by_symbol, benchmark_frames, fred_bundle, missing_reasons
 
-    async def run_backtest_job(self, req: BacktestRequest) -> dict:
+    async def run_backtest_job(
+        self,
+        req: BacktestRequest,
+        *,
+        progress_cb: Callable[[int, str, str], None] | None = None,
+    ) -> dict:
+        def _emit(pct: int, stage: str, detail: str) -> None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(int(pct), stage, detail)
+                except Exception:
+                    pass
+
         mode = self.settings.mode
         resolved = self._resolve_backtest_request(req, mode)
         frames_by_symbol, benchmark_frames, fred_bundle, missing_reasons = await self._collect_backtest_inputs(
-            [resolved], mode
+            [resolved], mode, progress_cb=progress_cb
         )
         names = self._names_lookup(mode)
         lot_sizes = self._lot_sizes_lookup()
+        _emit(62, "执行回测", f"模拟 {len(frames_by_symbol)} 只标的策略信号与资金曲线")
         result = await asyncio.to_thread(
             run_backtest,
             resolved,
@@ -3215,15 +3272,29 @@ class Monitor:
             if not result.get("available"):
                 details = "；".join(f"{sym}：{msg}" for sym, msg in missing_reasons.items())
                 result["reason"] = details
+        _emit(100, "已完成", "策略回测完成")
         return result
 
-    async def compare_backtest_jobs(self, req: BacktestCompareRequest) -> dict:
+    async def compare_backtest_jobs(
+        self,
+        req: BacktestCompareRequest,
+        *,
+        progress_cb: Callable[[int, str, str], None] | None = None,
+    ) -> dict:
+        def _emit(pct: int, stage: str, detail: str) -> None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(int(pct), stage, detail)
+                except Exception:
+                    pass
+
         mode = self.settings.mode
         resolved_runs = [self._resolve_backtest_request(r, mode) for r in req.runs]
         frames_by_symbol, benchmark_frames, fred_bundle, missing_reasons = await self._collect_backtest_inputs(
-            resolved_runs, mode
+            resolved_runs, mode, progress_cb=progress_cb
         )
         names = self._names_lookup(mode)
+        _emit(64, "多方案 PK", f"并行对比 {len(resolved_runs)} 套方案")
         result = await asyncio.to_thread(
             compare_backtests,
             resolved_runs,
@@ -3236,6 +3307,7 @@ class Monitor:
             result["missing_reasons"] = missing_reasons
             if not result.get("available"):
                 result["reason"] = "；".join(f"{sym}：{msg}" for sym, msg in missing_reasons.items())
+        _emit(100, "已完成", "多方案 PK 完成")
         return result
 
     @staticmethod
@@ -3250,13 +3322,26 @@ class Monitor:
         except Exception:
             return (len(frame), "", "", 0.0)
 
-    async def run_horizon_matrix_job(self, req: HorizonMatrixRequest) -> dict:
+    async def run_horizon_matrix_job(
+        self,
+        req: HorizonMatrixRequest,
+        *,
+        progress_cb: Callable[[int, str, str], None] | None = None,
+    ) -> dict:
         """运行多起点、多时间尺度回测矩阵，并在本机复用日线、因果指标与矩阵结果缓存。"""
+        def _emit(pct: int, stage: str, detail: str) -> None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(int(pct), stage, detail)
+                except Exception:
+                    pass
+
         mode = self.settings.mode
         resolved = req
 
         # 支持 bt-2.0.0 自由 Python 策略脚本直跑多起点矩阵
         if resolved.script_file or (resolved.script_code and resolved.script_code.strip()):
+            _emit(8, "解析脚本", "校验脚本与多起点标的池")
             s_root = self.strategies_directory()
             code, _, _ = resolve_script_source(
                 self.store.directory,
@@ -3270,7 +3355,9 @@ class Monitor:
             if not symbols_py:
                 raise ValueError("请指定标的池或在脚本中声明 UNIVERSE = [...]")
             frames_by_symbol_py: dict[str, object] = {}
-            for sym in symbols_py:
+            total_py = max(1, len(symbols_py))
+            for idx, sym in enumerate(symbols_py, start=1):
+                _emit(12 + int(28 * (idx - 1) / total_py), "拉取行情", f"加载日线 ({idx}/{total_py})：{sym}")
                 fr = await self.ensure_backtest_frame(sym, mode=mode)
                 if fr is not None:
                     frames_by_symbol_py[sym] = fr
@@ -3284,7 +3371,8 @@ class Monitor:
                 if spy_df is not None:
                     bm_py["SPY.US"] = spy_df
             fred_py = demo_fred_bundle(utcnow()) if mode == "demo" else self.store.get("macro-fred:live")
-            return await asyncio.to_thread(
+            _emit(50, "多起点模拟", f"沙箱逐月独立模拟（{len(symbols_py)} 只标的）")
+            res_py = await asyncio.to_thread(
                 run_python_horizon_matrix,
                 base_dir=self.store.directory,
                 script_file=resolved.script_file,
@@ -3310,6 +3398,8 @@ class Monitor:
                 lot_sizes=self._lot_sizes_lookup(),
                 strategies_root=s_root,
             )
+            _emit(100, "已完成", "脚本多起点矩阵完成")
+            return res_py
         if not req.symbols and req.portfolio_id:
             found = next((p for p in self.strategy_portfolios(mode) if p["id"] == req.portfolio_id), None)
             if not found:
@@ -3343,7 +3433,9 @@ class Monitor:
 
         frames_by_symbol: dict[str, object] = {}
         missing_reasons: dict[str, str] = {}
-        for sym in symbols:
+        total_syms = max(1, len(symbols))
+        for idx, sym in enumerate(symbols, start=1):
+            _emit(10 + int(25 * (idx - 1) / total_syms), "拉取行情", f"加载日线 ({idx}/{total_syms})：{sym}")
             frame = await self.ensure_backtest_frame(sym, mode=mode, reasons_out=missing_reasons)
             if frame is not None:
                 frames_by_symbol[sym] = frame
@@ -3397,7 +3489,9 @@ class Monitor:
         # 复用单标的因果预计算（切换 3/6/12/24/36/60/120 月与滚动/不重叠不重算波浪与学术因子）
         prepared_override: dict[str, object] = {}
         spy_frame = benchmark_frames.get("SPY.US")
-        for sym, frame in frames_by_symbol.items():
+        total_prep = max(1, len(frames_by_symbol))
+        for idx, (sym, frame) in enumerate(frames_by_symbol.items(), start=1):
+            _emit(38 + int(28 * (idx - 1) / total_prep), "计算特征", f"预计算指标 ({idx}/{total_prep})：{sym}")
             p_key = (
                 mode,
                 sym,
@@ -3428,6 +3522,7 @@ class Monitor:
                 prepared_override[sym] = prep
 
         names = self._names_lookup(mode)
+        _emit(72, "多起点模拟", f"逐月滚动模拟（{len(prepared_override)} 只标的）")
         result = await asyncio.to_thread(
             run_horizon_matrix,
             resolved,
@@ -3448,16 +3543,30 @@ class Monitor:
                 if len(self.horizon_result_cache) >= 32:
                     self.horizon_result_cache.pop(next(iter(self.horizon_result_cache)))
                 self.horizon_result_cache[cache_key] = result
+        _emit(100, "已完成", "多起点矩阵计算完成")
         return result
 
     # ------------------------------------------------------------------
     # bt-1.2.0 / bt-2.0.0：因子体检、自由 Python 脚本管理/执行/因果体检与实验账本
     # ------------------------------------------------------------------
-    async def run_factor_audit_job(self, req: FactorAuditRequest) -> dict:
+    async def run_factor_audit_job(
+        self,
+        req: FactorAuditRequest,
+        *,
+        progress_cb: Callable[[int, str, str], None] | None = None,
+    ) -> dict:
         """运行扩展因子体检（RankIC/ICIR/衰减/五分位/换手/分板块集中度归因），零账户隐私接触。"""
+        def _emit(pct: int, stage: str, detail: str) -> None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(int(pct), stage, detail)
+                except Exception:
+                    pass
+
         mode = self.settings.mode
         bars_by_symbol: dict[str, list[dict]] = {}
         target_syms = [normalize_symbol(s) for s in req.symbols if normalize_symbol(s)]
+        _emit(12, "读取日线", "批量读取本地前复权日线缓存")
 
         if target_syms:
             us_targets = [sym for sym in list(dict.fromkeys(target_syms))[:150] if sym.endswith(".US")]
@@ -3511,13 +3620,16 @@ class Monitor:
                 "available": False,
                 "reason": f"本地满 280 根前复权美股日线的标的仅 {len(bars_by_symbol)} 只（至少需要 5 只才能做横截面因子体检）",
             }
-        return await asyncio.to_thread(
+        _emit(42, "横截面评估", f"计算 {len(bars_by_symbol)} 只美股的 16 项因子 IC、衰减与分板块集中度")
+        res = await asyncio.to_thread(
             evaluate_factor_panel,
             bars_by_symbol,
             spy_bars=spy_bars,
             step=req.step,
             min_bars=req.min_bars,
         )
+        _emit(100, "已完成", "因子体检完成")
+        return res
 
     def default_strategies_dir(self):
         return default_strategies_directory(self.store.directory)
@@ -3742,7 +3854,7 @@ class Monitor:
         _emit(100, "已完成", "脚本回测完成")
         return result
 
-    def _serialize_script_job(self, job: dict, *, include_result: bool = False) -> dict:
+    def _serialize_compute_job(self, job: dict, *, include_result: bool = False) -> dict:
         started_mono = float(job.get("_started_mono") or time.monotonic())
         finished_mono = job.get("_finished_mono")
         elapsed = (
@@ -3752,7 +3864,9 @@ class Monitor:
         )
         payload = {
             "job_id": job["job_id"],
-            "script_file": job["script_file"],
+            "kind": job.get("kind") or "python_script",
+            "title": job.get("title") or job.get("script_file") or "后台计算",
+            "script_file": job.get("script_file") or "",
             "status": job["status"],
             "progress": int(job["progress"]),
             "stage": job["stage"],
@@ -3766,31 +3880,29 @@ class Monitor:
             payload["result"] = job["result"]
         return payload
 
-    def start_python_strategy_task(self, req: PythonStrategyRunRequest) -> dict:
-        """在后端独立事件循环中异步启动 Python 策略脚本，前端切换页面或刷新均不会中断。"""
-        s_root = self.strategies_directory()
-        code, script_label, _ = resolve_script_source(
-            self.store.directory,
-            script_file=req.script_file,
-            script_code=req.script_code,
-            strategies_root=s_root,
-        )
-        ast_info = validate_python_script_ast(code)
-        raw_syms = [normalize_symbol(s) for s in (req.symbols or ast_info["declared_universe"])]
-        symbols = list(dict.fromkeys(s for s in raw_syms if s))[:30]
-        if not symbols:
-            raise ValueError("请在脚本中声明 UNIVERSE = [...]（例如 UNIVERSE = ['NVDA.US', 'MSFT.US']）")
-
+    def _spawn_compute_job(
+        self,
+        *,
+        kind: str,
+        title: str,
+        initial_detail: str,
+        coro_factory: Callable[[Callable[[int, str, str], None]], object],
+        script_file: str = "",
+        is_success: Callable[[dict], bool] | None = None,
+    ) -> dict:
+        """在后端独立事件循环中异步启动任意重计算任务，切页或刷新不中断。"""
         job_id = uuid4().hex[:12]
         now_iso = utcnow().isoformat()
         now_mono = time.monotonic()
         job_entry: dict = {
             "job_id": job_id,
-            "script_file": script_label,
+            "kind": kind,
+            "title": title,
+            "script_file": script_file,
             "status": "running",
             "progress": 5,
             "stage": "已启动",
-            "detail": f"准备运行「{script_label}」（{len(symbols)} 只标的）",
+            "detail": initial_detail,
             "started_at": now_iso,
             "updated_at": now_iso,
             "_started_mono": now_mono,
@@ -3800,13 +3912,13 @@ class Monitor:
         }
         with self.frame_lock:
             self.script_jobs[job_id] = job_entry
-            if len(self.script_jobs) > 20:
+            if len(self.script_jobs) > 25:
                 finished_ids = [
                     jid
                     for jid, j in self.script_jobs.items()
                     if jid != job_id and j.get("status") != "running"
                 ]
-                for old_id in finished_ids[: max(0, len(self.script_jobs) - 20)]:
+                for old_id in finished_ids[: max(0, len(self.script_jobs) - 25)]:
                     self.script_jobs.pop(old_id, None)
 
         def _on_progress(pct: int, stage: str, detail: str) -> None:
@@ -3819,22 +3931,22 @@ class Monitor:
                 cur["detail"] = detail
                 cur["updated_at"] = utcnow().isoformat()
 
+        check_ok = is_success or (lambda res: bool(res.get("available")))
+
         async def _runner() -> None:
             try:
-                res = await self.run_python_strategy_job(req, progress_cb=_on_progress)
+                res = await coro_factory(_on_progress)
+                ok = check_ok(res) if isinstance(res, dict) else False
                 with self.frame_lock:
                     cur = self.script_jobs.get(job_id)
                     if cur is not None:
                         cur["result"] = res
                         cur["progress"] = 100
-                        cur["stage"] = "已完成" if res.get("available") else "运行未完成"
-                        cur["detail"] = (
-                            f"已完成「{script_label}」回测"
-                            if res.get("available")
-                            else str(res.get("reason") or "Python 策略运行未完成")
-                        )
-                        cur["status"] = "done" if res.get("available") else "error"
-                        cur["error"] = "" if res.get("available") else str(res.get("reason") or "Python 策略运行未完成")
+                        cur["stage"] = "已完成" if ok else "运行未完成"
+                        reason = str(res.get("reason") or "任务未能生成结果") if isinstance(res, dict) else "任务失败"
+                        cur["detail"] = f"已完成「{title}」" if ok else reason
+                        cur["status"] = "done" if ok else "error"
+                        cur["error"] = "" if ok else reason
                         cur["_finished_mono"] = time.monotonic()
                         cur["updated_at"] = utcnow().isoformat()
             except asyncio.CancelledError:
@@ -3843,7 +3955,8 @@ class Monitor:
                     if cur is not None:
                         cur["status"] = "error"
                         cur["stage"] = "已取消"
-                        cur["error"] = "服务关闭，任务已取消"
+                        cur["detail"] = "任务已取消"
+                        cur["error"] = "任务已取消"
                         cur["_finished_mono"] = time.monotonic()
                         cur["updated_at"] = utcnow().isoformat()
                 raise
@@ -3860,25 +3973,159 @@ class Monitor:
             finally:
                 self.script_job_tasks.pop(job_id, None)
 
-        task = asyncio.create_task(_runner(), name=f"signaldesk-script-{job_id}")
+        task = asyncio.create_task(_runner(), name=f"signaldesk-{kind}-{job_id}")
         self.script_job_tasks[job_id] = task
-        return self._serialize_script_job(job_entry, include_result=False)
+        return self._serialize_compute_job(job_entry, include_result=False)
 
-    def get_python_strategy_job(self, job_id: str) -> dict | None:
+    def start_compute_job(self, req: ComputeJobStartRequest) -> dict:
+        """统一异步任务入口：支持策略回测、多方案 PK、脚本回测、因果体检、多起点与因子体检。"""
+        from pydantic import ValidationError
+
+        kind = req.kind
+        payload = req.payload or {}
+        try:
+            if kind == "strategy_backtest":
+                typed = BacktestRequest.model_validate(payload)
+                title = req.title.strip() or typed.name.strip() or typed.strategy_id
+                return self._spawn_compute_job(
+                    kind=kind,
+                    title=title,
+                    initial_detail=f"准备回测「{title}」",
+                    coro_factory=lambda cb: self.run_backtest_job(typed, progress_cb=cb),
+                )
+            if kind == "strategy_compare":
+                typed = BacktestCompareRequest.model_validate(payload)
+                title = req.title.strip() or f"多方案 PK（{len(typed.runs)} 套）"
+                return self._spawn_compute_job(
+                    kind=kind,
+                    title=title,
+                    initial_detail=f"准备并行对比 {len(typed.runs)} 套方案",
+                    coro_factory=lambda cb: self.compare_backtest_jobs(typed, progress_cb=cb),
+                )
+            if kind == "python_script":
+                typed = PythonStrategyRunRequest.model_validate(payload)
+                return self.start_python_strategy_task(typed, title_override=req.title.strip())
+            if kind == "causality_check":
+                typed = PythonCausalityCheckRequest.model_validate(payload)
+                s_root = self.strategies_directory()
+                code, script_label, _ = resolve_script_source(
+                    self.store.directory,
+                    script_file=typed.script_file,
+                    script_code=typed.script_code,
+                    strategies_root=s_root,
+                )
+                ast_info = validate_python_script_ast(code)
+                raw_syms = [normalize_symbol(s) for s in (typed.symbols or ast_info["declared_universe"])]
+                if not [s for s in raw_syms if s]:
+                    raise ValueError("请在脚本中声明 UNIVERSE = [...]")
+                title = req.title.strip() or f"因果体检 · {script_label}"
+                return self._spawn_compute_job(
+                    kind=kind,
+                    title=title,
+                    script_file=script_label,
+                    initial_detail=f"准备校验「{script_label}」是否存在未来函数",
+                    coro_factory=lambda cb: self.check_python_causality_job(typed, progress_cb=cb),
+                    is_success=lambda res: bool(res.get("checked")),
+                )
+            if kind == "horizon_matrix":
+                typed = HorizonMatrixRequest.model_validate(payload)
+                is_py = bool(typed.script_file or (typed.script_code and typed.script_code.strip()))
+                title = req.title.strip() or (
+                    f"脚本多起点 · {typed.script_file or '当前脚本'}"
+                    if is_py
+                    else f"多起点回测 · {typed.horizon_months or '全样本'}月"
+                )
+                return self._spawn_compute_job(
+                    kind=kind,
+                    title=title,
+                    script_file=typed.script_file or "",
+                    initial_detail="准备多起点独立窗口模拟",
+                    coro_factory=lambda cb: self.run_horizon_matrix_job(typed, progress_cb=cb),
+                )
+            if kind == "factor_audit":
+                typed = FactorAuditRequest.model_validate(payload)
+                title = req.title.strip() or f"因子体检（每 {typed.step} 日采样）"
+                return self._spawn_compute_job(
+                    kind=kind,
+                    title=title,
+                    initial_detail="准备读取本地美股日线并评估 16 项因子",
+                    coro_factory=lambda cb: self.run_factor_audit_job(typed, progress_cb=cb),
+                )
+        except ValidationError as exc:
+            raise ValueError(f"任务参数校验失败：{exc.errors()[0].get('msg', str(exc))}") from None
+        raise ValueError(f"不支持的异步任务类型：{kind}")
+
+    def start_python_strategy_task(
+        self,
+        req: PythonStrategyRunRequest,
+        *,
+        title_override: str = "",
+    ) -> dict:
+        """在后端独立事件循环中异步启动 Python 策略脚本，前端切换页面或刷新均不会中断。"""
+        s_root = self.strategies_directory()
+        code, script_label, _ = resolve_script_source(
+            self.store.directory,
+            script_file=req.script_file,
+            script_code=req.script_code,
+            strategies_root=s_root,
+        )
+        ast_info = validate_python_script_ast(code)
+        raw_syms = [normalize_symbol(s) for s in (req.symbols or ast_info["declared_universe"])]
+        symbols = list(dict.fromkeys(s for s in raw_syms if s))[:30]
+        if not symbols:
+            raise ValueError("请在脚本中声明 UNIVERSE = [...]（例如 UNIVERSE = ['NVDA.US', 'MSFT.US']）")
+
+        return self._spawn_compute_job(
+            kind="python_script",
+            title=title_override or script_label,
+            script_file=script_label,
+            initial_detail=f"准备运行「{script_label}」（{len(symbols)} 只标的）",
+            coro_factory=lambda cb: self.run_python_strategy_job(req, progress_cb=cb),
+        )
+
+    def get_compute_job(self, job_id: str) -> dict | None:
         with self.frame_lock:
             job = self.script_jobs.get(job_id)
             if job is None:
                 return None
-            return self._serialize_script_job(job, include_result=True)
+            return self._serialize_compute_job(job, include_result=True)
 
-    def list_python_strategy_jobs(self) -> list[dict]:
+    def list_compute_jobs(self, *, kind: str | None = None) -> list[dict]:
         with self.frame_lock:
             jobs = list(self.script_jobs.values())
+            if kind:
+                jobs = [j for j in jobs if j.get("kind") == kind]
             jobs.sort(key=lambda j: float(j.get("_started_mono") or 0.0), reverse=True)
-            return [self._serialize_script_job(j, include_result=False) for j in jobs[:10]]
+            return [self._serialize_compute_job(j, include_result=False) for j in jobs[:20]]
 
-    async def check_python_causality_job(self, req: PythonCausalityCheckRequest) -> dict:
+    def delete_compute_job(self, job_id: str) -> bool:
+        task = self.script_job_tasks.pop(job_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+        with self.frame_lock:
+            return self.script_jobs.pop(job_id, None) is not None
+
+    def get_python_strategy_job(self, job_id: str) -> dict | None:
+        return self.get_compute_job(job_id)
+
+    def list_python_strategy_jobs(self) -> list[dict]:
+        return self.list_compute_jobs(kind="python_script")
+
+    async def check_python_causality_job(
+        self,
+        req: PythonCausalityCheckRequest,
+        *,
+        progress_cb: Callable[[int, str, str], None] | None = None,
+    ) -> dict:
+        def _emit(pct: int, stage: str, detail: str) -> None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(int(pct), stage, detail)
+                except Exception:
+                    pass
+
         mode = self.settings.mode
+        _emit(8, "解析脚本", "校验脚本语法与标的池")
         code, script_label, code_hash = resolve_script_source(
             self.store.directory,
             script_file=req.script_file,
@@ -3892,7 +4139,9 @@ class Monitor:
             raise ValueError("请指定标的列表或在脚本中声明 UNIVERSE = [...]")
 
         frames_by_symbol: dict[str, object] = {}
-        for sym in symbols:
+        total_syms = max(1, len(symbols))
+        for idx, sym in enumerate(symbols, start=1):
+            _emit(12 + int(24 * (idx - 1) / total_syms), "拉取行情", f"加载日线 ({idx}/{total_syms})：{sym}")
             fr = await self.ensure_backtest_frame(sym, mode=mode)
             if fr is not None:
                 frames_by_symbol[sym] = fr
@@ -3912,7 +4161,8 @@ class Monitor:
 
             spy_f = benchmark_frames.get("SPY.US")
             prep_map = {}
-            for sym in symbols:
+            for idx, sym in enumerate(symbols, start=1):
+                _emit(38 + int(28 * (idx - 1) / total_syms), "计算特征", f"准备因果指标 ({idx}/{total_syms})：{sym}")
                 f = frames_by_symbol.get(sym)
                 if f is None:
                     f = benchmark_frames.get(sym)
@@ -3936,7 +4186,9 @@ class Monitor:
                 }
                 for _, row in m_df.iterrows()
             }
+            _emit(72, "因果体检", "对比全量与截断/扰动未来 K 线输出")
             res = run_causality_check(code, all_dates, active, prep_map, macro_map)
+            _emit(100, "已完成", "未来函数体检完成")
             return {**res, "script_file": script_label, "script_hash": code_hash, "symbols": active}
 
         return await asyncio.to_thread(_do_check)
