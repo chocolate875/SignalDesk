@@ -1,5 +1,11 @@
 # 版本验收记录
 
+## 2026-12-17 `v1.7.1` 发布准备：README 界面预览截图与统一版本号
+
+- **README 界面预览与截图入库（[README.md](../README.md)、[docs/screenshots/](screenshots/)）**：将本地 `output/screenshot/{1,2,3}.png` 复制为语义文件名 `dashboard.png`（看盘与指标 QQQ 三栏研判）、`backtest.png`（策略与回测内置组合回测）、`script-lab.png`（脚本回测分批建仓脚本）存入 `docs/screenshots/` 并在 README 新增「界面预览」章节逐图配文；三张截图已逐一人工核查，仅含行情/指标与策略回测结果，不含持仓数量、成本价、资产金额或账户标识，符合零隐私泄露红线（`output/` 仍被 Git 忽略，不入仓库）。
+- **统一版本号 `1.0.0` → `1.7.1` 并同步文档口径（[pyproject.toml](../pyproject.toml)、[signaldesk/__init__.py](../signaldesk/__init__.py)、[frontend/package.json](../frontend/package.json)、[frontend/package-lock.json](../frontend/package-lock.json)、[uv.lock](../uv.lock)、[docs/signals.md](signals.md)、[TODO.md](../TODO.md)）**：阶段 1–7（`v1.1.0`–`v1.7.0`）已全部完成开发，阶段 7.6 全量持久化仿真缓存补丁按版本号规范为 `v1.7.1`；本次正式发布将 `develop`（含阶段 1–7 与 7.6）经 PR 以合并提交合入 `main` 并在验收通过的 `main` 提交上打 `v1.7.1` 标签。
+- **发布门禁全量复验**：`ruff check signaldesk tests` 0 告警、CSS 最小字号审计 **`598` 处全达标（`min=12.0px, bad=0`）**、前端 `tsc -b && vite build` 零错误构建、全量 `pytest -q` **205 passed**（1 个既有 StarletteDeprecationWarning）、`signaldesk.__version__ == "1.7.1"` 冒烟通过、README 三张截图相对路径存在性校验通过。
+
 ## 2026-12-16 阶段 6（`v1.6.0` / `agent-api-1.0.0`）与阶段 7（`v1.7.0`）：本机 Agent 脱敏接口、脚本「根据脚本」与长桥官方费率、逐日分批账本及开发手册
 
 - **阶段 6：移除旧内置 AI 复核、落地本机 Agent 脱敏接口与回测零长桥补数（[app.py](../signaldesk/app.py)、[service.py](../signaldesk/service.py)、[models.py](../signaldesk/models.py)、[history_sources.py](../signaldesk/history_sources.py)、[Settings.tsx](../frontend/src/Settings.tsx)、[StockInspector.tsx](../frontend/src/StockInspector.tsx)）**：

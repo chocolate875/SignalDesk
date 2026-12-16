@@ -1,8 +1,8 @@
 # SignalDesk
 
-首个正式大版本为 **v1.0.0**，包含美股、港股和沪深 A 股看板、本地缓存及局域网只读访问。
+当前正式发布版本为 **v1.7.1**（2026-12-17），在首个正式大版本 `v1.0.0` 基础上合并交付阶段 1–7 与阶段 7.6 补丁，包含美股、港股和沪深 A 股看板、本地缓存、局域网只读访问、策略与回测工作台及本机 Agent 脱敏接口。
 
-[版本号规范与路线图](TODO.md#版本号规范)按整数阶段排列。阶段 1–7（`v1.1.0` 至 `v1.7.0`）已完成开发，阶段 8（`v1.8.0`）规划选股工作台。正式发布以 `main` 上的 Git 标签为准。
+[版本号规范与路线图](TODO.md#版本号规范)按整数阶段排列。阶段 8（`v1.8.0`）规划选股工作台。正式发布以 `main` 上的 Git 标签为准。
 
 > [!IMPORTANT]
 > SignalDesk 是一个完全使用 AI Agent 开发的个人项目。**本项目仅供学习与研究，不提供任何投资意见。** 界面中的评级、参考价位和风险预算均为模型输出。
@@ -10,6 +10,19 @@
 本地优先（Local-First）的美股、港股与沪深 A 股长期持仓与自选股桌面复核与量化回测工作台。默认采用克制清晰的「企业简洁风」16:9 三栏布局（支持深浅色与红绿涨跌切换），集成宏观流动性与美国国债曲线、个股估值 / ETF 专属特征、前复权日线与实时试算、严格因果学术因子（`fusion-2.0.0`）、动态风险预算、开放式本地 Python 策略沙箱回测与**本机脱敏 Agent 接口（`agent-api-1.0.0`）**。
 
 默认启动完全合成的演示行情与示例持仓，开箱即用。系统**严格只读**，不含任何自动下单、撤单、做空或期权交易执行接口。评分、点位与风险预算用于描述价格结构与历史波动特征。
+
+---
+
+## 界面预览
+
+![看盘与指标：QQQ 三栏研判](docs/screenshots/dashboard.png)
+*看盘与指标：自选列表、K 线与筹码/波浪通道、右栏买卖评级与点位预测（实盘行情；截图不含持仓数量、成本价或资产金额）。*
+
+![策略与回测：内置策略组合回测](docs/screenshots/backtest.png)
+*策略与回测：10 套内置策略、多起点矩阵与多方案 PK，以及累计收益与最大回撤对照。*
+
+![脚本回测：Python 自定义分批建仓脚本](docs/screenshots/script-lab.png)
+*脚本回测：本地 `.py` 策略三层隔离沙箱运行、零未来函数体检与逐日分批成交反馈。*
 
 ---
 
@@ -66,6 +79,7 @@ SignalDesk/
 ├── scripts/
 │   └── setup.ps1            # 一键初始化 uv 锁定环境并构建前端静态资源
 ├── docs/
+│   ├── screenshots/           # README 界面预览截图（看盘 / 策略回测 / 脚本回测）
 │   ├── python-strategy-guide.md # bt-2.0.0 Python 策略开发手册（含 6 套可运行示例，编辑器内可离线查阅）
 │   ├── agent-workbench-api.md # agent-api-1.0.0 本机 Agent 脱敏接口与策略工作台操控指南
 │   ├── signals.md           # 算子、fusion-2.0.0 公式、学术因子、宏观与回测口径字典
@@ -208,5 +222,4 @@ uv run signaldesk-replay --output .runtime\replay-demo.json
   - 学术文献与因果回放实证：[docs/research.md](docs/research.md)
   - Python 策略开发手册：[docs/python-strategy-guide.md](docs/python-strategy-guide.md)
   - 本机 Agent 脱敏接口与策略工作台指南：[docs/agent-workbench-api.md](docs/agent-workbench-api.md)
-  - 测试与实盘验收记录：[docs/verification.md](docs/verification.md)
-  - 迭代归档与路线图：[TODO.md](TODO.md)
+  - 测试与实盘
