@@ -212,6 +212,7 @@ StrategyId = Literal[
     "fusion_score",
     "ma200_trend",
     "rsi_bb_pullback",
+    "cross_section_rotation",
     "buy_and_hold",
     "macd_cross",
     "donchian_20_10",
@@ -219,6 +220,9 @@ StrategyId = Literal[
 RebalanceFreq = Literal["none", "monthly", "quarterly"]
 WeightMode = Literal["equal", "custom", "inv_vol"]
 BenchmarkId = Literal["SPY.US", "QQQ.US", "60_40"]
+FeeModelId = Literal["fixed_bps", "us_tiered", "hk_tiered", "cn_a_share", "auto", "custom"]
+ShareRoundingMode = Literal["fractional", "whole", "lot"]
+SlippageMode = Literal["none", "fixed_bps", "amihud"]
 
 
 HorizonWindowMode = Literal["rolling", "disjoint"]
@@ -314,11 +318,22 @@ class BacktestRequest(StrictModel):
     benchmark: BenchmarkId = "SPY.US"
     start_date: str | None = None
     end_date: str | None = None
-    strategy_params: dict[str, float | int | bool] = Field(default_factory=dict)
+    strategy_params: dict[str, float | int | bool | str] = Field(default_factory=dict)
     overlays: BacktestOverlayOptions = Field(default_factory=BacktestOverlayOptions)
     include_replay_symbol: str | None = None
     compute_marginal_overlays: bool = True
     compute_robustness: bool = False
+    initial_capital: float = Field(default=100_000.0, ge=100.0, le=100_000_000.0)
+    fee_model: FeeModelId = "fixed_bps"
+    share_rounding: ShareRoundingMode = "fractional"
+    slippage_mode: SlippageMode = "none"
+    slippage_bps: float = Field(default=0.0, ge=0.0, le=50.0)
+    use_dtb3_rf: bool = False
+    cash_interest: bool = False
+    custom_commission_bps: float = Field(default=5.0, ge=0.0, le=100.0)
+    custom_min_fee: float = Field(default=0.0, ge=0.0, le=100.0)
+    custom_sell_stamp_bps: float = Field(default=0.0, ge=0.0, le=100.0)
+    custom_per_share_fee: float = Field(default=0.0, ge=0.0, le=5.0)
 
     @model_validator(mode="after")
     def _validate_date_range(self):
@@ -339,7 +354,7 @@ class HorizonMatrixRequest(StrictModel):
     portfolio_id: str | None = None
     symbols: list[str] = Field(default_factory=list, max_length=24)
     strategy_id: StrategyId = "wave_pullback"
-    strategy_params: dict[str, float | int | bool] = Field(default_factory=dict)
+    strategy_params: dict[str, float | int | bool | str] = Field(default_factory=dict)
     overlays: BacktestOverlayOptions = Field(default_factory=BacktestOverlayOptions)
     horizon_months: int = Field(default=12, ge=0, le=120)
     window_mode: HorizonWindowMode = "rolling"
@@ -347,6 +362,15 @@ class HorizonMatrixRequest(StrictModel):
     start_date: str | None = None
     end_date: str | None = None
     min_warmup_bars: int = Field(default=252, ge=60, le=504)
+    script_file: str | None = Field(default=None, max_length=80)
+    script_code: str | None = Field(default=None, max_length=60_000)
+    initial_capital: float = Field(default=100_000.0, ge=100.0, le=100_000_000.0)
+    fee_model: FeeModelId = "fixed_bps"
+    share_rounding: ShareRoundingMode = "fractional"
+    slippage_mode: SlippageMode = "none"
+    slippage_bps: float = Field(default=0.0, ge=0.0, le=50.0)
+    use_dtb3_rf: bool = False
+    cash_interest: bool = False
 
     @model_validator(mode="after")
     def _validate_horizon_request(self):
@@ -359,7 +383,84 @@ class HorizonMatrixRequest(StrictModel):
         return self
 
 
-WorkbenchTabId = Literal["curve", "replay", "horizons", "compare", "report"]
+class FactorAuditRequest(StrictModel):
+    """回测页「因子体检」子视图请求（支持自定义标的池或默认全部本地已缓存美股）。"""
+
+    symbols: list[str] = Field(default_factory=list, max_length=200)
+    step: int = Field(default=5, ge=1, le=20)
+    min_bars: int = Field(default=280, ge=160, le=600)
+
+
+class PythonScriptSaveRequest(StrictModel):
+    """保存本地 Python 策略脚本至 %LOCALAPPDATA%\\SignalDesk\\strategies\\*.py。"""
+
+    filename: str = Field(min_length=1, max_length=68)
+    code: str = Field(min_length=1, max_length=60_000)
+    overwrite: bool = True
+
+
+class PythonStrategyRunRequest(StrictModel):
+    """bt-2.0.0 自由 Python 策略脚本运行请求（支持本地 .py 文件或内联代码，严格子进程沙箱 + 自动因果体检）。"""
+
+    script_file: str | None = Field(default=None, max_length=80)
+    script_code: str | None = Field(default=None, max_length=60_000)
+    name: str = Field(default="", max_length=60)
+    hypothesis: str = Field(default="", max_length=400)
+    actor: str = Field(default="User", min_length=1, max_length=40)
+    symbols: list[str] = Field(default_factory=list, max_length=30)
+    benchmark: BenchmarkId = "SPY.US"
+    start_date: str | None = None
+    end_date: str | None = None
+    initial_capital: float = Field(default=100_000.0, ge=100.0, le=100_000_000.0)
+    fee_model: FeeModelId = "fixed_bps"
+    cost_bps: float = Field(default=10.0, ge=0.0, le=100.0)
+    share_rounding: ShareRoundingMode = "fractional"
+    slippage_mode: SlippageMode = "none"
+    slippage_bps: float = Field(default=0.0, ge=0.0, le=50.0)
+    use_dtb3_rf: bool = False
+    cash_interest: bool = False
+    custom_commission_bps: float = Field(default=5.0, ge=0.0, le=100.0)
+    custom_min_fee: float = Field(default=0.0, ge=0.0, le=100.0)
+    custom_sell_stamp_bps: float = Field(default=0.0, ge=0.0, le=100.0)
+    custom_per_share_fee: float = Field(default=0.0, ge=0.0, le=5.0)
+    check_causality: bool = True
+    save_experiment: bool = True
+    include_replay_symbol: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_python_run(self):
+        self.start_date = _normalize_iso_date(self.start_date)
+        self.end_date = _normalize_iso_date(self.end_date)
+        if self.start_date and self.end_date and self.start_date >= self.end_date:
+            raise ValueError("回测开始日期必须早于结束日期")
+        if not (self.script_file or (self.script_code and self.script_code.strip())):
+            raise ValueError("必须提供 script_file 或 script_code 之一")
+        return self
+
+
+class PythonCausalityCheckRequest(StrictModel):
+    script_file: str | None = Field(default=None, max_length=80)
+    script_code: str | None = Field(default=None, max_length=60_000)
+    symbols: list[str] = Field(default_factory=list, max_length=30)
+    start_date: str | None = None
+    end_date: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_check(self):
+        self.start_date = _normalize_iso_date(self.start_date)
+        self.end_date = _normalize_iso_date(self.end_date)
+        if self.start_date and self.end_date and self.start_date >= self.end_date:
+            raise ValueError("开始日期必须早于结束日期")
+        if not (self.script_file or (self.script_code and self.script_code.strip())):
+            raise ValueError("必须提供 script_file 或 script_code 之一")
+        return self
+
+
+class ExperimentCompareRequest(StrictModel):
+    experiment_ids: list[str] = Field(min_length=2, max_length=4)
+
+
+WorkbenchTabId = Literal["curve", "replay", "horizons", "compare", "factors", "experiments", "report"]
 WorkbenchActionKind = Literal[
     "configure",
     "run_backtest",
@@ -369,6 +470,11 @@ WorkbenchActionKind = Literal[
     "switch_tab",
     "save_portfolio",
     "load_portfolio",
+    "list_scripts",
+    "run_python_script",
+    "check_causality",
+    "run_factor_audit",
+    "compare_experiments",
 ]
 
 
@@ -383,8 +489,9 @@ class BacktestWorkbenchActionRequest(StrictModel):
     portfolio_id: str | None = None
     name: str | None = Field(default=None, max_length=60)
     description: str | None = Field(default=None, max_length=200)
+    hypothesis: str | None = Field(default=None, max_length=400)
     strategy_id: StrategyId | None = None
-    symbols: list[str] | None = Field(default=None, max_length=24)
+    symbols: list[str] | None = Field(default=None, max_length=30)
     items: list[StrategyPortfolioItem] | None = Field(default=None, max_length=20)
     weight_mode: WeightMode | None = None
     rebalance: RebalanceFreq | None = None
@@ -392,7 +499,7 @@ class BacktestWorkbenchActionRequest(StrictModel):
     benchmark: BenchmarkId | None = None
     start_date: str | None = None
     end_date: str | None = None
-    strategy_params: dict[str, float | int | bool] | None = None
+    strategy_params: dict[str, float | int | bool | str] | None = None
     overlays: BacktestOverlayOptions | None = None
     include_replay_symbol: str | None = None
     compute_robustness: bool | None = None
@@ -400,6 +507,19 @@ class BacktestWorkbenchActionRequest(StrictModel):
     horizon_months: int | None = Field(default=None, ge=0, le=120)
     horizon_window_mode: HorizonWindowMode | None = None
     min_warmup_bars: int | None = Field(default=None, ge=60, le=504)
+    # bt-1.2 / bt-2.0 资金、费率、Python 脚本与实验账本扩展字段
+    initial_capital: float | None = Field(default=None, ge=100.0, le=100_000_000.0)
+    fee_model: FeeModelId | None = None
+    share_rounding: ShareRoundingMode | None = None
+    slippage_mode: SlippageMode | None = None
+    slippage_bps: float | None = Field(default=None, ge=0.0, le=50.0)
+    use_dtb3_rf: bool | None = None
+    cash_interest: bool | None = None
+    script_file: str | None = Field(default=None, max_length=80)
+    script_code: str | None = Field(default=None, max_length=60_000)
+    check_causality: bool | None = None
+    save_experiment: bool | None = None
+    experiment_ids: list[str] | None = Field(default=None, max_length=4)
 
     @model_validator(mode="after")
     def _validate_workbench_action(self):

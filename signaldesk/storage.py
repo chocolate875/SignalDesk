@@ -31,6 +31,8 @@ class Store:
                 result TEXT DEFAULT '', UNIQUE(event_id,channel,target));
             CREATE TABLE IF NOT EXISTS analyses(
                 id TEXT PRIMARY KEY, symbol TEXT, created REAL, status TEXT, payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS backtest_experiments(
+                id TEXT PRIMARY KEY, created REAL, universe_key TEXT NOT NULL, payload TEXT NOT NULL);
         """)
         # Interrupted sends have uncertain delivery: never blindly re-send after restart.
         self.db.execute(
@@ -266,6 +268,59 @@ class Store:
                    ORDER BY created DESC LIMIT ?""", (source, source, count)
             ).fetchall()
         return [{**json.loads(r["payload"]), "status": r["status"]} for r in rows]
+
+    def save_experiment(self, record: dict):
+        with self.lock, self.db:
+            self.db.execute(
+                """INSERT INTO backtest_experiments(id, created, universe_key, payload)
+                   VALUES(?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET created=excluded.created,
+                   universe_key=excluded.universe_key, payload=excluded.payload""",
+                (
+                    str(record["id"]),
+                    float(record.get("created_ts", 0.0)),
+                    str(record.get("universe_key", "")),
+                    json.dumps(record, ensure_ascii=False, allow_nan=False),
+                ),
+            )
+
+    def list_experiments(self, limit: int = 80) -> list[dict]:
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT payload FROM backtest_experiments ORDER BY created DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [json.loads(r[0]) for r in rows]
+
+    def get_experiment(self, exp_id: str) -> dict | None:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT payload FROM backtest_experiments WHERE id=?",
+                (exp_id,),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def delete_experiment(self, exp_id: str) -> bool:
+        with self.lock, self.db:
+            cur = self.db.execute("DELETE FROM backtest_experiments WHERE id=?", (exp_id,))
+            return cur.rowcount > 0
+
+    def count_experiments_by_universe(self, universe_key: str) -> int:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT COUNT(*) FROM backtest_experiments WHERE universe_key=?",
+                (universe_key,),
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    def list_bar_symbols(self, source: str, timeframe: str = "day") -> list[str]:
+        resolved = self._bar_source(source)
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT DISTINCT symbol FROM bars WHERE source=? AND timeframe=? ORDER BY symbol",
+                (resolved, timeframe),
+            ).fetchall()
+        return [str(r[0]) for r in rows]
 
     def close(self):
         with self.lock:

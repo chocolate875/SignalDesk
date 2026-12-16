@@ -1004,9 +1004,14 @@ export type StrategyId =
   | "fusion_score"
   | "ma200_trend"
   | "rsi_bb_pullback"
+  | "cross_section_rotation"
   | "buy_and_hold"
   | "macd_cross"
   | "donchian_20_10";
+
+export type FeeModelId = "fixed_bps" | "us_tiered" | "hk_tiered" | "cn_a_share" | "auto" | "custom";
+export type ShareRoundingMode = "fractional" | "whole" | "lot";
+export type SlippageMode = "none" | "fixed_bps" | "amihud";
 
 export type HorizonWindowMode = "rolling" | "disjoint";
 export type HorizonCellStatus =
@@ -1070,7 +1075,7 @@ export type HorizonMatrixRequestPayload = {
   portfolio_id?: string | null;
   symbols: string[];
   strategy_id: StrategyId;
-  strategy_params: Record<string, number | boolean>;
+  strategy_params: Record<string, number | boolean | string>;
   overlays: BacktestOverlayOptions;
   horizon_months: number;
   window_mode: HorizonWindowMode;
@@ -1114,7 +1119,7 @@ export type StrategyMeta = {
   sell_rule: string;
   stop_rule: string;
   best_for: string;
-  default_params: Record<string, number | boolean>;
+  default_params: Record<string, number | boolean | string>;
   robustness_param: string | null;
 };
 
@@ -1139,6 +1144,9 @@ export type BacktestCatalog = {
   version: string;
   strategies: StrategyMeta[];
   overlays: OverlaySpec[];
+  fee_models?: { id: FeeModelId; label: string }[];
+  share_roundings?: { id: ShareRoundingMode; label: string }[];
+  slippage_modes?: { id: SlippageMode; label: string }[];
   disclaimer: string;
 };
 
@@ -1176,11 +1184,65 @@ export type BacktestRequestPayload = {
   benchmark: BenchmarkId;
   start_date?: string | null;
   end_date?: string | null;
-  strategy_params: Record<string, number | boolean>;
+  strategy_params: Record<string, number | boolean | string>;
   overlays: BacktestOverlayOptions;
   include_replay_symbol?: string | null;
   compute_marginal_overlays?: boolean;
   compute_robustness?: boolean;
+  initial_capital?: number;
+  fee_model?: FeeModelId;
+  share_rounding?: ShareRoundingMode;
+  slippage_mode?: SlippageMode;
+  slippage_bps?: number;
+  use_dtb3_rf?: boolean;
+  cash_interest?: boolean;
+};
+
+export type CapitalSummary = {
+  initial_capital: number;
+  final_capital: number;
+  net_profit: number;
+  ending_cash: number;
+  ending_cash_pct: number;
+  commission_total: number;
+  slippage_total: number;
+  total_cost: number;
+  cost_pct_of_initial: number;
+  cash_interest_total: number;
+  fee_model: FeeModelId | string;
+  fee_model_label: string;
+  share_rounding: ShareRoundingMode | string;
+  share_rounding_label: string;
+  slippage_mode: SlippageMode | string;
+  slippage_mode_label: string;
+  use_dtb3_rf: boolean;
+  cash_interest: boolean;
+  leverage_clamped_days: number;
+  unfilled_lot_events: number;
+};
+
+export type WeightHistoryPoint = {
+  date: string;
+  cash_pct: number;
+  weights: Record<string, number>;
+};
+
+export type CausalityCheckResult = {
+  checked: boolean;
+  passed: boolean;
+  cut_date?: string | null;
+  checked_days?: number;
+  max_diff?: number;
+  first_diff?: {
+    date: string;
+    symbol: string;
+    full_weight: number;
+    cut_weight: number;
+    diff: number;
+  } | null;
+  reason?: string;
+  script_file?: string;
+  script_hash?: string;
 };
 
 export type BacktestPeriodMetrics = {
@@ -1266,9 +1328,14 @@ export type BacktestResult = {
   available: boolean;
   reason?: string;
   version: string;
+  mode?: string;
   name: string;
-  strategy_id: StrategyId;
+  strategy_id: StrategyId | "python_script";
   strategy_name: string;
+  script_file?: string | null;
+  script_hash?: string | null;
+  hypothesis?: string | null;
+  causality_check?: CausalityCheckResult | null;
   benchmark: BenchmarkId;
   benchmark_label: string;
   weight_mode: WeightMode;
@@ -1290,7 +1357,7 @@ export type BacktestResult = {
   items: {
     symbol: string;
     name: string;
-    strategy_id: StrategyId;
+    strategy_id: StrategyId | "python_script";
     strategy_name: string;
     weight_pct: number | null;
     available: boolean;
@@ -1399,6 +1466,9 @@ export type BacktestResult = {
       entry_reason: string;
     } | null;
   } | null;
+  weights_history?: WeightHistoryPoint[];
+  plot_series?: Record<string, [string, number][]>;
+  capital_summary?: CapitalSummary | null;
   macro_vintage_note: string;
   disclaimer: string;
 };
@@ -1450,7 +1520,138 @@ export type HistoryGovernanceStatus = {
   available_groups: string[];
 };
 
-export type WorkbenchTabId = "curve" | "replay" | "horizons" | "compare" | "report";
+export type FactorAuditStat = {
+  mean_ic: number | null;
+  icir: number | null;
+  t_stat?: number | null;
+  pos_rate_pct?: number | null;
+  n_dates: number;
+};
+
+export type FactorAuditItem = {
+  label: string;
+  fwd_5: FactorAuditStat;
+  fwd_20: FactorAuditStat;
+  fwd_60: FactorAuditStat;
+  ic_decay?: { horizon_days: number; mean_ic: number | null; icir: number | null }[];
+  quintiles_20d_pct?: (number | null)[];
+  long_short_20d_pct?: number | null;
+  rank_autocorr_20d?: number | null;
+  rank_turnover_20d_pct?: number | null;
+  sector_ic?: {
+    sector_code: string;
+    sector_label: string;
+    symbol_count: number;
+    mean_ic: number;
+    icir: number;
+    n_dates: number;
+  }[];
+  sector_concentration?: {
+    hhi: number | null;
+    dominant_sector: string | null;
+    dominant_share_pct: number | null;
+    dominant_overweight: number | null;
+    concentrated: boolean;
+    top_sectors: {
+      sector_code: string;
+      sector_label: string;
+      share_pct: number;
+      universe_share_pct: number;
+      overweight_ratio: number | null;
+    }[];
+  };
+};
+
+export type FactorAuditResult = {
+  available: boolean;
+  reason?: string;
+  rule_version?: string;
+  market?: string;
+  included_symbols?: string[];
+  included_symbols_count?: number;
+  skipped_leveraged_count?: number;
+  panel_observations?: number;
+  min_cross_section?: number;
+  universe_sectors?: { code: string; label: string; count: number; share_pct: number }[];
+  factor_ic?: Record<string, FactorAuditItem>;
+  top_collinear_pairs?: { pair: string; labels: string; avg_spearman: number; n_dates: number }[];
+  trailing_stop_comparison?: Record<string, Record<string, number | null>>;
+};
+
+export type LocalScriptFile = {
+  filename: string;
+  size_bytes: number;
+  updated_at: number;
+  code_hash: string;
+  summary: string;
+};
+
+export type StarterScript = {
+  id: string;
+  title: string;
+  description: string;
+  code: string;
+};
+
+export type LocalScriptsList = {
+  directory: string;
+  files: LocalScriptFile[];
+  starters: StarterScript[];
+};
+
+export type ExperimentRecord = {
+  id: string;
+  created_ts: number;
+  created_at: string;
+  name: string;
+  actor: string;
+  hypothesis: string;
+  mode: string;
+  strategy_id: string;
+  script_file: string | null;
+  script_hash: string;
+  script_code: string | null;
+  symbols: string[];
+  universe_key: string;
+  trial_count: number;
+  overfit_warning: string;
+  start_date: string | null;
+  end_date: string | null;
+  trading_days: number;
+  capital_config: {
+    initial_capital?: number;
+    fee_model?: string;
+    cost_bps?: number;
+    share_rounding?: string;
+    slippage_mode?: string;
+    use_dtb3_rf?: boolean;
+    cash_interest?: boolean;
+  };
+  causality_check: CausalityCheckResult;
+  metrics: {
+    total_return_pct: number | null;
+    cagr_pct: number | null;
+    max_drawdown_pct: number | null;
+    sharpe: number | null;
+    oos_cagr_pct: number | null;
+    split_label: string | null;
+    split_tone: string | null;
+    trade_count: number | null;
+    win_rate_pct: number | null;
+    avg_exposure_pct: number | null;
+    total_cost: number | null;
+    final_capital: number | null;
+  };
+};
+
+export type WorkbenchTabId =
+  | "curve"
+  | "replay"
+  | "horizons"
+  | "compare"
+  | "factors"
+  | "experiments"
+  | "report";
 
 export type WorkbenchActionKind =
   | "configure"
@@ -1460,7 +1661,12 @@ export type WorkbenchActionKind =
   | "clear_compare"
   | "switch_tab"
   | "save_portfolio"
-  | "load_portfolio";
+  | "load_portfolio"
+  | "list_scripts"
+  | "run_python_script"
+  | "check_causality"
+  | "run_factor_audit"
+  | "compare_experiments";
 
 export type WorkbenchActionRecord = {
   id: string;
@@ -1491,12 +1697,21 @@ export type WorkbenchConfig = {
   portfolio_id: string | null;
   name: string;
   strategy_id: StrategyId;
-  strategy_params: Record<string, number | boolean>;
+  strategy_params: Record<string, number | boolean | string>;
   overlays: BacktestOverlayOptions;
   items: StrategyPortfolioItem[];
   weight_mode: WeightMode;
   rebalance: RebalanceFreq;
   cost_bps: number;
+  initial_capital?: number;
+  fee_model?: FeeModelId;
+  share_rounding?: ShareRoundingMode;
+  slippage_mode?: SlippageMode;
+  slippage_bps?: number;
+  use_dtb3_rf?: boolean;
+  cash_interest?: boolean;
+  script_file?: string | null;
+  script_code?: string | null;
   benchmark: BenchmarkId;
   start_date: string | null;
   end_date: string | null;
@@ -1518,6 +1733,8 @@ export type BacktestWorkbenchState = {
   config: WorkbenchConfig;
   last_backtest: BacktestResult | null;
   last_horizons: HorizonMatrixResult | null;
+  last_factor_audit?: FactorAuditResult | null;
+  last_causality?: CausalityCheckResult | null;
   compare_runs: { label: string; payload: BacktestRequestPayload }[];
   last_compare: BacktestCompareResult | null;
   actions: WorkbenchActionRecord[];

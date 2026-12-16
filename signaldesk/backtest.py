@@ -20,11 +20,18 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from .execution import (
+    FEE_MODEL_LABELS,
+    SHARE_ROUNDING_LABELS,
+    SLIPPAGE_MODE_LABELS,
+    ExecutionConfig,
+    simulate_target_weights,
+)
 from .factors import rolling_academic_panel
 from .forecast import rolling_price_levels
 from .history_sources import detect_unadjusted_split_gaps
 from .instruments import classify_instrument
-from .macro import MACRO_VINTAGE_NOTE, rolling_macro_regime
+from .macro import MACRO_VINTAGE_NOTE, dtb3_daily_rate_map, rolling_macro_regime
 from .markets import US, market_for, normalize_symbol
 from .models import (
     BacktestOverlayOptions,
@@ -35,7 +42,7 @@ from .models import (
 )
 from .wave_trend import rolling_wave_trend_signals
 
-BACKTEST_VERSION = "bt-1.1.0"
+BACKTEST_VERSION = "bt-2.0.0"
 
 BACKTEST_DISCLAIMER = (
     "透明边界说明：受历史前复权日线窗口约束，有效样本通常约 3–4 年，并存在天然幸存者偏差；"
@@ -139,6 +146,24 @@ STRATEGY_CATALOG: list[dict[str, Any]] = [
             "max_hold_days": 20,
         },
         "robustness_param": "rsi_buy",
+    },
+    {
+        "id": "cross_section_rotation",
+        "name": "多股轮动 · 动量/低波精选",
+        "style": "横截面轮动",
+        "category": "featured",
+        "badges": ["12-1动量", "双动量避险", "多股排序"],
+        "buy_rule": "每 N 个交易日收盘按 12-1 动量 / 低波动 / 残差动量对标的池排序，次日开盘等权持有前 Top-N 只。",
+        "sell_rule": "下一轮动周期跌出前 Top-N 或未通过双动量绝对正收益过滤时，次日开盘调出并转持现金。",
+        "stop_rule": "可选双动量绝对动量护栏（Antonacci 2014），弱市自动空仓留现金；可叠加宏观避险与真实费率模型。",
+        "best_for": "3 只以上多标的池（行业 ETF / 核心成长股池）月度或季度轮动",
+        "default_params": {
+            "rank_factor": "mom_12_1",
+            "top_n": 2,
+            "rebalance_days": 21,
+            "dual_momentum": True,
+        },
+        "robustness_param": "rebalance_days",
     },
     {
         "id": "buy_and_hold",
@@ -747,6 +772,29 @@ def run_single_asset_strategy(
                 want_sell, sell_kind = True, "X"
                 sell_reason = f"跌破前 {exit_win} 日低点 {prev_low_exit[t]:.2f}（严格 shift(1)）"
 
+        elif strategy_id == "cross_section_rotation":
+            # 单股场景下退化为经典 Antonacci 双动量 / 因子定时复核（严格 T 日收盘决策）
+            rebal_step = max(5, int(p.get("rebalance_days", 21)))
+            use_dual = bool(p.get("dual_momentum", True))
+            rank_fac = str(p.get("rank_factor", "mom_12_1"))
+            if t >= 252 and (t % rebal_step == 0):
+                mom_12_1 = (closes[t - 21] / closes[t - 252] - 1.0) if closes[t - 252] > 0 else np.nan
+                abs_12m = (closes[t] / closes[t - 252] - 1.0) if closes[t - 252] > 0 else np.nan
+                if rank_fac == "residual_mom" and np.isfinite(ac_res_mom[t]):
+                    sig_ok = float(ac_res_mom[t]) > 0.0
+                elif rank_fac == "low_vol":
+                    sig_ok = (not use_dual) or (np.isfinite(abs_12m) and abs_12m > 0.0)
+                else:
+                    sig_ok = np.isfinite(mom_12_1) and mom_12_1 > 0.0
+                if use_dual and (not np.isfinite(abs_12m) or abs_12m <= 0.0):
+                    sig_ok = False
+                if (not in_pos) and sig_ok:
+                    want_buy = True
+                    buy_reason = f"双动量周期复核通过（12-1动量 {mom_12_1 * 100:+.1f}%）" if np.isfinite(mom_12_1) else "动量因子达标建仓"
+                elif in_pos and (not sig_ok):
+                    want_sell, sell_kind = True, "S"
+                    sell_reason = "双动量周期复核转弱，退回现金避险"
+
         # 5) 学术 + 宏观增强层（默认全关，严格仅使用 T 日已知状态）
         if in_pos and (not want_sell) and ov.atr_trailing_stop:
             if np.isfinite(trailing_stop_line) and c_t <= trailing_stop_line:
@@ -902,6 +950,7 @@ def _compute_period_metrics(
     bench_nav: np.ndarray | None = None,
     *,
     rf_annual: float = 0.0,
+    rf_daily_series: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """对任意净值子区间计算 CAGR、最大回撤、年化波动、Sharpe、Sortino、Calmar、CAPM、VaR/CVaR 与 PSR。"""
     n = len(nav)
@@ -954,10 +1003,17 @@ def _compute_period_metrics(
             cur_uw = 0
 
     rets = np.diff(norm) / np.maximum(norm[:-1], 1e-12)
-    rets = rets[np.isfinite(rets)]
-    t_cnt = len(rets)
-    rf_daily = rf_annual / 252.0
-    ex = rets - rf_daily
+    valid_r = np.isfinite(rets)
+    rets_clean = rets[valid_r]
+    t_cnt = len(rets_clean)
+    if rf_daily_series is not None and len(rf_daily_series) >= n:
+        rf_vec = np.asarray(rf_daily_series[1:n], dtype=float)[valid_r]
+        rf_vec = np.where(np.isfinite(rf_vec), rf_vec, rf_annual / 252.0)
+        ex = rets_clean - rf_vec
+    else:
+        rf_vec = np.full(t_cnt, rf_annual / 252.0, dtype=float)
+        ex = rets_clean - rf_vec
+    rets = rets_clean
 
     mu = float(np.mean(ex)) if t_cnt > 0 else 0.0
     sd = float(np.std(ex, ddof=1)) if t_cnt > 1 else 0.0
@@ -980,8 +1036,9 @@ def _compute_period_metrics(
 
     skew_v = None
     kurt_v = 3.0
-    if t_cnt >= 20 and sd > 1e-12:
-        z_r = (rets - float(np.mean(rets))) / float(np.std(rets, ddof=0))
+    ret_sd = float(np.std(rets, ddof=0)) if t_cnt >= 20 else 0.0
+    if t_cnt >= 20 and ret_sd > 1e-12:
+        z_r = (rets - float(np.mean(rets))) / ret_sd
         skew_v = float(np.mean(z_r**3))
         kurt_v = float(np.mean(z_r**4))
 
@@ -1009,7 +1066,8 @@ def _compute_period_metrics(
             if var_m > 1e-12:
                 cov_pm = float(np.cov(rp, rm, ddof=1)[0, 1])
                 beta = cov_pm / var_m
-                alpha_daily = float(np.mean(rp - rf_daily) - beta * np.mean(rm - rf_daily))
+                rf_m = rf_vec[mask] if len(rf_vec) == len(rets) else (rf_annual / 252.0)
+                alpha_daily = float(np.mean(rp - rf_m) - beta * np.mean(rm - rf_m))
                 alpha_pct = alpha_daily * 252.0 * 100.0
                 corr = float(np.corrcoef(rp, rm)[0, 1]) if float(np.std(rp, ddof=1)) > 1e-12 else 0.0
                 if math.isfinite(corr):
@@ -1474,6 +1532,263 @@ def _in_out_sample_diagnosis(dates: list[str], nav: np.ndarray, bench_nav: np.nd
     }
 
 
+def _build_amihud_adv_maps(
+    dates: list[str],
+    symbols: list[str],
+    prepared_map: dict[str, PreparedSymbolData],
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """按对齐日期构建严格因果的 20 日 Amihud 非流动性与 20 日均成交额数组。"""
+    n = len(dates)
+    d_idx = {d: i for i, d in enumerate(dates)}
+    amihud_map: dict[str, np.ndarray] = {}
+    adv20_map: dict[str, np.ndarray] = {}
+    for s in symbols:
+        prep = prepared_map.get(s)
+        ami_arr = np.full(n, np.nan, dtype=float)
+        adv_arr = np.full(n, np.nan, dtype=float)
+        if prep is not None and not prep.frame.empty:
+            closes = prep.frame["close"].to_numpy(dtype=float)
+            vols = pd.to_numeric(prep.frame["volume"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+            dv = closes * vols
+            rets = np.abs(np.diff(closes, prepend=np.nan) / np.maximum(np.roll(closes, 1), 1e-12))
+            rets[0] = np.nan
+            dv_m = np.where(dv > 0, dv / 1_000_000.0, np.nan)
+            raw_ami = rets / dv_m
+            ami_s = pd.Series(raw_ami).rolling(20, min_periods=10).mean().to_numpy(dtype=float)
+            adv_s = pd.Series(dv).rolling(20, min_periods=10).mean().to_numpy(dtype=float)
+            for j, d_s in enumerate(prep.dates):
+                k = d_idx.get(d_s)
+                if k is not None:
+                    ami_arr[k] = ami_s[j]
+                    adv_arr[k] = adv_s[j]
+        amihud_map[s] = ami_arr
+        adv20_map[s] = adv_arr
+    return amihud_map, adv20_map
+
+
+def _convert_sim_to_port(
+    sim: dict[str, Any],
+    symbols: list[str],
+) -> dict[str, Any]:
+    """将 `simulate_target_weights` 撮合输出转换为 `run_backtest` 标准组合结构。"""
+    if not sim.get("available"):
+        return sim
+    dates: list[str] = sim["dates"]
+    n = len(dates)
+    d_idx = {d: i for i, d in enumerate(dates)}
+    closed_rt = []
+    for rt in sim.get("closed_round_trips") or []:
+        i0 = d_idx.get(str(rt.get("entry_date", "")), 0)
+        i1 = d_idx.get(str(rt.get("exit_date", "")), i0)
+        closed_rt.append(
+            {
+                "symbol": rt["symbol"],
+                "entry_date": rt["entry_date"],
+                "exit_date": rt["exit_date"],
+                "entry_price": rt["entry_price"],
+                "exit_price": rt["exit_price"],
+                "pnl_pct": rt["return_pct"],
+                "hold_days": max(1, i1 - i0),
+                "exit_kind": "S",
+                "entry_reason": "目标权重建仓",
+                "exit_reason": rt.get("exit_reason", "目标权重清仓"),
+            }
+        )
+    # 摊平数组供 _trade_summary 使用（与经典模式同量纲）
+    to_arr = np.zeros(n, dtype=float)
+    cd_arr = np.zeros(n, dtype=float)
+    if n > 0:
+        to_arr[-1] = float(sim.get("turnover", 0.0))
+        cd_arr[-1] = min(0.99, max(0.0, float(sim.get("cost_drag", 0.0))))
+    wh = sim.get("weights_history") or []
+    last_w = (wh[-1].get("weights") if wh else {}) or {}
+    last_cash = float(wh[-1].get("cash_pct", 0.0)) if wh else 0.0
+    final_weights = {s: round(float(last_w.get(s, 0.0)), 1) for s in symbols}
+    return {
+        "available": True,
+        "dates": dates,
+        "nav": sim["nav"],
+        "capital_curve": sim["capital_curve"],
+        "exposure": sim["exposure"],
+        "turnover": to_arr,
+        "cost_drag": cd_arr,
+        "trades": closed_rt,
+        "fill_trades": sim.get("trades") or [],
+        "open_positions": sim.get("open_positions") or [],
+        "weights_pct": final_weights,
+        "cash_reserve_pct": round(last_cash, 1),
+        "weights_history": wh,
+        "capital_summary": sim.get("capital_summary"),
+    }
+
+
+def _run_cross_section_rotation_portfolio(
+    items: list[StrategyPortfolioItem],
+    prepared_map: dict[str, PreparedSymbolData],
+    *,
+    strategy_params: dict[str, Any],
+    overlays: BacktestOverlayOptions,
+    macro_by_date: dict[str, dict[str, Any]] | None,
+    start_date: str | None,
+    end_date: str | None,
+    exec_cfg: ExecutionConfig,
+    rf_daily_map: dict[str, float] | None = None,
+    lot_sizes: dict[str, int] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """严格因果横截面多股轮动：每 rebalance_days 日收盘按因子排序，次日开盘等权持有 Top-N（支持双动量空仓避险）。"""
+    active_items = [it for it in items if it.symbol in prepared_map]
+    if not active_items:
+        return {"available": False, "reason": "可用标的不足，无法执行多股轮动"}, None
+
+    symbols = [it.symbol for it in active_items]
+    all_dates = sorted({d for s in symbols for d in prepared_map[s].dates})
+    if start_date:
+        all_dates = [d for d in all_dates if d >= start_date]
+    if end_date:
+        all_dates = [d for d in all_dates if d <= end_date]
+    if len(all_dates) < 20:
+        return {"available": False, "reason": "所选区间对齐交易日不足 20 天，无法执行多股轮动"}, None
+
+    n = len(all_dates)
+    d_idx = {d: i for i, d in enumerate(all_dates)}
+
+    open_map: dict[str, np.ndarray] = {}
+    close_map: dict[str, np.ndarray] = {}
+    valid_map: dict[str, np.ndarray] = {}
+    score_map: dict[str, np.ndarray] = {}
+    abs12m_map: dict[str, np.ndarray] = {}
+
+    rank_factor = str(strategy_params.get("rank_factor", "mom_12_1"))
+    top_n = max(1, min(len(symbols), int(strategy_params.get("top_n", 2))))
+    rebal_days = max(5, int(strategy_params.get("rebalance_days", 21)))
+    use_dual = bool(strategy_params.get("dual_momentum", True))
+
+    for s in symbols:
+        prep = prepared_map[s]
+        o_arr = np.full(n, np.nan, dtype=float)
+        c_arr = np.full(n, np.nan, dtype=float)
+        v_arr = np.zeros(n, dtype=bool)
+        sc_arr = np.full(n, np.nan, dtype=float)
+        a12_arr = np.full(n, np.nan, dtype=float)
+
+        p_closes = prep.frame["close"].to_numpy(dtype=float)
+        p_opens = prep.frame["open"].to_numpy(dtype=float)
+        p_len = len(p_closes)
+        # 严格单向历史计算每个标的全历史上的排序分数，再按日期映射至评价区间（完整保留前置预热！）
+        mom12_1 = np.full(p_len, np.nan, dtype=float)
+        abs12 = np.full(p_len, np.nan, dtype=float)
+        for j in range(252, p_len):
+            if p_closes[j - 252] > 0:
+                mom12_1[j] = p_closes[j - 21] / p_closes[j - 252] - 1.0
+                abs12[j] = p_closes[j] / p_closes[j - 252] - 1.0
+
+        log_r = np.diff(np.log(np.maximum(p_closes, 1e-12)), prepend=np.nan)
+        vol60 = pd.Series(log_r).rolling(60, min_periods=45).std(ddof=1).to_numpy(dtype=float) * math.sqrt(252.0)
+        res_mom = (
+            prep.academic["residual_mom_z"].to_numpy(dtype=float)
+            if (prep.academic is not None and "residual_mom_z" in prep.academic.columns)
+            else np.full(p_len, np.nan, dtype=float)
+        )
+
+        for j, d_s in enumerate(prep.dates):
+            k = d_idx.get(d_s)
+            if k is None:
+                continue
+            o_arr[k] = p_opens[j]
+            c_arr[k] = p_closes[j]
+            v_arr[k] = True
+            a12_arr[k] = abs12[j]
+            if rank_factor == "low_vol":
+                sc_arr[k] = -vol60[j] if (np.isfinite(vol60[j]) and vol60[j] > 0) else np.nan
+            elif rank_factor == "residual_mom":
+                sc_arr[k] = res_mom[j]
+            else:
+                sc_arr[k] = mom12_1[j]
+
+        open_map[s] = o_arr
+        close_map[s] = c_arr
+        valid_map[s] = v_arr
+        score_map[s] = sc_arr
+        abs12m_map[s] = a12_arr
+
+    rf_arr = np.array([float((rf_daily_map or {}).get(d, 0.0)) for d in all_dates], dtype=float)
+    target_weights_by_day: list[dict[str, float]] = []
+    reasons_by_day: list[dict[str, str]] = []
+    cur_weights: dict[str, float] = {s: 0.0 for s in symbols}
+
+    for t in range(n):
+        d_s = all_dates[t]
+        m_row = (macro_by_date or {}).get(d_s) if overlays.macro_headwind_defense else None
+        macro_mult = 1.0
+        macro_block = False
+        if m_row:
+            if m_row.get("macro_headwind_flag"):
+                macro_block = True
+            rm = m_row.get("macro_exposure_multiplier")
+            if rm is not None and math.isfinite(float(rm)):
+                macro_mult = max(0.0, min(1.0, float(rm)))
+
+        if t % rebal_days == 0:
+            ranked: list[tuple[float, str]] = []
+            for s in symbols:
+                # 跨市场节假日保护：若当日休市，最多回看近 10 日内最近一次有效交易日的严格因果因子分
+                look_k = -1
+                for k_back in range(t, max(-1, t - 10), -1):
+                    if valid_map[s][k_back]:
+                        look_k = k_back
+                        break
+                if look_k < 0:
+                    continue
+                sc = score_map[s][look_k]
+                if not np.isfinite(sc):
+                    continue
+                ranked.append((float(sc), s))
+            ranked.sort(key=lambda x: x[0], reverse=True)
+            chosen: list[str] = []
+            hurdle = float(rf_arr[t] * 252.0) if exec_cfg.use_dtb3_rf else 0.0
+            for sc_v, s in ranked[:top_n]:
+                if use_dual:
+                    look_k = next((k_back for k_back in range(t, max(-1, t - 10), -1) if valid_map[s][k_back]), -1)
+                    a12 = abs12m_map[s][look_k] if look_k >= 0 else np.nan
+                    if not np.isfinite(a12) or a12 <= hurdle:
+                        continue
+                if macro_block:
+                    continue
+                chosen.append(s)
+            slot_w = (1.0 / top_n) * macro_mult if chosen else 0.0
+            next_w = {s: (slot_w if s in chosen else 0.0) for s in symbols}
+            cur_weights = next_w
+            reasons_by_day.append(
+                {
+                    s: (f"横截面轮动入选 Top-{top_n}（{rank_factor}）" if next_w[s] > 0 else "轮动调出/双动量避险转现金")
+                    for s in symbols
+                }
+            )
+            target_weights_by_day.append(dict(cur_weights))
+        else:
+            reasons_by_day.append({})
+            # 非调仓日传 None 让既有股数自然漂移，避免每日虚假微调再平衡
+            target_weights_by_day.append(None)
+
+    amihud_map, adv20_map = _build_amihud_adv_maps(all_dates, symbols, prepared_map)
+    sim = simulate_target_weights(
+        all_dates,
+        symbols,
+        open_map,
+        close_map,
+        valid_map,
+        target_weights_by_day,
+        exec_cfg,
+        reasons_by_day=reasons_by_day,
+        amihud_map=amihud_map,
+        adv20_map=adv20_map,
+        rf_daily_series=rf_arr if (exec_cfg.use_dtb3_rf or exec_cfg.cash_interest) else None,
+        lot_sizes=lot_sizes,
+    )
+    port = _convert_sim_to_port(sim, symbols)
+    return port, None
+
+
 def _run_portfolio_pass(
     items: list[StrategyPortfolioItem],
     default_strategy: StrategyId,
@@ -1488,7 +1803,26 @@ def _run_portfolio_pass(
     start_date: str | None,
     end_date: str | None,
     replay_symbol: str | None = None,
+    exec_cfg: ExecutionConfig | None = None,
+    rf_daily_map: dict[str, float] | None = None,
+    lot_sizes: dict[str, int] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    eff_cfg = exec_cfg or ExecutionConfig(cost_bps=cost_bps)
+    has_per_stock = any(it.strategy_id is not None and it.strategy_id != default_strategy for it in items)
+    if default_strategy == "cross_section_rotation" and not has_per_stock and len(items) >= 2:
+        return _run_cross_section_rotation_portfolio(
+            items,
+            prepared_map,
+            strategy_params=strategy_params,
+            overlays=overlays,
+            macro_by_date=macro_by_date,
+            start_date=start_date,
+            end_date=end_date,
+            exec_cfg=eff_cfg,
+            rf_daily_map=rf_daily_map,
+            lot_sizes=lot_sizes,
+        )
+
     leg_results: dict[str, dict[str, Any]] = {}
     replay_out: dict[str, Any] | None = None
     for it in items:
@@ -1512,6 +1846,108 @@ def _run_portfolio_pass(
         if want_rep and res.get("replay"):
             replay_out = res["replay"]
 
+    use_real_exec = (
+        eff_cfg.fee_model != "fixed_bps"
+        or eff_cfg.share_rounding != "fractional"
+        or eff_cfg.slippage_mode != "none"
+        or eff_cfg.cash_interest
+    )
+    if use_real_exec:
+        active_items = [it for it in items if leg_results.get(it.symbol, {}).get("available")]
+        if not active_items:
+            return {"available": False, "reason": "所选标的均缺少足够历史数据"}, replay_out
+        symbols = [it.symbol for it in active_items]
+        timeline = sorted({d for it in active_items for d in leg_results[it.symbol]["dates"]})
+        n = len(timeline)
+        d_idx = {d: i for i, d in enumerate(timeline)}
+
+        if weight_mode == "custom":
+            raw_w = np.array([max(0.0, float(it.weight)) for it in active_items], dtype=float)
+            s_w = float(raw_w.sum())
+            base_w = raw_w / s_w if s_w > 1.0 else (raw_w if s_w > 0 else np.full(len(active_items), 1.0 / len(active_items)))
+        else:
+            base_w = np.full(len(active_items), 1.0 / len(active_items), dtype=float)
+
+        open_map: dict[str, np.ndarray] = {}
+        close_map: dict[str, np.ndarray] = {}
+        valid_map: dict[str, np.ndarray] = {}
+        pos_map: dict[str, np.ndarray] = {}
+        vol60_map: dict[str, np.ndarray] = {}
+        for j, it in enumerate(active_items):
+            s = it.symbol
+            prep = prepared_map[s]
+            leg = leg_results[s]
+            o_arr = np.full(n, np.nan, dtype=float)
+            c_arr = np.full(n, np.nan, dtype=float)
+            v_arr = np.zeros(n, dtype=bool)
+            p_arr = np.full(n, np.nan, dtype=float)
+            v60_arr = np.full(n, np.nan, dtype=float)
+            p_o = prep.frame["open"].to_numpy(dtype=float)
+            p_c = prep.frame["close"].to_numpy(dtype=float)
+            log_r = np.diff(np.log(np.maximum(p_c, 1e-12)), prepend=np.nan)
+            p_v60 = pd.Series(log_r).rolling(60, min_periods=30).std(ddof=1).to_numpy(dtype=float) * math.sqrt(252.0) * 100.0
+            for idx_p, d_s in enumerate(prep.dates):
+                k = d_idx.get(d_s)
+                if k is not None:
+                    o_arr[k] = p_o[idx_p]
+                    c_arr[k] = p_c[idx_p]
+                    v_arr[k] = True
+                    v60_arr[k] = p_v60[idx_p]
+            leg_pos = leg["positions"]
+            for idx_l, d_s in enumerate(leg["dates"]):
+                k = d_idx.get(d_s)
+                if k is not None:
+                    nxt = idx_l + 1 if idx_l + 1 < len(leg_pos) else idx_l
+                    p_arr[k] = float(leg_pos[nxt])
+            # 跨市场节假日保护：休市日沿用最近有效交易日持仓意图（上市前为 0.0），绝不置零引发虚假清仓
+            last_p = 0.0
+            for k in range(n):
+                if np.isfinite(p_arr[k]):
+                    last_p = float(p_arr[k])
+                else:
+                    p_arr[k] = last_p
+            open_map[s] = o_arr
+            close_map[s] = c_arr
+            valid_map[s] = v_arr
+            pos_map[s] = p_arr
+            vol60_map[s] = v60_arr
+
+        rebal_set = _rebalance_dates(timeline, rebalance)
+        target_weights_by_day: list[dict[str, float] | None] = []
+        prev_pos_sig: tuple[float, ...] | None = None
+        for t in range(n):
+            cur_pos_sig = tuple(round(float(pos_map[s][t]), 6) for s in symbols)
+            need_rebal = (t == 0) or (cur_pos_sig != prev_pos_sig) or (t in rebal_set)
+            prev_pos_sig = cur_pos_sig
+            if not need_rebal:
+                target_weights_by_day.append(None)
+                continue
+            if weight_mode == "inv_vol":
+                vols = np.array([vol60_map[s][t] for s in symbols], dtype=float)
+                inv_v = np.where(np.isfinite(vols) & (vols > 0.5), 1.0 / vols, 0.0)
+                w_vec = (inv_v / float(inv_v.sum())) if float(inv_v.sum()) > 0 else base_w
+            else:
+                w_vec = base_w
+            target_weights_by_day.append(
+                {symbols[j]: float(w_vec[j] * pos_map[symbols[j]][t]) for j in range(len(symbols))}
+            )
+        amihud_map, adv20_map = _build_amihud_adv_maps(timeline, symbols, prepared_map)
+        rf_arr = np.array([float((rf_daily_map or {}).get(d, 0.0)) for d in timeline], dtype=float)
+        sim = simulate_target_weights(
+            timeline,
+            symbols,
+            open_map,
+            close_map,
+            valid_map,
+            target_weights_by_day,
+            eff_cfg,
+            amihud_map=amihud_map,
+            adv20_map=adv20_map,
+            rf_daily_series=rf_arr if (eff_cfg.use_dtb3_rf or eff_cfg.cash_interest) else None,
+            lot_sizes=lot_sizes,
+        )
+        return _convert_sim_to_port(sim, symbols), replay_out
+
     port = _simulate_portfolio_from_legs(
         items,
         leg_results,
@@ -1520,6 +1956,62 @@ def _run_portfolio_pass(
         rebalance=rebalance,
         cost_bps=cost_bps,
     )
+    if port.get("available"):
+        # 经典固定 bps 快速路径同步生成轻量真实资金摘要与每日仓位堆叠，保证前后端结构一致
+        nav_arr: np.ndarray = port["nav"]
+        init_cap = max(100.0, float(eff_cfg.initial_capital))
+        final_cap = float(nav_arr[-1]) * init_cap if len(nav_arr) else init_cap
+        cd_pct = (1.0 - float(np.prod(np.clip(1.0 - port["cost_drag"], 0.0, 1.0)))) * 100.0 if len(port["cost_drag"]) else 0.0
+        est_fee = init_cap * cd_pct / 100.0
+        tl = port["dates"]
+        active_syms = [it.symbol for it in items if leg_results.get(it.symbol, {}).get("available")]
+        m_cnt = len(active_syms)
+        eq_share = (1.0 - port["cash_reserve_pct"] / 100.0) / max(1, m_cnt)
+        pos_lookup = {
+            s: dict(zip(leg_results[s]["dates"], leg_results[s]["positions"]))
+            for s in active_syms
+        }
+        wh: list[dict[str, Any]] = []
+        step_wh = max(1, len(tl) // 260)
+        for idx_t in range(0, len(tl), step_wh):
+            d_s = tl[idx_t]
+            w_row: dict[str, float] = {}
+            tot_w = 0.0
+            for s in active_syms:
+                pv = float(pos_lookup[s].get(d_s, 0.0))
+                w_pct = round(pv * eq_share * 100.0, 2)
+                if w_pct > 0.0:
+                    w_row[s] = w_pct
+                    tot_w += w_pct
+            wh.append({"date": d_s, "cash_pct": round(max(0.0, 100.0 - tot_w), 2), "weights": w_row})
+        if tl and (not wh or wh[-1]["date"] != tl[-1]):
+            d_s = tl[-1]
+            w_row = {s: round(float(pos_lookup[s].get(d_s, 0.0)) * eq_share * 100.0, 2) for s in active_syms}
+            w_row = {k: v for k, v in w_row.items() if v > 0.0}
+            wh.append({"date": d_s, "cash_pct": round(max(0.0, 100.0 - sum(w_row.values())), 2), "weights": w_row})
+        port["weights_history"] = wh
+        port["capital_summary"] = {
+            "initial_capital": round(init_cap, 2),
+            "final_capital": round(final_cap, 2),
+            "net_profit": round(final_cap - init_cap, 2),
+            "ending_cash": round(final_cap * (1.0 - float(port["exposure"][-1])), 2) if len(port["exposure"]) else round(final_cap, 2),
+            "ending_cash_pct": round((1.0 - float(port["exposure"][-1])) * 100.0, 2) if len(port["exposure"]) else 100.0,
+            "commission_total": round(est_fee, 2),
+            "slippage_total": 0.0,
+            "total_cost": round(est_fee, 2),
+            "cost_pct_of_initial": round(cd_pct, 2),
+            "cash_interest_total": 0.0,
+            "fee_model": eff_cfg.fee_model,
+            "fee_model_label": FEE_MODEL_LABELS.get(eff_cfg.fee_model, eff_cfg.fee_model),
+            "share_rounding": eff_cfg.share_rounding,
+            "share_rounding_label": SHARE_ROUNDING_LABELS.get(eff_cfg.share_rounding, eff_cfg.share_rounding),
+            "slippage_mode": eff_cfg.slippage_mode,
+            "slippage_mode_label": SLIPPAGE_MODE_LABELS.get(eff_cfg.slippage_mode, eff_cfg.slippage_mode),
+            "use_dtb3_rf": eff_cfg.use_dtb3_rf,
+            "cash_interest": eff_cfg.cash_interest,
+            "leverage_clamped_days": 0,
+            "unfilled_lot_events": 0,
+        }
     return port, replay_out
 
 
@@ -1530,6 +2022,7 @@ def run_backtest(
     benchmark_frames: dict[str, pd.DataFrame] | None = None,
     fred_bundle: dict | None = None,
     names_by_symbol: dict[str, str] | None = None,
+    lot_sizes: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """策略与组合回测统一主入口，输出首屏 4 项白话成绩单 + 净值曲线 + 单股 K 线复盘 + 二级专业报告。"""
     bm_frames = benchmark_frames or {}
@@ -1557,6 +2050,9 @@ def run_backtest(
             ov.avoid_tug_of_war,
             ov.vol_target_sizing,
         )
+    ) or (
+        any((it.strategy_id or request.strategy_id) == "cross_section_rotation" for it in norm_items)
+        and str(request.strategy_params.get("rank_factor", "mom_12_1")) == "residual_mom"
     )
     spy_frame = bm_frames.get("SPY.US")
     if spy_frame is None:
@@ -1614,6 +2110,27 @@ def run_backtest(
     available_start_date = min(p.dates[0] for p in prepared_map.values() if p.dates)
     available_end_date = max(p.dates[-1] for p in prepared_map.values() if p.dates)
 
+    exec_cfg = ExecutionConfig(
+        initial_capital=request.initial_capital,
+        fee_model=request.fee_model,
+        cost_bps=request.cost_bps,
+        share_rounding=request.share_rounding,
+        slippage_mode=request.slippage_mode,
+        slippage_bps=request.slippage_bps,
+        use_dtb3_rf=request.use_dtb3_rf,
+        cash_interest=request.cash_interest,
+        custom_commission_bps=request.custom_commission_bps,
+        custom_min_fee=request.custom_min_fee,
+        custom_sell_stamp_bps=request.custom_sell_stamp_bps,
+        custom_per_share_fee=request.custom_per_share_fee,
+    )
+    all_union_dates = sorted({d for prep in prepared_map.values() for d in prep.dates})
+    rf_daily_map = (
+        dtb3_daily_rate_map(fred_bundle, all_union_dates)
+        if (request.use_dtb3_rf or request.cash_interest)
+        else {}
+    )
+
     # 1. 主策略组合回测
     port, replay = _run_portfolio_pass(
         norm_items,
@@ -1628,12 +2145,20 @@ def run_backtest(
         start_date=request.start_date,
         end_date=request.end_date,
         replay_symbol=replay_sym,
+        exec_cfg=exec_cfg,
+        rf_daily_map=rf_daily_map,
+        lot_sizes=lot_sizes,
     )
     if not port.get("available"):
         return {"available": False, "reason": port.get("reason", "回测样本不足")}
 
     dates: list[str] = port["dates"]
     strat_nav: np.ndarray = port["nav"]
+    rf_series = (
+        np.array([float(rf_daily_map.get(d, 0.0)) for d in dates], dtype=float)
+        if request.use_dtb3_rf and rf_daily_map
+        else None
+    )
 
     # 2. 同组合买入持有基线对照（关闭一切增强，与主策略完全同标的同权重同起止日）
     bh_items = [StrategyPortfolioItem(symbol=it.symbol, weight=it.weight, strategy_id="buy_and_hold") for it in norm_items]
@@ -1650,15 +2175,18 @@ def run_backtest(
         start_date=dates[0],
         end_date=dates[-1],
         replay_symbol=None,
+        exec_cfg=exec_cfg,
+        rf_daily_map=rf_daily_map,
+        lot_sizes=lot_sizes,
     )
     bh_nav = bh_port["nav"] if (bh_port.get("available") and len(bh_port["nav"]) == len(dates)) else None
 
     # 3. 大盘基准对照（SPY / QQQ / 60-40）
     bench_nav, bench_label = _align_benchmark(request.benchmark, dates, {**frames_by_symbol, **bm_frames})
 
-    metrics = _compute_period_metrics(strat_nav, bench_nav)
-    bh_metrics = _compute_period_metrics(bh_nav, bench_nav) if bh_nav is not None else None
-    bench_metrics = _compute_period_metrics(bench_nav, None) if bench_nav is not None else None
+    metrics = _compute_period_metrics(strat_nav, bench_nav, rf_daily_series=rf_series)
+    bh_metrics = _compute_period_metrics(bh_nav, bench_nav, rf_daily_series=rf_series) if bh_nav is not None else None
+    bench_metrics = _compute_period_metrics(bench_nav, None, rf_daily_series=rf_series) if bench_nav is not None else None
     trade_stats = _trade_summary(port["trades"], len(dates), port["turnover"], port["exposure"], port["cost_drag"])
     split_diag = _in_out_sample_diagnosis(dates, strat_nav, bench_nav)
 
@@ -1939,6 +2467,9 @@ def run_backtest(
         "trades": port["trades"][-120:],
         "open_positions": port["open_positions"],
         "replay": replay,
+        "weights_history": port.get("weights_history") or [],
+        "capital_summary": port.get("capital_summary"),
+        "fill_trades": (port.get("fill_trades") or [])[-160:],
         "macro_vintage_note": MACRO_VINTAGE_NOTE if ov.macro_headwind_defense else "",
         "disclaimer": BACKTEST_DISCLAIMER,
     }
@@ -2193,6 +2724,9 @@ def run_horizon_matrix(
             ov.avoid_tug_of_war,
             ov.vol_target_sizing,
         )
+    ) or (
+        request.strategy_id == "cross_section_rotation"
+        and str((request.strategy_params or {}).get("rank_factor", "mom_12_1")) == "residual_mom"
     )
     need_levels = request.strategy_id == "level_band"
     need_wave = need_levels or (request.strategy_id in {"wave_pullback", "wave_breakout"})

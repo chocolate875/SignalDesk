@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  BarChart3,
   BookmarkPlus,
   Bot,
   Calendar,
@@ -12,6 +13,7 @@ import {
   Copy,
   GitCompareArrows,
   Grid2x2,
+  History,
   Layers,
   ListFilter,
   Loader2,
@@ -26,8 +28,12 @@ import {
   X,
 } from "lucide-react";
 import { BacktestChart } from "./BacktestChart";
+import ExperimentLedgerView from "./ExperimentLedgerView";
+import FactorAuditView from "./FactorAuditView";
 import { HorizonMatrixView } from "./HorizonMatrixView";
+import PythonScriptPanel from "./PythonScriptPanel";
 import { SignalReplayChart } from "./SignalReplayChart";
+import WeightStackChart from "./WeightStackChart";
 import type {
   BacktestCatalog,
   BacktestCompareResult,
@@ -36,9 +42,15 @@ import type {
   BacktestResult,
   BacktestWorkbenchState,
   BenchmarkId,
+  CausalityCheckResult,
+  ExperimentRecord,
+  FactorAuditResult,
+  FeeModelId,
   HorizonMatrixResult,
   HorizonWindowMode,
   RebalanceFreq,
+  ShareRoundingMode,
+  SlippageMode,
   Stock,
   StrategyId,
   StrategyMeta,
@@ -48,6 +60,7 @@ import type {
   WeightMode,
   WorkbenchActionRecord,
   WorkbenchMeta,
+  WorkbenchTabId,
 } from "./types";
 
 type ApiFn = <T = Record<string, unknown>>(
@@ -76,6 +89,11 @@ const WORKBENCH_ACTION_LABELS: Record<string, string> = {
   switch_tab: "切换视图",
   save_portfolio: "保存组合",
   load_portfolio: "加载组合",
+  list_scripts: "脚本列表",
+  run_python_script: "Python 策略",
+  check_causality: "未来函数体检",
+  run_factor_audit: "因子体检",
+  compare_experiments: "实验 PK",
 };
 
 const SPLIT_STATUS_LABELS: Record<string, string> = {
@@ -108,9 +126,11 @@ const STRATEGY_SHORT_NAMES: Record<string, string> = {
   fusion_score: "融合评分",
   ma200_trend: "年线防守",
   rsi_bb_pullback: "RSI低吸",
+  cross_section_rotation: "多股轮动",
   buy_and_hold: "买入持有",
   macd_cross: "MACD交叉",
   donchian_20_10: "唐奇安突破",
+  python_script: "Python脚本",
 };
 
 function shortTicker(sym: string): string {
@@ -138,7 +158,7 @@ function fmtClockTime(iso: string): string {
 
 type DatePresetId = "6m" | "1y" | "2y" | "3y" | "ytd" | "all" | "custom";
 type StrategyFilterId = "all" | "trend" | "levels" | "classic";
-type StageTabId = "curve" | "replay" | "horizons" | "compare" | "report";
+type StageTabId = WorkbenchTabId;
 
 type UniverseCandidate = {
   symbol: string;
@@ -176,6 +196,8 @@ const PARAM_LABELS: Record<
   max_hold_days: { label: "最长持仓交易日", min: 5, max: 60, step: 5, suffix: "天" },
   entry_window: { label: "突破回看窗口", min: 10, max: 60, step: 5, suffix: "日" },
   exit_window: { label: "离场回看窗口", min: 5, max: 30, step: 5, suffix: "日" },
+  top_n: { label: "每期精选持有数量", min: 1, max: 8, step: 1, suffix: "只" },
+  rebalance_days: { label: "轮动调仓周期", min: 5, max: 63, step: 1, suffix: "交易日" },
 };
 
 const POPULAR_ETFS: { symbol: string; name: string; tag: string }[] = [
@@ -210,6 +232,7 @@ const TREND_STRATEGY_IDS = new Set<StrategyId>([
   "wave_pullback",
   "wave_breakout",
   "ma200_trend",
+  "cross_section_rotation",
 ]);
 const LEVEL_STRATEGY_IDS = new Set<StrategyId>([
   "level_band",
@@ -322,9 +345,10 @@ export function StrategyLab({
   const [portfolios, setPortfolios] = useState<StrategyPortfolio[]>([]);
   const [activePortfolioId, setActivePortfolioId] = useState<string | null>(null);
 
+  const [strategyMode, setStrategyMode] = useState<"builtin" | "python">("builtin");
   const [strategyId, setStrategyId] = useState<StrategyId>("wave_pullback");
   const [strategyFilter, setStrategyFilter] = useState<StrategyFilterId>("all");
-  const [strategyParams, setStrategyParams] = useState<Record<string, number | boolean>>({});
+  const [strategyParams, setStrategyParams] = useState<Record<string, number | boolean | string>>({});
   const [items, setItems] = useState<StrategyPortfolioItem[]>(() => {
     const initialSym = selectedSymbol || stocks[0]?.symbol || "NVDA.US";
     return [{ symbol: initialSym, weight: 1.0, strategy_id: null }];
@@ -333,9 +357,29 @@ export function StrategyLab({
   const [rebalance, setRebalance] = useState<RebalanceFreq>("none");
   const [benchmark, setBenchmark] = useState<BenchmarkId>("SPY.US");
   const [costBps, setCostBps] = useState<number>(10);
+  const [initialCapital, setInitialCapital] = useState<number>(100000);
+  const [feeModel, setFeeModel] = useState<FeeModelId>("fixed_bps");
+  const [shareRounding, setShareRounding] = useState<ShareRoundingMode>("fractional");
+  const [slippageMode, setSlippageMode] = useState<SlippageMode>("none");
+  const [slippageBps, setSlippageBps] = useState<number>(0);
+  const [useDtb3Rf, setUseDtb3Rf] = useState<boolean>(false);
+  const [cashInterest, setCashInterest] = useState<boolean>(false);
   const [overlays, setOverlays] = useState<BacktestOverlayOptions>(DEFAULT_OVERLAYS);
   const [computeRobustness, setComputeRobustness] = useState<boolean>(false);
   const [perStockStrategy, setPerStockStrategy] = useState<boolean>(false);
+
+  // bt-2.0.0 自由 Python 策略与实验账本状态
+  const [pyFilename, setPyFilename] = useState<string>("dual_momentum_rotation.py");
+  const [pyCode, setPyCode] = useState<string>("");
+  const [pyHypothesis, setPyHypothesis] = useState<string>("");
+  const [pyCausality, setPyCausality] = useState<CausalityCheckResult | null>(null);
+  const [checkingCausality, setCheckingCausality] = useState<boolean>(false);
+  const [expRefreshToken, setExpRefreshToken] = useState<number>(0);
+  const [factorAuditCache, setFactorAuditCache] = useState<FactorAuditResult | null>(null);
+  const [externalFactorSync, setExternalFactorSync] = useState<{
+    revision: number;
+    result: FactorAuditResult | null;
+  }>({ revision: 0, result: null });
 
   // 时间区间选择（快速档位 + 自定义起止日期）
   const [datePreset, setDatePreset] = useState<DatePresetId>("all");
@@ -571,24 +615,38 @@ export function StrategyLab({
         include_replay_symbol: targetReplay,
         compute_marginal_overlays: true,
         compute_robustness: computeRobustness,
+        initial_capital: initialCapital,
+        fee_model: feeModel,
+        share_rounding: shareRounding,
+        slippage_mode: slippageMode,
+        slippage_bps: slippageBps,
+        use_dtb3_rf: useDtb3Rf,
+        cash_interest: cashInterest,
       };
     },
     [
       activePortfolio,
       activeStrategy,
       benchmark,
+      cashInterest,
       catalog,
       computeRobustness,
       costBps,
       endDate,
+      feeModel,
+      initialCapital,
       items,
       overlays,
       perStockStrategy,
       rebalance,
       replaySymbol,
+      shareRounding,
+      slippageBps,
+      slippageMode,
       startDate,
       strategyId,
       strategyParams,
+      useDtb3Rf,
       weightMode,
     ],
   );
@@ -706,6 +764,21 @@ export function StrategyLab({
       setWeightMode(cfg.weight_mode);
       setRebalance(cfg.rebalance);
       setCostBps(cfg.cost_bps);
+      if (cfg.initial_capital != null) setInitialCapital(cfg.initial_capital);
+      if (cfg.fee_model) setFeeModel(cfg.fee_model);
+      if (cfg.share_rounding) setShareRounding(cfg.share_rounding);
+      if (cfg.slippage_mode) setSlippageMode(cfg.slippage_mode);
+      if (cfg.slippage_bps != null) setSlippageBps(cfg.slippage_bps);
+      if (cfg.use_dtb3_rf != null) setUseDtb3Rf(Boolean(cfg.use_dtb3_rf));
+      if (cfg.cash_interest != null) setCashInterest(Boolean(cfg.cash_interest));
+      if (cfg.script_file) setPyFilename(cfg.script_file);
+      if (cfg.script_code) setPyCode(cfg.script_code);
+      if (state.last_backtest?.mode === "python_script") setStrategyMode("python");
+      if (state.last_causality) setPyCausality(state.last_causality);
+      if (state.last_factor_audit) {
+        setExternalFactorSync({ revision: state.revision, result: state.last_factor_audit });
+      }
+      setExpRefreshToken((v) => v + 1);
       setBenchmark(cfg.benchmark);
       setStartDate(nextStart);
       setEndDate(nextEnd);
@@ -832,6 +905,108 @@ export function StrategyLab({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [dateInvalid, executeBacktest, items.length, running]);
+
+  const handleRunPythonScript = useCallback(async () => {
+    if (!pyCode.trim()) return;
+    setRunning(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await api<BacktestResult>("/backtest/run-python", {
+        method: "POST",
+        body: JSON.stringify({
+          script_file: pyFilename.trim() || null,
+          script_code: pyCode,
+          name: "",
+          hypothesis: pyHypothesis.trim(),
+          actor: "用户",
+          symbols: items.map((it) => it.symbol),
+          benchmark,
+          start_date: startDate || null,
+          end_date: endDate || null,
+          initial_capital: initialCapital,
+          fee_model: feeModel,
+          cost_bps: costBps,
+          share_rounding: shareRounding,
+          slippage_mode: slippageMode,
+          slippage_bps: slippageBps,
+          use_dtb3_rf: useDtb3Rf,
+          cash_interest: cashInterest,
+          check_causality: true,
+          save_experiment: true,
+        }),
+        timeoutMs: 60000,
+      });
+      if (!res.available) {
+        setError(res.reason || "Python 策略运行未完成");
+        return;
+      }
+      setResult(res);
+      setPyCausality(res.causality_check ?? null);
+      setExpRefreshToken((v) => v + 1);
+      setStageTab("curve");
+      setNotice(
+        res.causality_check?.passed === false
+          ? "Python 策略已完成，但检测到未来函数警告，请查看红框详情！"
+          : `已完成 Python 策略回测并自动记入实验账本（零未来函数体检通过）`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "运行 Python 策略失败");
+    } finally {
+      setRunning(false);
+    }
+  }, [
+    api,
+    benchmark,
+    cashInterest,
+    costBps,
+    endDate,
+    feeModel,
+    initialCapital,
+    items,
+    pyCode,
+    pyFilename,
+    pyHypothesis,
+    shareRounding,
+    slippageBps,
+    slippageMode,
+    startDate,
+    useDtb3Rf,
+  ]);
+
+  const handleCheckCausality = useCallback(async () => {
+    if (!pyCode.trim()) return;
+    setCheckingCausality(true);
+    setError("");
+    try {
+      const res = await api<CausalityCheckResult>("/backtest/check-causality", {
+        method: "POST",
+        body: JSON.stringify({
+          script_file: pyFilename.trim() || null,
+          script_code: pyCode,
+          symbols: items.map((it) => it.symbol),
+          start_date: startDate || null,
+          end_date: endDate || null,
+        }),
+        timeoutMs: 45000,
+      });
+      setPyCausality(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "未来函数体检失败");
+    } finally {
+      setCheckingCausality(false);
+    }
+  }, [api, endDate, items, pyCode, pyFilename, startDate]);
+
+  const handleRollbackExperiment = useCallback((exp: ExperimentRecord) => {
+    if (!exp.script_code) return;
+    setStrategyMode("python");
+    setPyFilename(exp.script_file || "restored_strategy.py");
+    setPyCode(exp.script_code);
+    setPyHypothesis(exp.hypothesis || "");
+    setPyCausality(exp.causality_check ?? null);
+    setNotice(`已从实验「${exp.name}」回滚代码至编辑器`);
+  }, []);
 
   const handleSelectStrategy = (meta: StrategyMeta) => {
     setStrategyId(meta.id);
@@ -1895,87 +2070,128 @@ export function StrategyLab({
             )}
           </section>
 
-          {/* 模块 2：策略选择（分类过滤 + 紧凑单列清单 + 精简规则速览，告别卡片墙挤压） */}
+          {/* 模块 2：策略选择（内置策略 / 自由 Python 脚本双模式切换） */}
           <section className="bt-step-card">
             <div className="bt-step-head">
               <span className="bt-step-num">2</span>
               <h2>选择策略</h2>
-              <span className="bt-step-hint">共 {catalog?.strategies.length ?? 9} 套</span>
-            </div>
-
-            <div className="bt-strat-filters" role="tablist" aria-label="策略分类筛选">
-              {[
-                { id: "all", label: "全部" },
-                { id: "trend", label: "趋势波浪" },
-                { id: "levels", label: "点位/评分" },
-                { id: "classic", label: "经典对照" },
-              ].map((f) => (
+              <div className="bt-mode-switch" role="tablist" aria-label="策略模式切换">
                 <button
-                  key={f.id}
                   type="button"
                   role="tab"
-                  aria-selected={strategyFilter === f.id}
-                  className={`bt-chip-btn ${strategyFilter === f.id ? "active" : ""}`}
-                  onClick={() => setStrategyFilter(f.id as StrategyFilterId)}
+                  aria-selected={strategyMode === "builtin"}
+                  className={strategyMode === "builtin" ? "active" : ""}
+                  onClick={() => setStrategyMode("builtin")}
                 >
-                  {f.label}
+                  内置 ({catalog?.strategies.length ?? 10})
                 </button>
-              ))}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={strategyMode === "python"}
+                  className={strategyMode === "python" ? "active" : ""}
+                  onClick={() => setStrategyMode("python")}
+                >
+                  <Code2 size={12} aria-hidden="true" />
+                  <span>Python 脚本</span>
+                </button>
+              </div>
             </div>
 
-            <div className="bt-strategy-list" role="radiogroup" aria-label="可选实战与对照策略">
-              {visibleStrategies.map((s) => {
-                const active = s.id === strategyId;
-                return (
-                  <button
-                    key={s.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    className={`bt-strategy-row ${active ? "active" : ""}`}
-                    onClick={() => handleSelectStrategy(s)}
-                  >
-                    <div className="bt-strategy-row-main">
-                      <strong>{shortStrategyTitle(s)}</strong>
-                      <div className="bt-badge-row">
-                        {strategyCardBadges(s).map((b) => (
-                          <span className="bt-mini-badge" key={b}>
-                            {b}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                    <div className="bt-strategy-row-right">
-                      <span className="bt-style-tag">{strategyCardStyle(s)}</span>
-                      {active && <Check size={14} className="bt-check-icon" aria-hidden="true" />}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-
-            {activeStrategy && (
-              <details className="bt-rule-details" open>
-                <summary>
-                  <span>当前规则速览：{activeStrategy.style}</span>
-                  <ChevronDown size={14} aria-hidden="true" />
-                </summary>
-                <div className="bt-rule-brief">
-                  <div>
-                    <span>何时买</span>
-                    <p>{activeStrategy.buy_rule}</p>
-                  </div>
-                  <div>
-                    <span>何时卖</span>
-                    <p>{activeStrategy.sell_rule}</p>
-                  </div>
-                  <div>
-                    <span>怎么防</span>
-                    <p>{activeStrategy.stop_rule}</p>
-                  </div>
-                  <div className="bt-best-for">适用场景：{activeStrategy.best_for}</div>
+            {strategyMode === "python" ? (
+              <PythonScriptPanel
+                api={api as <T = unknown>(path: string, init?: RequestInit & { timeoutMs?: number }) => Promise<T>}
+                filename={pyFilename}
+                code={pyCode}
+                hypothesis={pyHypothesis}
+                running={running}
+                causalityResult={pyCausality}
+                onChangeFilename={setPyFilename}
+                onChangeCode={setPyCode}
+                onChangeHypothesis={setPyHypothesis}
+                onRunScript={() => void handleRunPythonScript()}
+                onCheckCausality={() => void handleCheckCausality()}
+                checkingCausality={checkingCausality}
+                onNotice={setNotice}
+                onError={setError}
+              />
+            ) : (
+              <>
+                <div className="bt-strat-filters" role="tablist" aria-label="策略分类筛选">
+                  {[
+                    { id: "all", label: "全部" },
+                    { id: "trend", label: "趋势波浪" },
+                    { id: "levels", label: "点位/评分" },
+                    { id: "classic", label: "经典对照" },
+                  ].map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={strategyFilter === f.id}
+                      className={`bt-chip-btn ${strategyFilter === f.id ? "active" : ""}`}
+                      onClick={() => setStrategyFilter(f.id as StrategyFilterId)}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
                 </div>
-              </details>
+
+                <div className="bt-strategy-list" role="radiogroup" aria-label="可选实战与对照策略">
+                  {visibleStrategies.map((s) => {
+                    const active = s.id === strategyId;
+                    return (
+                      <button
+                        key={s.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        className={`bt-strategy-row ${active ? "active" : ""}`}
+                        onClick={() => handleSelectStrategy(s)}
+                      >
+                        <div className="bt-strategy-row-main">
+                          <strong>{shortStrategyTitle(s)}</strong>
+                          <div className="bt-badge-row">
+                            {strategyCardBadges(s).map((b) => (
+                              <span className="bt-mini-badge" key={b}>
+                                {b}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="bt-strategy-row-right">
+                          <span className="bt-style-tag">{strategyCardStyle(s)}</span>
+                          {active && <Check size={14} className="bt-check-icon" aria-hidden="true" />}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {activeStrategy && (
+                  <details className="bt-rule-details" open>
+                    <summary>
+                      <span>当前规则速览：{activeStrategy.style}</span>
+                      <ChevronDown size={14} aria-hidden="true" />
+                    </summary>
+                    <div className="bt-rule-brief">
+                      <div>
+                        <span>何时买</span>
+                        <p>{activeStrategy.buy_rule}</p>
+                      </div>
+                      <div>
+                        <span>何时卖</span>
+                        <p>{activeStrategy.sell_rule}</p>
+                      </div>
+                      <div>
+                        <span>怎么防</span>
+                        <p>{activeStrategy.stop_rule}</p>
+                      </div>
+                      <div className="bt-best-for">适用场景：{activeStrategy.best_for}</div>
+                    </div>
+                  </details>
+                )}
+              </>
             )}
           </section>
 
@@ -2006,15 +2222,95 @@ export function StrategyLab({
                   </select>
                 </label>
                 <label className="bt-field">
-                  <span>单边交易成本（bps）</span>
+                  <span>初始资金量</span>
+                  <input
+                    type="number"
+                    min={1000}
+                    max={100000000}
+                    step={10000}
+                    value={initialCapital}
+                    onChange={(e) =>
+                      setInitialCapital(Math.max(100, Math.min(100000000, Number(e.target.value) || 100000)))
+                    }
+                  />
+                </label>
+                <label className="bt-field">
+                  <span>手续费模型</span>
+                  <select
+                    value={feeModel}
+                    onChange={(e) => setFeeModel(e.target.value as FeeModelId)}
+                  >
+                    <option value="fixed_bps">固定单边 bps</option>
+                    <option value="us_tiered">美股阶梯费率（最低$1.99）</option>
+                    <option value="hk_tiered">港股阶梯（含0.1%印花税）</option>
+                    <option value="cn_a_share">A股真实费率（最低¥5）</option>
+                    <option value="auto">按标的市场自动匹配</option>
+                  </select>
+                </label>
+                <label className="bt-field">
+                  <span>单边费率（bps）</span>
                   <input
                     type="number"
                     min={0}
                     max={100}
                     step={2}
+                    disabled={feeModel !== "fixed_bps"}
                     value={costBps}
                     onChange={(e) => setCostBps(Math.max(0, Math.min(100, Number(e.target.value))))}
                   />
+                </label>
+                <label className="bt-field">
+                  <span>股数取整模式</span>
+                  <select
+                    value={shareRounding}
+                    onChange={(e) => setShareRounding(e.target.value as ShareRoundingMode)}
+                  >
+                    <option value="fractional">碎股连续（比例净值）</option>
+                    <option value="whole">整股向下取整</option>
+                    <option value="lot">市场整手（美1/港整手/A100）</option>
+                  </select>
+                </label>
+                <label className="bt-field">
+                  <span>滑点冲击模型</span>
+                  <select
+                    value={slippageMode}
+                    onChange={(e) => setSlippageMode(e.target.value as SlippageMode)}
+                  >
+                    <option value="none">无额外滑点</option>
+                    <option value="fixed_bps">固定基点滑点</option>
+                    <option value="amihud">Amihud 动态流动性冲击</option>
+                  </select>
+                </label>
+              </div>
+              {slippageMode === "fixed_bps" && (
+                <label className="bt-field">
+                  <span>固定滑点（bps）</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={50}
+                    step={1}
+                    value={slippageBps}
+                    onChange={(e) => setSlippageBps(Math.max(0, Math.min(50, Number(e.target.value))))}
+                  />
+                </label>
+              )}
+              <div className="bt-rf-toggles">
+                <label className="bt-toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={useDtb3Rf}
+                    onChange={(e) => setUseDtb3Rf(e.target.checked)}
+                  />
+                  <span>夏普/Alpha 使用 FRED DTB3 真实 3M 无风险利率</span>
+                </label>
+                <label className="bt-toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={cashInterest}
+                    onChange={(e) => setCashInterest(e.target.checked)}
+                  />
+                  <span>闲置现金按 DTB3 计无风险利息</span>
                 </label>
               </div>
 
@@ -2036,6 +2332,10 @@ export function StrategyLab({
                   </div>
                   {Object.entries(activeStrategy.default_params).map(([key, defVal]) => {
                     if (typeof defVal === "boolean") {
+                      const boolLabel =
+                        key === "dual_momentum"
+                          ? "开启双动量绝对正收益过滤（弱市转现金）"
+                          : "使用 MA50 / MA200 金叉死叉替代单年线";
                       return (
                         <label className="bt-toggle-row" key={key}>
                           <input
@@ -2045,7 +2345,24 @@ export function StrategyLab({
                               setStrategyParams((prev) => ({ ...prev, [key]: e.target.checked }))
                             }
                           />
-                          <span>使用 MA50 / MA200 金叉死叉替代单年线</span>
+                          <span>{boolLabel}</span>
+                        </label>
+                      );
+                    }
+                    if (typeof defVal === "string" && key === "rank_factor") {
+                      return (
+                        <label className="bt-field" key={key}>
+                          <span>横截面排序因子</span>
+                          <select
+                            value={String(strategyParams[key] ?? defVal)}
+                            onChange={(e) =>
+                              setStrategyParams((prev) => ({ ...prev, [key]: e.target.value }))
+                            }
+                          >
+                            <option value="mom_12_1">12-1 月动量（Jegadeesh & Titman）</option>
+                            <option value="low_vol">60 日低波动（Ang et al.）</option>
+                            <option value="residual_mom">残差动量（扣 SPY Beta）</option>
+                          </select>
                         </label>
                       );
                     }
@@ -2256,6 +2573,26 @@ export function StrategyLab({
                 >
                   <GitCompareArrows size={14} aria-hidden="true" />
                   <span>多方案 PK ({pkRuns.length})</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={stageTab === "factors"}
+                  className={stageTab === "factors" ? "active" : ""}
+                  onClick={() => setStageTab("factors")}
+                >
+                  <BarChart3 size={14} aria-hidden="true" />
+                  <span>因子体检</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={stageTab === "experiments"}
+                  className={stageTab === "experiments" ? "active" : ""}
+                  onClick={() => setStageTab("experiments")}
+                >
+                  <History size={14} aria-hidden="true" />
+                  <span>实验账本</span>
                 </button>
                 <button
                   type="button"
@@ -2477,45 +2814,55 @@ export function StrategyLab({
                 );
               })()}
 
-              {/* 分页 1：收益与回撤曲线 */}
+              {/* 分页 1：收益与回撤曲线 + 真实资金/每日仓位堆叠/脚本自定义指标副图 */}
               {stageTab === "curve" && result && (
-                <section className="bt-chart-card">
-                  <div className="bt-card-bar">
-                    <div className="bt-card-title">
-                      <Activity size={16} aria-hidden="true" />
-                      <h3>
-                        {curveSubMode === "equity" ? "累计收益对比曲线" : "历史回撤水下图"}
-                      </h3>
+                <>
+                  <section className="bt-chart-card">
+                    <div className="bt-card-bar">
+                      <div className="bt-card-title">
+                        <Activity size={16} aria-hidden="true" />
+                        <h3>
+                          {curveSubMode === "equity" ? "累计收益对比曲线" : "历史回撤水下图"}
+                        </h3>
+                      </div>
+                      <div className="bt-seg-tabs" role="tablist" aria-label="收益图表子视图">
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={curveSubMode === "equity"}
+                          className={curveSubMode === "equity" ? "active" : ""}
+                          onClick={() => setCurveSubMode("equity")}
+                        >
+                          收益对比
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={curveSubMode === "drawdown"}
+                          className={curveSubMode === "drawdown" ? "active" : ""}
+                          onClick={() => setCurveSubMode("drawdown")}
+                        >
+                          回撤水下
+                        </button>
+                      </div>
                     </div>
-                    <div className="bt-seg-tabs" role="tablist" aria-label="收益图表子视图">
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={curveSubMode === "equity"}
-                        className={curveSubMode === "equity" ? "active" : ""}
-                        onClick={() => setCurveSubMode("equity")}
-                      >
-                        收益对比
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={curveSubMode === "drawdown"}
-                        className={curveSubMode === "drawdown" ? "active" : ""}
-                        onClick={() => setCurveSubMode("drawdown")}
-                      >
-                        回撤水下
-                      </button>
-                    </div>
-                  </div>
-                  <BacktestChart
-                    result={result}
-                    compareResult={compareResult}
-                    mode={curveSubMode}
-                    theme={theme}
+                    <BacktestChart
+                      result={result}
+                      compareResult={compareResult}
+                      mode={curveSubMode}
+                      theme={theme}
+                      isMobile={isMobile}
+                    />
+                  </section>
+                  <WeightStackChart
+                    weightsHistory={result.weights_history}
+                    plotSeries={result.plot_series}
+                    capitalSummary={result.capital_summary}
+                    theme={theme === "dark" ? "dark" : "light"}
+                    reverse={reverse}
                     isMobile={isMobile}
                   />
-                </section>
+                </>
               )}
 
               {/* 分页 2：单股 K 线买卖复盘 */}
@@ -2629,6 +2976,32 @@ export function StrategyLab({
                   externalWindowMode={externalHorizonSync.mode}
                   onJumpReplay={handleJumpFromHorizon}
                   onPrefillDraft={handlePrefillDraftFromHorizon}
+                />
+              )}
+
+              {/* 分页 4：20 因子横截面与分板块集中度体检 */}
+              {stageTab === "factors" && (
+                <FactorAuditView
+                  api={api as <T = unknown>(path: string, init?: RequestInit & { timeoutMs?: number }) => Promise<T>}
+                  symbols={items.map((it) => it.symbol)}
+                  theme={theme === "dark" ? "dark" : "light"}
+                  cachedResult={factorAuditCache}
+                  onResultChange={setFactorAuditCache}
+                  externalResult={externalFactorSync.result}
+                  externalRevision={externalFactorSync.revision}
+                />
+              )}
+
+              {/* 分页 5：本地研究实验账本（Agent / 用户迭代历史 + 一键 PK 与回滚） */}
+              {stageTab === "experiments" && (
+                <ExperimentLedgerView
+                  api={api as <T = unknown>(path: string, init?: RequestInit & { timeoutMs?: number }) => Promise<T>}
+                  refreshToken={expRefreshToken}
+                  onCompareResult={(cmp) => {
+                    setCompareResult(cmp);
+                    setStageTab("compare");
+                  }}
+                  onRollbackCode={handleRollbackExperiment}
                 />
               )}
 

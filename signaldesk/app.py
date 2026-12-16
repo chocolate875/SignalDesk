@@ -32,8 +32,13 @@ from .models import (
     BacktestRequest,
     BacktestWorkbenchActionRequest,
     Credentials,
+    ExperimentCompareRequest,
+    FactorAuditRequest,
     HorizonMatrixRequest,
     NotificationEnvelope,
+    PythonCausalityCheckRequest,
+    PythonScriptSaveRequest,
+    PythonStrategyRunRequest,
     Settings,
     StrategyPortfolio,
     utcnow,
@@ -739,6 +744,81 @@ def create_app(
     async def horizon_matrix_endpoint(payload: HorizonMatrixRequest):
         try:
             result = await monitor.run_horizon_matrix_job(payload)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json(result)
+
+    @app.post("/api/backtest/factor-audit")
+    async def factor_audit_endpoint(payload: FactorAuditRequest):
+        try:
+            result = await monitor.run_factor_audit_job(payload)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json(result)
+
+    @app.get("/api/backtest/scripts")
+    async def list_python_scripts_endpoint():
+        return _sanitize_json(monitor.list_python_scripts())
+
+    @app.get("/api/backtest/scripts/{filename}")
+    async def read_python_script_endpoint(filename: str):
+        try:
+            return _sanitize_json(monitor.read_python_script(filename))
+        except FileNotFoundError as error:
+            raise HTTPException(404, str(error)) from None
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+
+    @app.post("/api/backtest/scripts")
+    async def save_python_script_endpoint(payload: PythonScriptSaveRequest):
+        try:
+            saved = monitor.save_python_script(payload)
+        except FileExistsError as error:
+            raise HTTPException(409, str(error)) from None
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json({"ok": True, "script": saved, "scripts": monitor.list_python_scripts()})
+
+    @app.delete("/api/backtest/scripts/{filename}")
+    async def delete_python_script_endpoint(filename: str):
+        try:
+            deleted = monitor.delete_python_script(filename)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        if not deleted:
+            raise HTTPException(404, "未找到指定的本地策略脚本")
+        return _sanitize_json({"ok": True, "scripts": monitor.list_python_scripts()})
+
+    @app.post("/api/backtest/run-python")
+    async def run_python_strategy_endpoint(payload: PythonStrategyRunRequest):
+        try:
+            result = await monitor.run_python_strategy_job(payload)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json(result)
+
+    @app.post("/api/backtest/check-causality")
+    async def check_python_causality_endpoint(payload: PythonCausalityCheckRequest):
+        try:
+            result = await monitor.check_python_causality_job(payload)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+        return _sanitize_json(result)
+
+    @app.get("/api/backtest/experiments")
+    async def list_experiments_endpoint():
+        return _sanitize_json(monitor.list_experiments())
+
+    @app.delete("/api/backtest/experiments/{exp_id}")
+    async def delete_experiment_endpoint(exp_id: str):
+        if not monitor.delete_experiment(exp_id):
+            raise HTTPException(404, "未找到指定的实验记录")
+        return _sanitize_json({"ok": True, **monitor.list_experiments()})
+
+    @app.post("/api/backtest/experiments/compare")
+    async def compare_experiments_endpoint(payload: ExperimentCompareRequest):
+        try:
+            result = monitor.compare_experiments_job(payload)
         except ValueError as error:
             raise HTTPException(400, str(error)) from None
         return _sanitize_json(result)

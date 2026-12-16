@@ -22,11 +22,17 @@
 | 方法与路径 | 用途 |
 |---|---|
 | `GET /api/bootstrap` | **鉴权前置**：获取本机 `signaldesk_session` Cookie（所有后续请求需携带该 Cookie） |
-| `GET /api/backtest/workbench/schema` | 自描述接口清单：返回全部动作名、内置策略 ID、增强开关与调用示例 |
-| `GET /api/backtest/workbench` | 读取当前工作台完整状态（`config`、最新单次回测、多起点矩阵、PK 队列与操作记录） |
+| `GET /api/backtest/workbench/schema` | 自描述接口清单：返回全部 13 类动作名、10 套内置策略 ID、增强开关、费率/滑点选项与调用示例 |
+| `GET /api/backtest/workbench` | 读取当前工作台完整状态（`config`、最新单次回测、多起点矩阵、PK 队列、因子体检、实验账本与操作记录） |
 | `POST /api/backtest/workbench/action` | **核心动作 URL**：执行操控动作并实时推送到浏览器页面 |
 | `POST /api/backtest/workbench/clear-log` | 清空页面顶部 Agent 操作时间线 |
-| `GET /api/backtest/strategies` | （只读辅助）获取 9 套内置策略说明与 7 项学术/宏观增强层定义 |
+| `GET /api/backtest/strategies` | （只读辅助）获取 10 套内置策略说明与 7 项学术/宏观增强层定义 |
+| `GET /api/backtest/scripts` | 列出本机 `strategies/*.py` 脚本文件与 3 套内置起步模板（LAN `403`） |
+| `GET / POST / DELETE /api/backtest/scripts/{filename}` | 读取、保存（`POST /api/backtest/scripts`）或删除本地 `.py` 策略脚本（LAN `403`） |
+| `POST /api/backtest/run-python` | 在三层隔离沙箱中直接运行本地 `.py` 脚本或内联代码并落盘实验账本（LAN `403`） |
+| `POST /api/backtest/check-causality` | 对 Python 策略脚本执行尾部截断/暴涨/暴跌零未来函数体检（LAN `403`） |
+| `POST /api/backtest/factor-audit` | 执行 20 因子横截面因果体检与分板块 RankIC / Top-20% 板块集中度（HHI）归因（LAN `403`） |
+| `GET / DELETE /api/backtest/experiments` & `POST /api/backtest/experiments/compare` | 查询、删除本地研究实验账本或一键拉取 2–4 条实验进行同屏 PK 对比（LAN `403`） |
 
 ---
 
@@ -86,20 +92,25 @@ curl -s --noproxy 127.0.0.1 -b sd.cookie \
 
 ---
 
-## 4. 支持的 8 类动作（`action`）
+## 4. 支持的 13 类动作（`action`）
 
 每次请求携带的配置字段会自动**增量合并**到当前工作台配置中，未提供的字段沿用上一次配置。
 
 | `action` | 作用 | 页面实时联动效果 |
 |---|---|---|
-| `configure` | 更新标的、策略、参数、时间区间、费率或增强开关（不立刻重跑） | 左侧配置栏立即同步，顶部弹出状态条 |
-| `run_backtest` | 应用配置并执行零未来函数单次回测 | 更新 4 张成绩单、收益曲线与 K 线复盘；若未指定 `active_tab` 且当前在 `horizons`/`compare`，自动切回 `curve` |
-| `run_horizons` | 应用配置并执行多起点多周期回测矩阵 | 自动切换至「多起点回测（`horizons`）」并直接渲染矩阵（前端不会重复发请求） |
+| `configure` | 更新标的、策略、参数、时间区间、资金/费率/滑点或增强开关（不立刻重跑） | 左侧配置栏立即同步，顶部弹出状态条 |
+| `run_backtest` | 应用配置并执行零未来函数内置策略单次回测 | 更新 4 张成绩单、收益/权重堆叠图与 K 线复盘；未指定 `active_tab` 时自动切回 `curve` |
+| `run_horizons` | 应用配置并执行多起点多周期回测矩阵（支持内置策略与 Python 脚本） | 自动切换至「多起点回测（`horizons`）」并直接渲染矩阵 |
 | `add_to_compare` | 将当前配置加入多方案 PK 队列（最多保留 4 套） | 满 2 套自动计算同屏对比并切换至「多方案 PK（`compare`）」 |
 | `clear_compare` | 清空多方案 PK 队列 | 清空 PK 列表；若当前在 `compare` 页签则切回 `curve` |
 | `switch_tab` | 切换右侧分析页签；若 `active_tab="replay"` 且指定 `include_replay_symbol` 会同步切换复盘标的 | 右侧画布即时切换到目标页签 |
 | `save_portfolio` | 将当前配置保存为本地模拟策略组合 | 刷新顶栏「已保存组合」下拉菜单（严格不触碰实盘自选） |
 | `load_portfolio` | 按 `portfolio_id` 加载已保存的模拟策略组合 | 左侧配置栏立即载入该组合的标的与分股策略 |
+| `list_scripts` | 列出本机 `strategies/*.py` 策略脚本与内置模板 | 返回脚本清单并更新顶部状态条 |
+| `run_python_script` | 在子进程沙箱中运行 `script_file` 或 `script_code`（支持自动因果体检与实验账本记录） | 左侧切至 Python 脚本模式，右侧刷新收益/资金/堆叠权重与自定义 `plot_series` 曲线 |
+| `check_causality` | 对指定 Python 脚本执行尾部截断/暴涨 10 倍/暴跌 90% 未来函数体检 | 返回 `passed` / 首次偏移日期与标的，并在前端展示绿/红灯徽章 |
+| `run_factor_audit` | 对标的池运行 20 因子横截面体检与分板块 RankIC / HHI 集中度诊断 | 自动切至「因子体检（`factors`）」页签并实时渲染表格与图表 |
+| `compare_experiments` | 传入 `experiment_ids`（2–4 条）从实验账本拉起多轮迭代同屏 PK | 自动切至「多方案 PK（`compare`）」或刷新实验账本对比视图 |
 
 ---
 
@@ -111,7 +122,7 @@ curl -s --noproxy 127.0.0.1 -b sd.cookie \
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `action` | `string`（必填） | — | 见第 4 节 8 类动作之一 |
+| `action` | `string`（必填） | — | 见第 4 节 13 类动作之一 |
 | `actor` | `string` | `"Agent"` | 操作者名称（1–40 字符），会作为标签显示在界面状态条与时间线 |
 | `note` | `string` | `""` | 本次操作意图说明（最多 240 字符），直接显示在状态条第二行 |
 | `navigate_to_backtest` | `bool` | `true` | 是否自动将浏览器切至「策略与回测（`#/backtest`）」；设为 `false` 仅静默同步数据不强制跳页 |
@@ -127,18 +138,29 @@ curl -s --noproxy 127.0.0.1 -b sd.cookie \
 | `overlays` | `object` | 7 个布尔开关（默认全 `false`） | `residual_mom_positive`、`avoid_fip_jump`、`avoid_max5_lottery`、`avoid_tug_of_war`、`vol_target_sizing`、`atr_trailing_stop`、`macro_headwind_defense` |
 | `weight_mode` | `string` | `"equal"` / `"custom"` / `"inv_vol"` | 组合配权方式 |
 | `rebalance` | `string` | `"none"` / `"monthly"` / `"quarterly"` | 再平衡周期 |
-| `cost_bps` | `number` | `0.0` – `100.0`（默认 `10.0`） | 单边交易费率（基点） |
+| `cost_bps` | `number` | `0.0` – `100.0`（默认 `10.0`） | 单边交易费率（基点，用于 `fixed_bps` 模式） |
+| `initial_capital` | `number` | `100` – `1e10`（默认 `100000`） | 真实初始资金量 |
+| `fee_model` | `string` | `"fixed_bps"` / `"us_tiered"` / `"hk_tiered"` / `"cn_a_share"` / `"auto"` / `"custom"` | 市场阶梯费率模板 |
+| `share_rounding` | `string` | `"fractional"` / `"whole"` / `"lot"` | 股数取整方式（碎股 / 整股 / 港A股整手） |
+| `slippage_model` | `string` | `"none"` / `"fixed_bps"` / `"amihud"` | 滑点与流动性冲击模型 |
+| `slippage_bps` | `number` | `0.0` – `100.0`（默认 `0.0`） | 固定滑点（基点） |
+| `use_dtb3_rf` | `bool` | `false` | 是否使用 FRED `DTB3` 3 个月美债实际无风险利率计算 Sharpe/Sortino/CAPM |
+| `cash_interest_dtb3` | `bool` | `false` | 闲置现金是否按 `DTB3` 计息（默认关闭保持纯价格对照） |
 | `benchmark` | `string` | `"SPY.US"` / `"QQQ.US"` / `"60_40"` | 参照基准 |
 | `start_date` / `end_date` | `string \| null` | `YYYY-MM-DD`，且 `start_date < end_date` | 自定义回测起止区间；传 `null` 表示恢复全部可用样本 |
 | `include_replay_symbol` | `string` | 如 `"NVDA.US"` | K 线买卖复盘展示的标的 |
 | `compute_robustness` | `bool` | `false` | 是否同时计算关键参数 ±20% 稳健性敏感度 |
-| `active_tab` | `string` | `"curve"` / `"replay"` / `"horizons"` / `"compare"` / `"report"` | 右侧分析画布目标页签 |
+| `active_tab` | `string` | `"curve"` / `"replay"` / `"horizons"` / `"compare"` / `"factors"` / `"experiments"` / `"report"` | 右侧分析画布目标页签 |
 | `horizon_months` | `int` | `0`（完整样本）或 `3 / 6 / 12 / 24 / 36 / 60 / 120` | 多起点回测评价期限（个月） |
 | `horizon_window_mode` | `string` | `"rolling"` / `"disjoint"` | 多起点窗口切分方式（逐月滚动 / 首月锚定不重叠） |
 | `min_warmup_bars` | `int` | `60` – `504`（默认 `252`） | 多起点回测最小前置预热交易日数 |
+| `script_file` / `script_code` | `string` | 如 `"dual_momentum_rotation.py"` 或 Python 源码 | `run_python_script` / `check_causality` / `run_horizons` 使用的本地脚本或内联代码 |
+| `hypothesis` | `string` | 最多 400 字符 | 本轮 Python 策略迭代的研究假设（记入实验账本） |
+| `run_causality_gate` | `bool` | `true` | `run_python_script` 运行前是否自动执行尾部篡改零未来函数体检 |
+| `experiment_ids` | `string[]` | 2–4 个实验 ID | `compare_experiments` 指定的实验账本 ID 列表 |
 | `portfolio_id` / `name` / `description` | `string` | — | 用于 `save_portfolio` / `load_portfolio` 或给 `add_to_compare` / `run_backtest` 命名 |
 
-#### 内置 `strategy_id` 列表
+#### 内置 `strategy_id` 列表（10 套）
 
 - `wave_pullback`（波浪顺势 · 通道回踩）
 - `level_band`（点位区间 · 支撑低吸压力止盈）
@@ -146,11 +168,16 @@ curl -s --noproxy 127.0.0.1 -b sd.cookie \
 - `fusion_score`（融合评分 · SignalDesk 全维择时）
 - `ma200_trend`（经典防守 · 年线牛熊切换）
 - `rsi_bb_pullback`（超跌反弹 · 强趋势回调低吸）
+- `cross_section_rotation`（多股轮动 · 横截面动量/低波排序，可选双动量过滤）
 - `macd_cross`（经典对照 · MACD 趋势交叉）
 - `donchian_20_10`（经典对照 · 唐奇安 20/10 突破）
 - `buy_and_hold`（一直拿着不动 · 买入持有）
 
-> 注：下一代自由本地 Python 脚本策略引擎（支持直接运行本地 `.py` 策略脚本、自由新建指标/调仓/选股、真实资金量与多市场费率模型）已规划于 [TODO.md](../TODO.md) 阶段 2.8（`bt-2.0.0`），届时将通过同一工作台与 `run_python_strategy` 动作向外部 Agent 开放。
+#### 本地自由 Python 策略脚本协议（`strategies/*.py`）
+
+- 脚本存放在本机 `%LOCALAPPDATA%\SignalDesk\strategies\*.py`（受 `SIGNALDESK_DATA_DIR` 覆盖，不入 Git），Agent 可直接通过 `POST /api/backtest/scripts` 写入或直接编辑该目录 `.py` 文件后用 `run_python_script` 运行。
+- 可定义 `UNIVERSE = [...]`、`WARMUP_BARS = 126`、可选 `compute_indicators(data)` 及必需 `on_bar(ctx)`：`ctx` 为物理切片后的只读 `BarContext`（仅含 `<= T` 数据），返回 `None`（保持当前仓位自然漂移）、`{symbol: target_weight}` 或 `{"weights": {...}, "reasons": {...}, "plot_series": {...}}`。
+- 安全与因果红线：在剥离凭据与 API Key 环境变量 + AST 白名单 + CPython `sys.addaudithook` 的独立子进程沙箱中执行，默认自动执行尾部篡改零未来函数体检。
 
 ---
 
@@ -217,6 +244,66 @@ with httpx.Client(base_url="http://127.0.0.1:8765", timeout=60, trust_env=False)
     print(r.json()["action_record"]["summary"])
 ```
 
+### 6.3 Agent 迭代研究闭环示例：写 `.py` 策略 → 未来函数体检 → 真实资金回测 → 因子体检
+
+```python
+import httpx
+
+CODE = """
+UNIVERSE = ["NVDA.US", "AAPL.US", "MSFT.US"]
+WARMUP_BARS = 60
+
+def on_bar(ctx):
+    if ctx.day_index % 21 != 0:
+        return None  # 非调仓日保持自然仓位漂移
+    scores = {}
+    for sym in ctx.universe:
+        c = ctx.close(sym)
+        if len(c) >= 60 and c.iloc[-1] > c.iloc[-60]:
+            scores[sym] = float(c.iloc[-1] / c.iloc[-60] - 1.0)
+    top = sorted(scores, key=scores.get, reverse=True)[:2]
+    return {s: 0.5 for s in top}
+"""
+
+with httpx.Client(base_url="http://127.0.0.1:8765", timeout=90, trust_env=False) as c:
+    c.get("/api/bootstrap").raise_for_status()
+
+    # 1. 保存本地策略文件（%LOCALAPPDATA%/SignalDesk/strategies/demo_mom.py）
+    c.post("/api/backtest/scripts", json={"filename": "demo_mom.py", "code": CODE}).raise_for_status()
+
+    # 2. 先做尾部篡改零未来函数体检
+    chk = c.post("/api/backtest/workbench/action", json={
+        "action": "check_causality",
+        "actor": "Antigravity",
+        "script_file": "demo_mom.py",
+        "symbols": ["NVDA.US", "AAPL.US", "MSFT.US"],
+    }).json()
+    assert chk["result"]["passed"], chk["result"]
+
+    # 3. 按真实资金 $100,000 + 美股阶梯费率 + DTB3 运行并自动记入实验账本
+    run = c.post("/api/backtest/workbench/action", json={
+        "action": "run_python_script",
+        "actor": "Antigravity",
+        "note": "验证 60 日动量月度 Top2 轮动（美股真实费率 + 整股取整）",
+        "script_file": "demo_mom.py",
+        "hypothesis": "60日动量月度Top2在核心科技池降低回撤",
+        "symbols": ["NVDA.US", "AAPL.US", "MSFT.US"],
+        "initial_capital": 100000,
+        "fee_model": "us_tiered",
+        "share_rounding": "whole",
+        "use_dtb3_rf": True,
+    }).json()
+    print("实验摘要:", run["action_record"]["summary"])
+
+    # 4. 顺手跑 20 因子板块集中度体检并同步切至「因子体检」页签
+    fa = c.post("/api/backtest/workbench/action", json={
+        "action": "run_factor_audit",
+        "actor": "Antigravity",
+        "symbols": ["NVDA.US", "AAPL.US", "MSFT.US", "SPY.US", "QQQ.US"],
+    }).json()
+    print("因子体检:", fa["action_record"]["summary"])
+```
+
 ---
 
 ## 7. 常见错误排查
@@ -236,5 +323,5 @@ with httpx.Client(base_url="http://127.0.0.1:8765", timeout=60, trust_env=False)
 
 > 你可以通过本机 SignalDesk 工作台接口直接操作「策略与回测」页面并实时展示结果（默认地址 `http://127.0.0.1:8765`，仅限本机访问，Python 请使用 `httpx.Client(trust_env=False)`）：
 > 1. 先 `GET /api/bootstrap` 获取会话 Cookie；
-> 2. 读取 `GET /api/backtest/workbench/schema` 与 `GET /api/backtest/strategies` 了解所有动作、9 套内置策略与 7 项增强层；
-> 3. 向 `POST /api/backtest/workbench/action` 发送动作（填写清晰的 `actor` 和 `note`），页面会自动同步刷新图表与操作时间线。详细字段见仓库 `docs/agent-workbench-api.md`。
+> 2. 读取 `GET /api/backtest/workbench/schema` 与 `GET /api/backtest/strategies` 了解 13 类动作、10 套内置策略、7 项增强层、本地 Python 脚本沙箱与真实资金/费率参数；
+> 3. 向 `POST /api/backtest/workbench/action` 发送动作（填写清晰的 `actor` 和 `note`），页面会自动同步刷新收益/权重堆叠图、因子体检、实验账本与操作时间线。详细字段见仓库 `docs/agent-workbench-api.md`。

@@ -48,6 +48,7 @@ FRED_SERIES_IDS: tuple[str, ...] = (
     "DTWEXBGS",      # 广义贸易加权美元指数（日频）
     "DFII10",        # 10 年期 TIPS 实际利率（%，日频）
     "T10Y3M",        # 10Y − 3M 美债利差（%，日频，用于核对近6个月倒挂解除状态）
+    "DTB3",          # 3 个月美国国库券二级市场利率（%，日频，用于回测真实无风险利率与现金计息）
 )
 
 # 全市场核心趋势与广度只读基准 ETF（独立缓存分区，不混入用户自选列表）
@@ -1892,6 +1893,7 @@ def demo_fred_bundle(now: datetime) -> dict:
     dfii_vals[-25:] = np.linspace(1.96, 1.88, 25)
     t10y3m_vals = np.clip(0.85 + np.sin(np.linspace(0, 9, d_len)) * 1.1, -1.5, 2.5)
     t10y3m_vals[-140:] = np.linspace(0.28, 0.42, 140)
+    dtb3_vals = np.clip(sofr_vals - 0.08, 0.05, 6.0)
 
     return {
         "source": "合成宏观数据",
@@ -1912,6 +1914,7 @@ def demo_fred_bundle(now: datetime) -> dict:
             "DTWEXBGS": [[d, round(float(v), 3)] for d, v in zip(days_str, dxy_vals)],
             "DFII10": [[d, round(float(v), 2)] for d, v in zip(days_str, dfii_vals)],
             "T10Y3M": [[d, round(float(v), 2)] for d, v in zip(days_str, t10y3m_vals)],
+            "DTB3": [[d, round(float(v), 2)] for d, v in zip(days_str, dtb3_vals)],
         },
         "errors": {},
         "ok_count": len(FRED_SERIES_IDS),
@@ -1924,6 +1927,53 @@ MACRO_VINTAGE_NOTE = (
     "宏观历史回放已严格按官方发布时刻截断（如 H.4.1 次周四 16:30 ET、NFCI 次周三 09:30 ET），"
     "10 年分位仅用当日之前的滚动样本；FRED 公开 CSV 不含 ALFRED 历史修订快照，周频宏观序列存在事后修订边界。"
 )
+
+
+def dtb3_daily_rate_map(
+    fred_bundle: dict | None,
+    dates: list[str],
+    *,
+    cutoff_time: time = time(16, 0),
+) -> dict[str, float]:
+    """按 FRED DTB3（若缺失则回退 SOFR）严格因果生成逐日无风险收益率（日频小数，如 0.045/252）。"""
+    if not dates:
+        return {}
+    series_map = (fred_bundle or {}).get("series") or {}
+    raw = series_map.get("DTB3") or series_map.get("SOFR") or []
+    sid = "DTB3" if series_map.get("DTB3") else "SOFR"
+    if not raw:
+        return {}
+    released: list[tuple[datetime, float]] = []
+    for row in raw:
+        if not isinstance(row, (list, tuple)) or len(row) < 2:
+            continue
+        val = finite(row[1])
+        if val is None or val < 0.0:
+            continue
+        try:
+            obs_day = date.fromisoformat(str(row[0])[:10])
+        except ValueError:
+            continue
+        released.append((release_datetime(sid, obs_day), max(0.0, float(val)) / 100.0 / 252.0))
+    if not released:
+        return {}
+    released.sort(key=lambda x: x[0])
+    out: dict[str, float] = {}
+    ptr = 0
+    latest: float | None = None
+    n_rel = len(released)
+    for d_str in sorted(set(dates)):
+        try:
+            d_obj = date.fromisoformat(d_str[:10])
+        except ValueError:
+            continue
+        cutoff = datetime.combine(d_obj, cutoff_time, tzinfo=NY)
+        while ptr < n_rel and released[ptr][0] <= cutoff:
+            latest = released[ptr][1]
+            ptr += 1
+        if latest is not None:
+            out[d_str] = latest
+    return out
 
 
 def rolling_macro_regime(

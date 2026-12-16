@@ -27,7 +27,7 @@ type Props = {
   symbols: string[];
   strategyId: StrategyId;
   strategyName: string;
-  strategyParams: Record<string, number | boolean>;
+  strategyParams: Record<string, number | boolean | string>;
   overlays: BacktestOverlayOptions;
   defaultCostBps: number;
   startDate: string;

@@ -127,6 +127,24 @@ def safe_child_environment() -> dict[str, str]:
     return {key: value for key, value in os.environ.items() if key.upper() in allowed}
 
 
+def strategy_worker_environment(temp_dir: str) -> dict[str, str]:
+    """专为本地 Python 策略沙箱子进程设计的极简环境变量（彻底剥离 LLM Key、AppData 与用户目录）。"""
+    allowed = {
+        "PATH",
+        "SYSTEMROOT",
+        "WINDIR",
+        "LANG",
+        "LC_ALL",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+    }
+    env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
+    env["TEMP"] = temp_dir
+    env["TMP"] = temp_dir
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
 def safe_snapshot(
     stock: dict,
     mode: str,

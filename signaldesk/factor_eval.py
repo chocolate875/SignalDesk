@@ -26,7 +26,7 @@ from .calendar import NY
 from .demo import DEMO_NAMES, make_bars
 from .factors import _contiguous_regular_tail, compute_yang_zhang_hv
 from .indicators import RULE_VERSION
-from .instruments import classify_instrument
+from .instruments import GICS_SECTOR_LABELS, classify_instrument, sector_for_symbol
 from .security import data_directory
 
 FACTOR_LABELS: dict[str, str] = {
@@ -45,6 +45,11 @@ FACTOR_LABELS: dict[str, str] = {
     "neg_downside_beta": "新: 低大盘下行Beta",
     "neg_yang_zhang_hv60": "新: 低Yang-Zhang波动",
     "neg_amihud_20d": "新: 高流动性(-Amihud)",
+    "mom_12_1": "传统: 12-1月动量",
+    "rev_1m": "传统: 1月短期反转",
+    "neg_low_vol_60d": "传统: 60日低波动",
+    "neg_beta_126d": "传统: 126日低Beta",
+    "ma200_dist_pct": "传统: 距200日均线偏离",
 }
 
 
@@ -65,9 +70,9 @@ def _clean_regular_frame(bars: list[dict]) -> pd.DataFrame:
     return tail.reset_index(drop=True)
 
 
-def _spearman(x: np.ndarray, y: np.ndarray) -> float | None:
+def _spearman(x: np.ndarray, y: np.ndarray, *, min_samples: int = 5) -> float | None:
     mask = np.isfinite(x) & np.isfinite(y)
-    if int(mask.sum()) < 5:
+    if int(mask.sum()) < min_samples:
         return None
     sx = pd.Series(x[mask]).rank(method="average")
     sy = pd.Series(y[mask]).rank(method="average")
@@ -131,8 +136,9 @@ def evaluate_factor_panel(
     bars_by_symbol: dict[str, list[dict]],
     spy_bars: list[dict] | None = None,
     step: int = 5,
+    min_bars: int = 280,
 ) -> dict[str, Any]:
-    """对多标的已确认前复权日线执行严格因果截面 RankIC、共线性与移动止损评测。"""
+    """对多标的已确认前复权日线执行严格因果截面 RankIC、衰减、五分位、换手、分板块归因与移动止损评测。"""
     spy_df = _clean_regular_frame(spy_bars) if spy_bars else pd.DataFrame()
     spy_ret_map: dict[Any, float] = {}
     if len(spy_df) >= 2:
@@ -146,6 +152,7 @@ def evaluate_factor_panel(
     stop_records_20: list[tuple[float, float, float, float]] = []
     stop_records_60: list[tuple[float, float, float, float]] = []
     included_symbols: list[str] = []
+    symbol_sectors: dict[str, dict[str, str]] = {}
     skipped_leveraged: list[str] = []
 
     for sym, raw_bars in sorted(bars_by_symbol.items()):
@@ -157,9 +164,11 @@ def evaluate_factor_panel(
             skipped_leveraged.append(sym)
             continue
         df = _clean_regular_frame(raw_bars)
-        if len(df) < 280:
+        if len(df) < max(265, min_bars):
             continue
         included_symbols.append(sym)
+        sec_info = sector_for_symbol(sym, asset_type=str(inst.get("asset_type") or ""))
+        symbol_sectors[sym] = sec_info
 
         c = df["close"].astype(float)
         h = df["high"].astype(float)
@@ -185,6 +194,7 @@ def evaluate_factor_panel(
         zs20 = op.zscore(c, 20).to_numpy(dtype=float)
         rk20 = op.ts_rank(c, 20).to_numpy(dtype=float)
         cr20 = op.corr(ret_s, op.delta(v), 20).to_numpy(dtype=float)
+        ma200 = c.rolling(200, min_periods=200).mean().to_numpy(dtype=float)
 
         closes = c.to_numpy(dtype=float)
         highs = h.to_numpy(dtype=float)
@@ -204,10 +214,27 @@ def evaluate_factor_panel(
             if not (math.isfinite(ct) and ct > 0 and math.isfinite(at) and at > 0):
                 continue
 
-            # 未来收益
+            # 未来收益（5/10/20/40/60日用于完整 IC 衰减曲线）
             fwd_5 = closes[t + 5] / ct - 1.0
+            fwd_10 = closes[t + 10] / ct - 1.0
             fwd_20 = closes[t + 20] / ct - 1.0
+            fwd_40 = closes[t + 40] / ct - 1.0
             fwd_60 = closes[t + 60] / ct - 1.0
+
+            # 传统因子（严格 <= t）
+            mom_12_1 = (closes[t - 21] / closes[t - 252] - 1.0) if closes[t - 252] > 0 else np.nan
+            rev_1m = -(ct / closes[t - 21] - 1.0) if closes[t - 21] > 0 else np.nan
+            r60 = simple_rets[t - 59 : t + 1]
+            low_vol_60 = (
+                -float(np.std(r60, ddof=1) * math.sqrt(252.0))
+                if np.isfinite(r60).all() and len(r60) >= 45
+                else np.nan
+            )
+            ma200_dist = (
+                (ct / ma200[t] - 1.0) * 100.0
+                if math.isfinite(ma200[t]) and ma200[t] > 0
+                else np.nan
+            )
 
             # 历史窗口（严格 <= t）
             win_rets_252 = simple_rets[t - 251 : t + 1]
@@ -250,8 +277,9 @@ def evaluate_factor_panel(
                 else np.nan
             )
 
-            # 残差动量与下行 Beta（与 SPY 对齐）
+            # 残差动量、126日 Beta 与下行 Beta（与 SPY 对齐）
             res_mom = np.nan
+            beta_126 = np.nan
             dn_beta = np.nan
             if spy_ret_map:
                 pairs = [
@@ -270,6 +298,9 @@ def evaluate_factor_panel(
                         if sd_e > 1e-12:
                             res_mom = float(np.sum(eps_f)) / (sd_e * math.sqrt(len(eps_f)))
                     dn_arr = arr_p[-min(len(arr_p), 126) :]
+                    varm_126 = float(np.var(dn_arr[:, 1], ddof=1))
+                    if varm_126 > 1e-12:
+                        beta_126 = float(np.cov(dn_arr[:, 0], dn_arr[:, 1], ddof=1)[0, 1] / varm_126)
                     dn_mask = dn_arr[:, 1] < 0
                     if int(dn_mask.sum()) >= 15:
                         rm_d, ri_d = dn_arr[dn_mask, 1], dn_arr[dn_mask, 0]
@@ -281,8 +312,11 @@ def evaluate_factor_panel(
                 {
                     "date": dates[t],
                     "symbol": sym,
+                    "sector": sec_info["code"],
                     "fwd_5": fwd_5,
+                    "fwd_10": fwd_10,
                     "fwd_20": fwd_20,
+                    "fwd_40": fwd_40,
                     "fwd_60": fwd_60,
                     "rsi14": rsi14[t],
                     "macd_hist_atr": macd_hist[t] / at if math.isfinite(macd_hist[t]) else np.nan,
@@ -299,6 +333,11 @@ def evaluate_factor_panel(
                     "neg_downside_beta": -dn_beta if math.isfinite(dn_beta) else np.nan,
                     "neg_yang_zhang_hv60": -float(yz60) if yz60 is not None else np.nan,
                     "neg_amihud_20d": -amihud if math.isfinite(amihud) else np.nan,
+                    "mom_12_1": mom_12_1,
+                    "rev_1m": rev_1m,
+                    "neg_low_vol_60d": low_vol_60,
+                    "neg_beta_126d": -beta_126 if math.isfinite(beta_126) else np.nan,
+                    "ma200_dist_pct": ma200_dist,
                 }
             )
 
@@ -311,12 +350,31 @@ def evaluate_factor_panel(
     factors = list(FACTOR_LABELS.keys())
     min_cs = 5 if len(included_symbols) < 15 else 15
 
+    # 基准样本池板块分布
+    sec_counts: dict[str, int] = {}
+    for sym in included_symbols:
+        code = symbol_sectors[sym]["code"]
+        sec_counts[code] = sec_counts.get(code, 0) + 1
+    total_inc = max(1, len(included_symbols))
+    universe_sectors = [
+        {
+            "code": code,
+            "label": GICS_SECTOR_LABELS.get(code, "未分类"),
+            "count": cnt,
+            "share_pct": round(cnt / total_inc * 100.0, 1),
+        }
+        for code, cnt in sorted(sec_counts.items(), key=lambda x: (-x[1], x[0]))
+    ]
+    universe_share_map = {item["code"]: item["share_pct"] / 100.0 for item in universe_sectors}
+
     ic_results: dict[str, dict[str, Any]] = {}
     if not panel.empty:
-        grouped = list(panel.groupby("date"))
+        grouped = sorted(panel.groupby("date"), key=lambda x: x[0])
+        lag_step_20d = max(1, round(20 / max(1, step)))
         for fname in factors:
             stats_by_h: dict[str, Any] = {}
-            for h_key in ("fwd_5", "fwd_20", "fwd_60"):
+            ic_decay: list[dict[str, Any]] = []
+            for h_days, h_key in ((5, "fwd_5"), (10, "fwd_10"), (20, "fwd_20"), (40, "fwd_40"), (60, "fwd_60")):
                 ics = []
                 for _, sub in grouped:
                     if len(sub) < min_cs:
@@ -329,14 +387,149 @@ def evaluate_factor_panel(
                     mean_ic = float(np.mean(arr_ic))
                     std_ic = float(np.std(arr_ic, ddof=1)) if len(arr_ic) > 1 else 0.0
                     icir = mean_ic / std_ic if std_ic > 1e-12 else 0.0
-                    stats_by_h[h_key] = {
+                    t_stat = icir * math.sqrt(len(arr_ic)) if len(arr_ic) > 1 else 0.0
+                    pos_rate = float(np.mean(arr_ic > 0.0)) * 100.0
+                    item_stat = {
                         "mean_ic": round(mean_ic, 4),
                         "icir": round(icir, 3),
+                        "t_stat": round(t_stat, 2),
+                        "pos_rate_pct": round(pos_rate, 1),
                         "n_dates": len(ics),
                     }
                 else:
-                    stats_by_h[h_key] = {"mean_ic": None, "icir": None, "n_dates": 0}
-            ic_results[fname] = {"label": FACTOR_LABELS[fname], **stats_by_h}
+                    item_stat = {"mean_ic": None, "icir": None, "t_stat": None, "pos_rate_pct": None, "n_dates": 0}
+                if h_key in ("fwd_5", "fwd_20", "fwd_60"):
+                    stats_by_h[h_key] = item_stat
+                ic_decay.append({"horizon_days": h_days, "mean_ic": item_stat["mean_ic"], "icir": item_stat["icir"]})
+
+            # 五分位收益（Q1..Q5 未来 20 日均收益）与多空价差 Q5-Q1 + 头部 20% 板块集中度
+            q_buckets: list[list[float]] = [[] for _ in range(5)]
+            top_sec_counts: dict[str, int] = {}
+            top_sec_total = 0
+            for _, sub in grouped:
+                if len(sub) < min_cs:
+                    continue
+                valid_sub = sub[np.isfinite(sub[fname]) & np.isfinite(sub["fwd_20"])]
+                if len(valid_sub) < 5:
+                    continue
+                ranks = valid_sub[fname].rank(method="first", pct=True).to_numpy(dtype=float)
+                rets20 = valid_sub["fwd_20"].to_numpy(dtype=float)
+                secs = valid_sub["sector"].tolist()
+                for idx_r, pct_r in enumerate(ranks):
+                    q_i = min(4, max(0, int(math.ceil(pct_r * 5.0)) - 1))
+                    q_buckets[q_i].append(float(rets20[idx_r]))
+                    if q_i == 4:
+                        sc = str(secs[idx_r])
+                        top_sec_counts[sc] = top_sec_counts.get(sc, 0) + 1
+                        top_sec_total += 1
+
+            quintiles = [
+                round(float(np.mean(b)) * 100.0, 2) if b else None
+                for b in q_buckets
+            ]
+            long_short_20d = (
+                round(quintiles[4] - quintiles[0], 2)
+                if (quintiles[4] is not None and quintiles[0] is not None)
+                else None
+            )
+
+            # 因子换手率（20日间隔截面秩自相关：turnover = 1 - autocorr）
+            autocorrs: list[float] = []
+            for gi in range(len(grouped) - lag_step_20d):
+                sub_a = grouped[gi][1][["symbol", fname]].dropna()
+                sub_b = grouped[gi + lag_step_20d][1][["symbol", fname]].dropna()
+                merged = sub_a.merge(sub_b, on="symbol", suffixes=("_a", "_b"))
+                if len(merged) >= min_cs:
+                    r_ac = _spearman(
+                        merged[f"{fname}_a"].to_numpy(dtype=float),
+                        merged[f"{fname}_b"].to_numpy(dtype=float),
+                        min_samples=min_cs,
+                    )
+                    if r_ac is not None:
+                        autocorrs.append(r_ac)
+            rank_autocorr = round(float(np.mean(autocorrs)), 3) if autocorrs else None
+            rank_turnover_pct = (
+                round(max(0.0, (1.0 - float(np.mean(autocorrs))) * 100.0), 1)
+                if autocorrs
+                else None
+            )
+
+            # 分板块 RankIC（板块内至少 3 只有效标的）
+            sector_ic_list: list[dict[str, Any]] = []
+            for sec_item in universe_sectors:
+                sc = sec_item["code"]
+                if sec_item["count"] < 3:
+                    continue
+                s_ics: list[float] = []
+                for _, sub in grouped:
+                    s_sub = sub[sub["sector"] == sc]
+                    if len(s_sub) < 3:
+                        continue
+                    ic_s = _spearman(
+                        s_sub[fname].to_numpy(dtype=float),
+                        s_sub["fwd_20"].to_numpy(dtype=float),
+                        min_samples=3,
+                    )
+                    if ic_s is not None:
+                        s_ics.append(ic_s)
+                if s_ics:
+                    arr_s = np.asarray(s_ics, dtype=float)
+                    m_s = float(np.mean(arr_s))
+                    sd_s = float(np.std(arr_s, ddof=1)) if len(arr_s) > 1 else 0.0
+                    sector_ic_list.append(
+                        {
+                            "sector_code": sc,
+                            "sector_label": sec_item["label"],
+                            "symbol_count": sec_item["count"],
+                            "mean_ic": round(m_s, 4),
+                            "icir": round(m_s / sd_s if sd_s > 1e-12 else 0.0, 3),
+                            "n_dates": len(s_ics),
+                        }
+                    )
+
+            # Top-20% 信号板块集中度（HHI 与超配倍数）
+            top_shares: list[dict[str, Any]] = []
+            hhi = 0.0
+            for sc, cnt in sorted(top_sec_counts.items(), key=lambda x: (-x[1], x[0])):
+                sh = cnt / max(1, top_sec_total)
+                hhi += sh * sh
+                base_sh = universe_share_map.get(sc, 0.0)
+                ow = (sh / base_sh) if base_sh > 1e-6 else None
+                top_shares.append(
+                    {
+                        "sector_code": sc,
+                        "sector_label": GICS_SECTOR_LABELS.get(sc, "未分类"),
+                        "share_pct": round(sh * 100.0, 1),
+                        "universe_share_pct": round(base_sh * 100.0, 1),
+                        "overweight_ratio": round(ow, 2) if ow is not None else None,
+                    }
+                )
+            dom = top_shares[0] if top_shares else None
+            conc_flag = bool(
+                dom
+                and dom["share_pct"] >= 45.0
+                and (dom["overweight_ratio"] or 0.0) >= 1.35
+            )
+            sector_concentration = {
+                "hhi": round(hhi, 3) if top_sec_total > 0 else None,
+                "dominant_sector": dom["sector_label"] if dom else None,
+                "dominant_share_pct": dom["share_pct"] if dom else None,
+                "dominant_overweight": dom["overweight_ratio"] if dom else None,
+                "concentrated": conc_flag,
+                "top_sectors": top_shares[:5],
+            }
+
+            ic_results[fname] = {
+                "label": FACTOR_LABELS[fname],
+                **stats_by_h,
+                "ic_decay": ic_decay,
+                "quintiles_20d_pct": quintiles,
+                "long_short_20d_pct": long_short_20d,
+                "rank_autocorr_20d": rank_autocorr,
+                "rank_turnover_20d_pct": rank_turnover_pct,
+                "sector_ic": sector_ic_list,
+                "sector_concentration": sector_concentration,
+            }
 
     # 平均截面两两相关性矩阵，量化旧指标共线冗余
     corr_sum = np.zeros((len(factors), len(factors)), dtype=float)
@@ -381,12 +574,15 @@ def evaluate_factor_panel(
         }
 
     return {
+        "available": bool(ic_results),
         "rule_version": RULE_VERSION,
         "market": "US",
+        "included_symbols": included_symbols,
         "included_symbols_count": len(included_symbols),
         "skipped_leveraged_count": len(skipped_leveraged),
         "panel_observations": int(len(panel)),
         "min_cross_section": min_cs,
+        "universe_sectors": universe_sectors,
         "factor_ic": ic_results,
         "top_collinear_pairs": top_collinear[:15],
         "trailing_stop_comparison": {

@@ -311,11 +311,12 @@ def test_api_horizon_matrix_legacy_compat_and_lan_403(tmp_path):
     with TestClient(app) as client:
         assert client.get("/api/bootstrap").status_code == 200
 
-        # 1) 策略目录包含 9 套内置策略，已移除旧版 3 行表达式 custom_script
+        # 1) 策略目录包含 10 套内置策略，已移除旧版 3 行表达式 custom_script
         cat = client.get("/api/backtest/strategies").json()
         ids = [item["id"] for item in cat["strategies"]]
-        assert len(ids) == 9
+        assert len(ids) == 10
         assert set(ids) == {item["id"] for item in STRATEGY_CATALOG}
+        assert "cross_section_rotation" in ids
         assert "custom_script" not in ids
 
         # 2) 多起点回测矩阵 API + 本地缓存复用

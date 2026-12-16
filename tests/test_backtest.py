@@ -409,7 +409,8 @@ def test_backtest_api_portfolios_isolation_cache_clear_and_lan_boundary(tmp_path
         ids = [item["id"] for item in cat_data["strategies"]]
         assert len(ids) == len(set(ids))
         assert set(ids) == {item["id"] for item in STRATEGY_CATALOG}
-        assert len(ids) == 9
+        assert len(ids) == 10
+        assert "cross_section_rotation" in ids
         assert "custom_script" not in ids
         assert len(cat_data["overlays"]) == 7
 

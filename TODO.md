@@ -53,9 +53,9 @@
 |---|---|---|---|
 | **阶段 1（已完成 · `v1.1.0`）** | **`v1.1.0` 移动适配、局域网配对与研判底座升级** | ① 手机竖屏比例兼容；② 局域网访问做成设置内一键开关 + 类 OpenCode 配对与设备记忆；③ 亏损公司（`PE <= 0`）分层估值与风控；④ 板块热力图与行业轮动融入宏观走势判断；⑤ 补齐港/A 股状态标签 | 已全部落地验收；手机随身看盘与 11 大 GICS 板块底座可直接复用于后续回测与选股 |
 | **阶段 1.5（已完成 · `v1.1.5`）** | **`v1.1.5` / `macro-1.2.0` 黑天鹅冲击诊断与波动率状态防御** | 应对 BTC / AI / 黄金 / 美债等跨大类消息面黑天鹅与剧烈波动：跨资产共振雷达与相关性突变、波动率期限结构（`VIX/VIX3M`）与 `HV10/HV60` 状态切换、单日巨震「防接飞刀」冷静期护栏、组合隐形同源风险诊断及定量→Agent 归因分工 | 已全部落地验收；严格因果不搞黑箱新闻打分，同步为阶段 2 回测避险层与阶段 3 选股提供尾部护栏 |
-| **阶段 2（一期 + 二期核心 + 多起点矩阵与 Agent 操控已完成 · `v1.2.0`）** | **`v1.2.0` / `bt-1.1.0` 独立页面：策略与回测工作台** | 彻底独立于看盘指标页；集成 9 套内置实战/对照策略、7 项学术/宏观增强层、多方案 PK 配方卡、「多起点回测」多周期矩阵看板与本机 Agent 实时操控接口（旧版受限 3 行表达式已移除，统一演进至阶段 2.8 自由 Python 脚本引擎） | 一期、二期核心、多起点看板与本机 Agent 联动已验收落地（含波浪/宏观/拆股/252日预热一致性修复） |
-| **阶段 2.5（已完成 · `v1.2.5`）** | **`v1.2.5` / `hist-1.0.0` 长桥历史 K 线额度治理与免代理直连多源底座** | ① 按持仓/收藏/常看热度四级分层调度与懒加载，冻结跨月冷标的；② 接入大陆免代理直连公开前复权日线源（东方财富主 + 腾讯热备），分流宏观 22 只 ETF、A/港股、回测临时标的及 `301607` 满额降级 | 已全部落地验收；彻底缓解长桥月度去重历史 K 线额度瓶颈，严守单标的不跨源混拼与收盘因果门禁，为后续开放式脚本与选股扫描铺平数据底座 |
-| **阶段 2.8（规划中 · `v1.2.8`）** | **`v1.2.8` / `bt-2.0.0` 开放式 Python 策略引擎、真实资金费率与 Agent 迭代研究平台** | 程序只提供统一只读数据源与严格因果回测撮合引擎；允许直接编写本地 `.py` 策略脚本自由选标的、调用/新建任意指标、连续动态控仓与跨标的轮动，并引入真实资金量与多市场精细手续费/滑点模型，专为本机 Agent 多轮迭代研究服务 | 承接阶段 2.5 多源历史底座与本机 Agent 操控接口；默认纯多头无杠杆，子进程沙箱 + 自动尾部篡改零未来函数体检门禁 + 本地实验账本 |
+| **阶段 2（已完成 · `v1.2.0`）** | **`v1.2.0` / `bt-1.2.0` 独立页面：策略与回测工作台** | 彻底独立于看盘指标页；集成 10 套内置策略（含 `cross_section_rotation` 多股横截面轮动）、7 项学术/宏观增强层、多方案 PK 配方卡、「多起点回测」矩阵、「因子体检」20 因子分板块集中度诊断与本机 Agent 实时操控接口 | 一期、二期、三期及多起点/Agent 联动已全部落地验收（含 Amihud 冲击滑点与 FRED `DTB3` 无风险利率） |
+| **阶段 2.5（已完成 · `v1.2.5`）** | **`v1.2.5` / `hist-1.0.0` 长桥历史 K 线额度治理与免代理直连多源底座** | ① 按持仓/收藏/常看热度四级分层调度与懒加载，冻结跨月冷标的；② 接入大陆免代理直连公开前复权日线源（东方财富主 + 腾讯热备），分流宏观 22 只 ETF、A/港股、回测临时标的及 `301607` 满额降级 | 已全部落地验收；彻底缓解长桥月度去重历史 K 线额度瓶颈，严守单标的不跨源混拼与收盘因果门禁，为开放式脚本与选股扫描铺平数据底座 |
+| **阶段 2.8（已完成 · `v1.2.8`）** | **`v1.2.8` / `bt-2.0.0` 开放式 Python 策略引擎、真实资金费率与 Agent 迭代研究平台** | 程序只提供统一只读数据源与严格因果回测撮合引擎；允许直接编写本地 `.py` 策略脚本自由选标的、调用/新建任意指标、连续动态控仓与跨标的轮动，并引入真实资金量与多市场精细手续费/滑点模型，专为本机 Agent 多轮迭代研究服务 | 已全部落地验收；默认纯多头无杠杆，三层隔离短生命周期子进程沙箱 + 自动尾部篡改零未来函数体检门禁 + 本地实验账本 + 13 类 Agent 操控动作 |
 | **阶段 3（选股闭环）** | **`v1.3.0` / `screen-1.0.0` 独立页面：可解释选股发现工作台** | 独立选股页，提供外行一键场景预设 + 正交因子筛选 + **指标板块集中度诊断与行业中性防扎堆模式**，透明展示命中证据与风险项 | 复用阶段 1 板块分类与热力底座及阶段 2.5 多源历史底座，与看盘页、回测页形成 `选股 → 板块集中度核查 → 回测检验 → 收藏跟踪` 闭环 |
 | **持续项** | **技术债清零与长周期实盘核验** | 管理回测缓存分区磁盘占用、跨月核验长桥 OAuth 续期与双官方 Agent 实盘体验 | 穿插在各版本收尾验证执行 |
 
@@ -270,14 +270,14 @@
   - **组合层扩展预留与「多起点回测」看板（`run_horizon_matrix` + `POST /api/backtest/horizons` + `HorizonMatrixView.tsx`）**：为 `StrategyPortfolioItem` 预留向后兼容的 `strategy_version`、`effective_start_date`、`effective_end_date` 字段；新增与单次回测并列的「多起点回测」矩阵视图（`3/6/12/24/36/60/120` 个月与完整样本、逐月滚动/首月锚定不重叠、单边成本敏感度、7 状态高对比度矩阵与图例、本地因果复用缓存、单格详情与一键跳转同窗 K 线复盘 / 预填前瞻组合草稿）；
   - **本机 Agent 策略工作台实时操控接口与界面联动（`GET /api/backtest/workbench[/schema]` + `POST /api/backtest/workbench/action` + WebSocket 实时唤醒）**：向本机 Agent 开放严格模拟隔离的操控动作，动作完成后即时唤醒 `/api/stream` 推送轻量 `workbench_meta` 版本号，前端自动跳转至 `#/backtest`、同步全部参数与图表/多起点矩阵/PK 配方卡结果，并在工作台顶部展示「Agent 实时操控状态条 + 可展开操作时间线」与一键复制「Agent 接口」抽屉；局域网访问全部返回 `403` 且 `_for_lan` 剥离 `workbench_meta`，严格零实盘污染（旧版受限 3 行表达式自定义脚本已移除，统一由阶段 2.8 开放式 Python 策略引擎承接）。
 
-- [ ] **三期（`bt-1.2.0` 横截面轮动与分板块因子体检工具）**
-  - 新增「多股轮动策略」（作为进阶卡片）：每月按 12-1 动量（Jegadeesh & Titman 1993）/ 低波动（Ang et al. 2006）/ 残差动量对自选标的池排序并持有前 N 只，可选双动量过滤（Antonacci 2014）；
-  - 回测页内嵌「因子体检」子视图：扩展 `factor_eval.py`，补充传统因子（12-1 动量、1 月反转、低波动、低 Beta、MA200 距离），输出 RankIC / ICIR / IC 衰减 / 五分位收益 / 多空价差 / 因子换手，并**新增按板块拆解的 RankIC 与信号集中度归因检验**（检验指标是否只在科技等特定板块集中有效）；
-  - 可选开启 `Amihud` 动态冲击滑点与 FRED `DTB3` 实际无风险利率替代固定无风险利率。
+- [x] **三期（`bt-1.2.0` 横截面轮动与分板块因子体检工具，已完成）**
+  - 新增「多股轮动策略」（`cross_section_rotation`）：每月按 12-1 动量（Jegadeesh & Titman 1993）/ 低波动（Ang et al. 2006）/ 残差动量对自选标的池排序并持有前 N 只，可选双动量绝对趋势过滤（Antonacci 2014），附完整尾部篡改零未来函数门禁；
+  - 回测页内嵌「因子体检」子视图（`FactorAuditView.tsx` + `POST /api/backtest/factor-audit`）：扩展 `factor_eval.py` 至 20 项因子（补充 `mom_12_1`、`rev_1m`、`neg_low_vol_60d`、`neg_beta_126d`、`ma200_dist_pct`），输出 RankIC / ICIR / t 统计 / 5 点 IC 衰减（5/10/20/40/60d）/ 五分位收益与多空价差 / 20 日秩换手，并**新增按板块拆解的 RankIC 与 Top-20% 板块集中度（HHI / 超配倍数）归因检验**；
+  - 接入 FRED `DTB3`（3 个月美债实际无风险利率，FRED 序列扩至 16 条）与 `Amihud` 动态流动性冲击滑点。
 
-- [ ] **每期统一收尾与诚实边界**
-  - 全量验证门禁：`uv run ruff check signaldesk tests`、`uv run pytest -q`（**必须包含全策略与全增强层的尾部篡改零未来函数不变量测试全部通过**）、CSS 最小字号审计 `bad=0`、`npm run build`，并在桌面（`1440×810` / `1280×720`）及手机竖屏下完成浏览器视觉与交互验收；
-  - 同步更新 [README.md](README.md)、[docs/signals.md](docs/signals.md)（补充 `bt-1.0.0` 完整口径）与 [docs/verification.md](docs/verification.md)；
+- [x] **每期统一收尾与诚实边界（已完成）**
+  - 全量验证门禁：`uv run ruff check signaldesk tests`、`uv run pytest -q`（**包含全策略、横截面轮动与 Python 沙箱脚本的尾部篡改零未来函数不变量测试全部通过**）、CSS 最小字号审计 `bad=0`、`npm run build`，并在桌面（`1440×810` / `1280×720`）及手机竖屏（`390×844`）完成浏览器视觉与交互验收；
+  - 同步更新 [README.md](README.md)、[docs/signals.md](docs/signals.md)、[docs/agent-workbench-api.md](docs/agent-workbench-api.md) 与 [docs/verification.md](docs/verification.md)；
   - 界面底部常驻简洁透明边界说明：有效历史样本约 3–4 年（受券商单次 1,000 根前复权日线窗口约束）、存在幸存者偏差、刻意不做黑箱参数自动寻优、前复权近似含息回报、因缺历史逐日财报数据未在回测中使用历史估值/质量因子、所有结果仅作客观复盘参考不构成投资建议。
 
 ---
@@ -317,52 +317,49 @@
 
 ---
 
-### 阶段 2.8（规划中）：开放式 Python 策略引擎、真实资金/手续费建模与 Agent 迭代研究平台（`v1.2.8` / `bt-2.0.0`）
+### 阶段 2.8（已完成）：开放式 Python 策略引擎、真实资金/手续费建模与 Agent 迭代研究平台（`v1.2.8` / `bt-2.0.0`）
 
-> **核心定位：SignalDesk 只做「统一只读数据源 + 严格因果撮合与成本引擎 + 实时可视化画布」，策略代码彻底交由本地 Python 脚本自由发挥，专为本机 Agent（Antigravity / Codex / Claude Code 等）高效开展多轮研究迭代服务。**
+> **核心定位：SignalDesk 只做「统一只读数据源 + 严格因果撮合与成本引擎 + 实时可视化画布」，策略代码彻底交由本地 Python 脚本自由发挥，专为本机 Agent（Antigravity / Codex / Claude Code 等）高效开展多轮研究迭代服务。本阶段 Phase A–D 已全部完成实现，通过独立安全/因果审计修复、全量回归单测及三视口浏览器验收。**
 
 #### 2.8.1 Phase A：通用组合撮合底座、统一只读 `DataPortal` 与真实资金/手续费模型
-- [ ] **通用目标权重撮合器（`simulate_target_weights`）**：
-  - 从 `backtest.py` 抽离通用多标的组合撮合引擎：不限定策略内部计算逻辑，只接收脚本在 `T` 日收盘输出的目标仓位字典 `{symbol: target_weight}`（默认纯多头无杠杆：`0 <= w <= 1` 且 `sum(w) <= 1.0`，剩余自动留现金），统一在 **`T+1` 开盘价**执行部分加减仓、跨标的资金流转与跨市场休市顺延；
-  - 统一输出净值曲线、回撤、换手、逐股成交明细、**每日标的权重与现金占比堆叠序列**及可选脚本绘图指标序列。
-- [ ] **真实资金量（`initial_capital`）与多市场精细手续费/滑点模型**：
-  - 支持配置真实初始资金量（如 `\$10,000` / `\$100,000` / `¥100,000`）与交易股数取整模式（美股支持**整股取整**或**碎股模式**、港股/A 股支持按**整手/100 股**向下取整，真实反映小资金买不起高价股或仓位凑整带来的资金闲置）；
-  - 在原有固定基点（`bps`）模式基础上，新增**真实市场阶梯费率模板**与自定义费率配置：
-    - **美股模板**：按股佣金 + 平台费 + 最低单笔收费（例如每笔最低 `\$1.99`）+ 卖出 SEC/TAF 规费，避免小资金高频小额调仓被简单 `10 bps` 严重低估；
-    - **港股模板**：按成交额佣金（含最低单笔）+ 平台费 + 印花税 + 交易征费与结算费；
-    - **沪深 A 股模板**：双边券商佣金（含最低 `¥5`）+ 卖出印花税 + 过户费；
-  - 支持可选**滑点与流动性冲击模型**（固定 bps 滑点或基于日均成交额 / `Amihud` 的动态冲击滑点）以及可选**现金无风险利息**（如按 FRED `DTB3` 估算闲置现金收益，默认关闭保持严格对照）。
-- [ ] **统一只读数据门户（`DataPortal`）**：
-  - 封装 `ensure_backtest_frame()`、阶段 2.5 免代理多源历史日线与拆股/异常 OHLC 质检；
-  - 向脚本一次性提供原始前复权 OHLCV、系统已有全部因果指标（`fusion-2.0.0` / 波浪通道 / 筹码点位 / 学术因子 / 宏观六分项与 11 板块广度），支持跨标的读取与基准对照。
+- [x] **通用目标权重撮合器（`signaldesk/execution.py::simulate_target_weights`）**：
+  - 抽离通用多标的组合撮合引擎：不限定策略内部计算逻辑，只接收在 `T` 日收盘输出的目标仓位字典 `{symbol: target_weight}`（非调仓日传入 `None` 保持自然仓位漂移、默认纯多头无杠杆 `0 <= w <= 1` 且 `sum(w) <= 1.0`，剩余自动留现金），统一在 **`T+1` 开盘价**执行部分加减仓、跨标的资金流转与跨市场休市顺延；
+  - 统一输出净值曲线、回撤、换手、逐股成交明细、**每日标的权重与现金占比堆叠序列（`weights_history`）**、**真实资金/费用汇总（`capital_summary`）**及脚本自定义绘图序列（`plot_series`）。
+- [x] **真实资金量（`initial_capital`）与多市场精细手续费/滑点模型**：
+  - 支持配置真实初始资金量（默认 `\$100,000`，支持任意正资金量）与交易股数取整模式（碎股 `fractional` / 整股 `whole` / 港A股整手 `lot`，并从券商静态资料缓存提取可选 `lot_size`）；
+  - 新增**真实市场阶梯费率模板**与自定义费率配置（`fixed_bps` / `us_tiered` / `hk_tiered` / `cn_a_share` / `auto` / `custom`）：
+    - **美股模板（`us_tiered`）**：按股佣金 + 平台费 + 最低单笔收费 + 卖出 SEC/TAF 规费；
+    - **港股模板（`hk_tiered`）**：按成交额佣金（含最低单笔）+ 平台费 + 印花税 + 交易征费与结算费；
+    - **沪深 A 股模板（`cn_a_share`）**：双边券商佣金（含最低 `¥5`）+ 卖出印花税 + 过户费；
+  - 支持可选**滑点与流动性冲击模型**（`none` / `fixed_bps` / `amihud`）以及可选 **FRED `DTB3` 无风险利率**（用于 Sharpe/Sortino/CAPM 超额收益基准及可选闲置现金生息 `cash_interest_dtb3`）。
+- [x] **统一只读数据门户**：
+  - 复用 `ensure_backtest_frame()`、阶段 2.5 免代理多源历史日线与拆股/异常 OHLC 质检；
+  - 向脚本一次性提供原始前复权 OHLCV、系统已有因果指标（`fusion-2.0.0` / 波浪通道 / 筹码点位 / 学术因子 / 宏观六分项与 11 板块广度），支持跨标的读取与基准对照。
 
 #### 2.8.2 Phase B：本地 `.py` 自由策略脚本协议、子进程安全沙箱与自动零未来函数体检
-- [ ] **自由 Python 策略脚本协议（支持直接写本地 `.py` 文件）**：
-  - 约定本机专属策略目录（默认 `%LOCALAPPDATA%\SignalDesk\strategies\*.py`，受 `SIGNALDESK_DATA_DIR` 覆盖，不入 Git），同时支持**直接引用本地 `.py` 文件名运行**（方便本地 IDE、Antigravity、Codex 直接读写编辑与版本管理）以及**通过 HTTP 直接提交代码文本运行**；
-  - 提供极简两段式生命周期契约：
-    - `UNIVERSE` / `WARMUP_BARS`：脚本自由声明候选标的池或动态筛选；
-    - `compute_indicators(data)`（可选）：允许用 `numpy` / `pandas` / `ta` / `signaldesk.operators` 自由调用已有指标或新建任意自定义指标（支持跨标的比值与横截面因子）；
-    - `on_bar(ctx)`：每个交易日 `T` 收盘触发，`ctx` 物理切片严格仅暴露 `<= T` 的历史数据，脚本自由返回 `{symbol: target_weight}`（以及可选 `reasons` 调仓原因与 `plot_series` 自定义绘图线）。
-- [ ] **独立短生命周期子进程沙箱（`signaldesk/script_runner.py`）**：
-  - 严禁在 FastAPI 主进程直接 `exec()`；每次执行在独立子进程中运行，环境严格经 `safe_child_environment()` 剥离所有券商/QQ/Vault 凭据变量，仅传入只读脱敏行情快照；
-  - 前置 AST 导入白名单（仅允许 `math / statistics / numpy / pandas / ta / signaldesk.operators`，拦截 `os / subprocess / socket / httpx / open / pathlib` 等系统与网络 IO）；
-  - 强制执行超时强杀（单次 `15s` / 多起点 `45s`）与内存保护；严格仅限 `127.0.0.1` 本机运行，局域网一律 `403`。
-- [ ] **自动「尾部篡改零未来函数体检门禁（`causality_check`）」**：
-  - 在校验与正式评估脚本时自动选取截断点 `K`，将 `K` 之后的未来 K 线删掉/暴涨/暴跌后重跑同一脚本，逐日断言 `[0 : K]` 区间内脚本输出的所有 `target_weights` 比特级一致（`diff <= 1e-12`）；一旦检测到未来函数泄露即直接标红阻断，并向 Agent 精准回报首次偏移的日期与标的；
-  - 无缝接入 `run_horizon_matrix()`，让任意自由 Python 策略脚本都能一键跑 `3/6/12/24/36/60/120` 个月多起点稳健性矩阵。
+- [x] **自由 Python 策略脚本协议（支持直接写本地 `.py` 文件）**：
+  - 约定本机专属策略目录（默认 `%LOCALAPPDATA%\SignalDesk\strategies\*.py`，受 `SIGNALDESK_DATA_DIR` 覆盖，不入 Git），内置 3 套精选起步模板（`dual_momentum_rotation.py`、`vol_managed_trend.py`、`macro_barbell_adaptive.py`），同时支持**直接引用本地 `.py` 文件名运行**与**通过 HTTP 提交代码文本运行**；
+  - 实现极简两段式生命周期契约：`UNIVERSE` / `WARMUP_BARS`、`compute_indicators(data)`（可选）与 `on_bar(ctx)`（物理闭包切片 `BarContext` 仅暴露 `<= T` 历史，支持返回 `None` 保持自然漂移或 `{symbol: weight}` / `{"weights": ..., "reasons": ..., "plot_series": ...}`）。
+- [x] **三层加固独立短生命周期子进程沙箱（`signaldesk/script_runner.py` + `signaldesk/_script_worker.py`）**：
+  - 严禁在 FastAPI 主进程直接 `exec()`；每次执行在独立子进程中运行，环境经 `strategy_worker_environment()` 彻底剥离券商/QQ/Vault、全部 LLM API Key 及 `APPDATA`/`LOCALAPPDATA`/`USERPROFILE`；
+  - 前置 AST 白名单拦截所有双下划线属性、帧逃逸、危险导入与 `pd.io`/`np.ctypeslib`/IO 方法；子进程在 `exec()` 前安装不可撤销 CPython `sys.addaudithook` 阻断 `subprocess.*`/`socket.*`/`ctypes.*`/`os.system`、文件写入与非标准库路径读取；
+  - 强制执行超时强杀（单次 `15s` / 多起点 `45s`）；全部相关路由严格仅限 `127.0.0.1` 本机，局域网一律 `403`。
+- [x] **自动「尾部篡改零未来函数体检门禁（`causality_check`）」与多起点矩阵打通**：
+  - 自动选取预热后截断点 `K`，将 `K` 之后未来 K 线截断/暴涨 10 倍/暴跌 90% 后重跑同一脚本，逐日同时比对 `target_weights` 与 `compute_indicators` 摘要（防假绿灯），一旦发现偏移立刻标红阻断并精准回报首次偏移日期与标的；
+  - 无缝接入 `run_python_horizon_matrix()`，支持任意自由 Python 脚本一键跑多起点多周期矩阵（每格独立状态起算与真实买入持有对照）。
 
 #### 2.8.3 Phase C：Agent 迭代研究接口与本地实验账本
-- [ ] **工作台控制面扩展**：
-  - `/api/backtest/workbench/action` 新增 `list_scripts`、`run_python_script`（支持传 `script_file` 或 `script_code` + `initial_capital` + `fee_model`）、`check_causality`、`compare_experiments` 等动作，结果经 WebSocket 实时推送到浏览器；
-  - 同步更新 `docs/agent-workbench-api.md` 与 `GET /api/backtest/workbench/schema`，沉淀本机 Agent 迭代研究标准工作流。
-- [ ] **本地研究实验账本（`backtest_experiments`）与防过拟合预警**：
-  - 自动持久化每轮迭代的脚本内容/文件哈希、研究假设（`hypothesis`）、资金与费率设置、因果体检结果、全区间/样本外/多起点双达标率与换手成本损耗；
-  - 自动累计同一标的池的试错轮次（Trial Count），试错过多时给出多重检验 / Deflated Sharpe 过拟合风险预警；支持一键拉取任意两轮实验进「多方案 PK」或一键回滚代码。
+- [x] **工作台控制面扩展**：
+  - `/api/backtest/workbench/action` 新增 `list_scripts`、`run_python_script`、`check_causality`、`run_factor_audit`、`compare_experiments`（总计 13 类动作），并新增 10 个本机专用 REST 端点（`/api/backtest/scripts*`、`/api/backtest/run-python`、`/api/backtest/check-causality`、`/api/backtest/factor-audit`、`/api/backtest/experiments*`，局域网全部 `403`），结果经 WebSocket 实时推送到浏览器；
+  - 同步更新 [docs/agent-workbench-api.md](docs/agent-workbench-api.md) 与 `GET /api/backtest/workbench/schema`。
+- [x] **本地研究实验账本（`backtest_experiments`）与防过拟合预警**：
+  - 在 SQLite 新增 `backtest_experiments` 表自动记录每次 Python 策略迭代的代码/哈希、研究假设（`hypothesis`）、资金与费率设置、因果体检状态、全区间/样本外表现与成本损耗；
+  - 自动累计同一标的池的试错轮次（Trial Count）并在试错过多时给出多重检验过拟合警示；支持多选 2–4 条实验一键同屏 PK 或一键回滚代码到编辑器。
 
 #### 2.8.4 Phase D：前端可视化与迭代面板升级
-- [ ] **自由 Python 脚本工作台视图**：
-  - 策略区新增「本地 Python 脚本」管理入口（列出 `strategies/*.py` 文件、支持查看/编辑代码、切换资金量与真实市场费率模板、显示「零未来函数体检通过」绿灯徽章）；
-  - 右侧主画布新增 **「每日标的权重与现金堆叠面积图」**、**「脚本自建指标叠加副图」**、**「真实资金净值/手续费明细」** 与 **「Agent 实验迭代时间线」**。
+- [x] **自由 Python 脚本工作台视图**：
+  - 左侧策略区新增 `[ 内置 (10) | Python 脚本 ]` 切换、真实资金量/市场费率模板/取整/滑点/`DTB3` 开关与 `PythonScriptPanel.tsx`（本地 `.py` 管理、3 套模板、代码编辑器、研究假设、独立「未来函数体检」与绿/红灯徽章）；
+  - 右侧主画布新增 `WeightStackChart.tsx`（真实资金费用条 + 每日标的权重与现金堆叠面积图 + 脚本自建 `plot_series` 副图）、`FactorAuditView.tsx`（20 因子表 + IC 衰减图 + 五分位图 + 板块集中度归因）与 `ExperimentLedgerView.tsx`（实验台账、防过拟合提示、多选 PK 与一键回滚）。
 
 ---
 

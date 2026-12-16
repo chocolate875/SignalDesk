@@ -15,6 +15,8 @@ from .backtest import (
     BACKTEST_VERSION,
     OVERLAY_SPECS,
     STRATEGY_CATALOG,
+    _compute_period_metrics,
+    _in_out_sample_diagnosis,
     compare_backtests,
     prepare_symbol_data,
     run_backtest,
@@ -24,7 +26,9 @@ from .broker_oauth import BrokerOAuth, OAuthError
 from .calendar import NY, bar_end, calendar, latest_expected_end, session_for
 from .codex_bridge import CodexBridge
 from .events import EventEngine
+from .execution import FEE_MODEL_LABELS, SHARE_ROUNDING_LABELS, SLIPPAGE_MODE_LABELS
 from .extended_hours import summarize_extended_hours
+from .factor_eval import evaluate_factor_panel
 from .factors import compute_academic_factors, compute_portfolio_correlation_risk
 from .forecast import classify_unprofitable_profile, compute_forecast
 from .history_sources import (
@@ -49,7 +53,12 @@ from .models import (
     BacktestOverlayOptions,
     BacktestRequest,
     BacktestWorkbenchActionRequest,
+    ExperimentCompareRequest,
+    FactorAuditRequest,
     HorizonMatrixRequest,
+    PythonCausalityCheckRequest,
+    PythonScriptSaveRequest,
+    PythonStrategyRunRequest,
     RuleSettings,
     Settings,
     StrategyPortfolio,
@@ -59,6 +68,17 @@ from .models import (
 from .notifications import NotificationDispatcher
 from .providers import LongPortFeed, probe_fastest_broker_domain
 from .research import fetch_comex_gold, fetch_curve, gold_context, research_context
+from .script_runner import (
+    delete_local_script,
+    list_local_scripts,
+    read_local_script,
+    resolve_script_source,
+    run_causality_check,
+    run_python_horizon_matrix,
+    run_python_strategy,
+    save_local_script,
+    validate_python_script_ast,
+)
 from .security import Vault
 from .storage import Store
 from .wave_trend import compute_wave_trend
@@ -2298,7 +2318,7 @@ class Monitor:
         for symbol, incoming in updates.items():
             previous = self.valuations.get(symbol, {})
             current = {**previous, **incoming} if incoming.get("refresh_failed") else dict(incoming)
-            for field in ("currency", "name_cn", "name_en", "board", "profile_fetched_at"):
+            for field in ("currency", "name_cn", "name_en", "board", "lot_size", "profile_fetched_at"):
                 if previous.get(field) and not current.get(field):
                     current[field] = previous[field]
             current["checked_at"] = utcnow().isoformat()
@@ -2900,8 +2920,20 @@ class Monitor:
             "version": BACKTEST_VERSION,
             "strategies": STRATEGY_CATALOG,
             "overlays": OVERLAY_SPECS,
+            "fee_models": [{"id": k, "label": v} for k, v in FEE_MODEL_LABELS.items()],
+            "share_roundings": [{"id": k, "label": v} for k, v in SHARE_ROUNDING_LABELS.items()],
+            "slippage_modes": [{"id": k, "label": v} for k, v in SLIPPAGE_MODE_LABELS.items()],
             "disclaimer": BACKTEST_DISCLAIMER,
         }
+
+    def _lot_sizes_lookup(self) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for sym, val in (self.valuations or {}).items():
+            if isinstance(val, dict):
+                ls = val.get("lot_size")
+                if isinstance(ls, (int, float)) and int(ls) > 0:
+                    out[sym] = int(ls)
+        return out
 
     def backtest_cache_stats(self) -> dict:
         live_stat = self.store.bar_source_stats("backtest-live")
@@ -3123,7 +3155,7 @@ class Monitor:
                 benchmarks.add("QQQ.US")
             elif r.benchmark == "60_40":
                 benchmarks.add("IEF.US")
-            if r.overlays.macro_headwind_defense:
+            if r.overlays.macro_headwind_defense or r.use_dtb3_rf or r.cash_interest:
                 need_macro = True
 
         frames_by_symbol: dict[str, object] = {}
@@ -3159,6 +3191,7 @@ class Monitor:
             [resolved], mode
         )
         names = self._names_lookup(mode)
+        lot_sizes = self._lot_sizes_lookup()
         result = await asyncio.to_thread(
             run_backtest,
             resolved,
@@ -3166,6 +3199,7 @@ class Monitor:
             benchmark_frames=benchmark_frames,
             fred_bundle=fred_bundle,
             names_by_symbol=names,
+            lot_sizes=lot_sizes,
         )
         if missing_reasons:
             result["missing_reasons"] = missing_reasons
@@ -3211,6 +3245,59 @@ class Monitor:
         """运行多起点、多时间尺度回测矩阵，并在本机复用日线、因果指标与矩阵结果缓存。"""
         mode = self.settings.mode
         resolved = req
+
+        # 支持 bt-2.0.0 自由 Python 策略脚本直跑多起点矩阵
+        if resolved.script_file or (resolved.script_code and resolved.script_code.strip()):
+            code, _, _ = resolve_script_source(
+                self.store.directory,
+                script_file=resolved.script_file,
+                script_code=resolved.script_code,
+            )
+            ast_info = validate_python_script_ast(code)
+            raw_syms = [normalize_symbol(s) for s in (resolved.symbols or ast_info["declared_universe"])]
+            symbols_py = list(dict.fromkeys(s for s in raw_syms if s))[:24]
+            if not symbols_py:
+                raise ValueError("请指定标的池或在脚本中声明 UNIVERSE = [...]")
+            frames_by_symbol_py: dict[str, object] = {}
+            for sym in symbols_py:
+                fr = await self.ensure_backtest_frame(sym, mode=mode)
+                if fr is not None:
+                    frames_by_symbol_py[sym] = fr
+            bm_py: dict[str, object] = {}
+            with self.frame_lock:
+                for bm_k, bm_df in self.macro_frames.items():
+                    if bm_k[0] == mode and bm_df is not None and not bm_df.empty:
+                        bm_py[bm_k[1]] = bm_df
+            if "SPY.US" not in bm_py:
+                spy_df = await self.ensure_backtest_frame("SPY.US", mode=mode)
+                if spy_df is not None:
+                    bm_py["SPY.US"] = spy_df
+            fred_py = demo_fred_bundle(utcnow()) if mode == "demo" else self.store.get("macro-fred:live")
+            return await asyncio.to_thread(
+                run_python_horizon_matrix,
+                base_dir=self.store.directory,
+                script_file=resolved.script_file,
+                script_code=resolved.script_code,
+                symbols=symbols_py,
+                frames_by_symbol=frames_by_symbol_py,
+                benchmark_frames=bm_py,
+                fred_bundle=fred_py,
+                names_by_symbol=self._names_lookup(mode),
+                horizon_months=resolved.horizon_months,
+                window_mode=resolved.window_mode,
+                cost_bps=resolved.cost_bps,
+                initial_capital=resolved.initial_capital,
+                fee_model=resolved.fee_model,
+                share_rounding=resolved.share_rounding,
+                slippage_mode=resolved.slippage_mode,
+                slippage_bps=resolved.slippage_bps,
+                use_dtb3_rf=resolved.use_dtb3_rf,
+                cash_interest=resolved.cash_interest,
+                start_date=resolved.start_date,
+                end_date=resolved.end_date,
+                min_warmup_bars=resolved.min_warmup_bars,
+                lot_sizes=self._lot_sizes_lookup(),
+            )
         if not req.symbols and req.portfolio_id:
             found = next((p for p in self.strategy_portfolios(mode) if p["id"] == req.portfolio_id), None)
             if not found:
@@ -3237,6 +3324,9 @@ class Monitor:
                 resolved.overlays.avoid_tug_of_war,
                 resolved.overlays.vol_target_sizing,
             )
+        ) or (
+            resolved.strategy_id == "cross_section_rotation"
+            and str((resolved.strategy_params or {}).get("rank_factor", "mom_12_1")) == "residual_mom"
         )
 
         frames_by_symbol: dict[str, object] = {}
@@ -3349,6 +3439,384 @@ class Monitor:
         return result
 
     # ------------------------------------------------------------------
+    # bt-1.2.0 / bt-2.0.0：因子体检、自由 Python 脚本管理/执行/因果体检与实验账本
+    # ------------------------------------------------------------------
+    async def run_factor_audit_job(self, req: FactorAuditRequest) -> dict:
+        """运行扩展因子体检（RankIC/ICIR/衰减/五分位/换手/分板块集中度归因），零账户隐私接触。"""
+        mode = self.settings.mode
+        bars_by_symbol: dict[str, list[dict]] = {}
+        target_syms = [normalize_symbol(s) for s in req.symbols if normalize_symbol(s)]
+
+        if target_syms:
+            for sym in list(dict.fromkeys(target_syms))[:100]:
+                if not sym.endswith(".US"):
+                    continue
+                bars = self.store.bars(mode, sym, "day", count=2000)
+                if len(bars) < 265:
+                    bars = self.store.bars(f"macro-{mode}", sym, "day", count=2000)
+                if len(bars) < 265:
+                    bars = self.store.bars(f"backtest-{mode}", sym, "day", count=2000)
+                if len(bars) < 265:
+                    fr = await self.ensure_backtest_frame(sym, mode=mode)
+                    if fr is not None and not fr.empty:
+                        bars = self.store.bars(mode, sym, "day", count=2000) or self.store.bars(
+                            f"backtest-{mode}", sym, "day", count=2000
+                        )
+                if len(bars) >= 265:
+                    bars_by_symbol[sym] = bars
+        else:
+            # 默认扫描当前模式本地已缓存美股（实盘缓存 + 演示合成兜底），不触发额外券商额度消耗
+            cached_syms = [s for s in self.store.list_bar_symbols(mode) if s.endswith(".US")]
+            if mode == "demo" and len(cached_syms) < 12:
+                now = utcnow()
+                for sym, *_ in demo.DEMO_NAMES:
+                    if sym.endswith(".US"):
+                        bars_by_symbol[sym] = demo.make_bars(sym, "day", now)
+                for extra in ("AMD.US", "AVGO.US", "META.US", "GOOGL.US", "JPM.US", "XOM.US", "LLY.US", "CAT.US", "PG.US", "NEE.US", "UNH.US", "V.US"):
+                    if extra not in bars_by_symbol:
+                        bars_by_symbol[extra] = demo.make_bars(extra, "day", now)
+            else:
+                for sym in cached_syms[:80]:
+                    bars = self.store.bars(mode, sym, "day", count=2000)
+                    if len(bars) >= 265:
+                        bars_by_symbol[sym] = bars
+
+        spy_bars = (
+            self.store.bars(f"macro-{mode}", "SPY.US", "day", count=2000)
+            or self.store.bars(mode, "SPY.US", "day", count=2000)
+            or bars_by_symbol.get("SPY.US")
+        )
+        if not spy_bars and mode == "demo":
+            spy_bars = demo.make_benchmark_bars("SPY.US", utcnow())
+
+        if len(bars_by_symbol) < 5:
+            return {
+                "available": False,
+                "reason": f"本地满 280 根前复权美股日线的标的仅 {len(bars_by_symbol)} 只（至少需要 5 只才能做横截面因子体检）",
+            }
+        return await asyncio.to_thread(
+            evaluate_factor_panel,
+            bars_by_symbol,
+            spy_bars=spy_bars,
+            step=req.step,
+            min_bars=req.min_bars,
+        )
+
+    def list_python_scripts(self) -> dict:
+        return list_local_scripts(self.store.directory)
+
+    def read_python_script(self, filename: str) -> dict:
+        return read_local_script(self.store.directory, filename)
+
+    def save_python_script(self, req: PythonScriptSaveRequest) -> dict:
+        return save_local_script(self.store.directory, req.filename, req.code, overwrite=req.overwrite)
+
+    def delete_python_script(self, filename: str) -> bool:
+        return delete_local_script(self.store.directory, filename)
+
+    def _record_experiment(
+        self,
+        *,
+        result: dict,
+        actor: str,
+        hypothesis: str,
+        mode_tag: str,
+        script_file: str | None,
+        script_code: str | None,
+        symbols: list[str],
+        capital_config: dict,
+    ) -> dict:
+        from uuid import uuid4
+
+        norm_syms = sorted(set(normalize_symbol(s) for s in symbols if s))
+        universe_key = hashlib.sha1(",".join(norm_syms).encode("utf-8")).hexdigest()[:12]
+        prev_trials = self.store.count_experiments_by_universe(universe_key)
+        trial_count = prev_trials + 1
+        hl = result.get("headline") or {}
+        met = result.get("metrics") or {}
+        split = result.get("split_diagnosis") or {}
+        cap_sum = result.get("capital_summary") or {}
+        causality = result.get("causality_check") or {"checked": False, "passed": True}
+
+        # 多重检验 / Deflated Sharpe 风险提示（同标的池累计试错 >= 10 次提示过拟合风险）
+        sharpe_v = met.get("sharpe")
+        overfit_warning = ""
+        if trial_count >= 10:
+            overfit_warning = (
+                f"同标的池累计试错已达 {trial_count} 次（多重检验过拟合风险偏高），建议用多起点矩阵与独立样本外验证。"
+            )
+            if isinstance(sharpe_v, (int, float)) and sharpe_v > 0:
+                # 近似多重检验折损参考：期望最大随机夏普约为 sqrt(2 * ln(N)) / sqrt(T_years)
+                years = max(1.0, float(result.get("trading_days", 252)) / 252.0)
+                noise_sr = math.sqrt(2.0 * math.log(max(2, trial_count))) / math.sqrt(years * 4.0)
+                if sharpe_v < noise_sr + 0.35:
+                    overfit_warning += f" 当前夏普 {sharpe_v:.2f} 接近随机试错基准（~{noise_sr:.2f}），谨防数据窥探。"
+
+        # 采样保留精简净值曲线（<= 240 点），供后续实验直接拉入同屏 PK
+        eq_raw = result.get("equity_curve") or []
+        step_eq = max(1, len(eq_raw) // 240)
+        eq_compact = [
+            {"date": p["date"], "strategy": p["strategy"], "strategy_dd_pct": p.get("strategy_dd_pct", 0.0)}
+            for p in eq_raw[::step_eq]
+        ]
+        if eq_raw and (not eq_compact or eq_compact[-1]["date"] != eq_raw[-1]["date"]):
+            eq_compact.append(
+                {
+                    "date": eq_raw[-1]["date"],
+                    "strategy": eq_raw[-1]["strategy"],
+                    "strategy_dd_pct": eq_raw[-1].get("strategy_dd_pct", 0.0),
+                }
+            )
+
+        now_ts = time.time()
+        exp_id = f"exp-{int(now_ts)}-{str(uuid4())[:6]}"
+        record = {
+            "id": exp_id,
+            "created_ts": now_ts,
+            "created_at": utcnow().isoformat(),
+            "name": str(result.get("name") or script_file or "策略实验"),
+            "actor": actor,
+            "hypothesis": hypothesis,
+            "mode": mode_tag,
+            "strategy_id": str(result.get("strategy_id") or mode_tag),
+            "script_file": script_file,
+            "script_hash": result.get("script_hash") or "",
+            "script_code": script_code if (script_code and len(script_code) <= 30_000) else None,
+            "symbols": norm_syms,
+            "universe_key": universe_key,
+            "trial_count": trial_count,
+            "overfit_warning": overfit_warning,
+            "start_date": result.get("start_date"),
+            "end_date": result.get("end_date"),
+            "trading_days": int(result.get("trading_days") or 0),
+            "capital_config": capital_config,
+            "causality_check": causality,
+            "metrics": {
+                "total_return_pct": hl.get("total_return_pct"),
+                "cagr_pct": hl.get("cagr_pct"),
+                "max_drawdown_pct": hl.get("max_drawdown_pct"),
+                "sharpe": met.get("sharpe"),
+                "oos_cagr_pct": (split.get("out_sample") or {}).get("cagr_pct"),
+                "split_label": split.get("label"),
+                "split_tone": split.get("tone"),
+                "trade_count": hl.get("trade_count"),
+                "win_rate_pct": hl.get("win_rate_pct"),
+                "avg_exposure_pct": hl.get("avg_exposure_pct"),
+                "total_cost": cap_sum.get("total_cost"),
+                "final_capital": cap_sum.get("final_capital"),
+            },
+            "equity_curve": eq_compact,
+        }
+        self.store.save_experiment(record)
+        return record
+
+    async def run_python_strategy_job(self, req: PythonStrategyRunRequest) -> dict:
+        mode = self.settings.mode
+        code, script_label, _ = resolve_script_source(
+            self.store.directory,
+            script_file=req.script_file,
+            script_code=req.script_code,
+        )
+        ast_info = validate_python_script_ast(code)
+        raw_syms = [normalize_symbol(s) for s in (req.symbols or ast_info["declared_universe"])]
+        symbols = list(dict.fromkeys(s for s in raw_syms if s))[:30]
+        if not symbols:
+            raise ValueError("请在请求中指定标的列表或在脚本中声明 UNIVERSE = [...]")
+
+        frames_by_symbol: dict[str, object] = {}
+        missing_reasons: dict[str, str] = {}
+        for sym in symbols:
+            fr = await self.ensure_backtest_frame(sym, mode=mode, reasons_out=missing_reasons)
+            if fr is not None:
+                frames_by_symbol[sym] = fr
+
+        benchmark_frames: dict[str, object] = {}
+        with self.frame_lock:
+            for bm_sym, bm_df in self.macro_frames.items():
+                if bm_sym[0] == mode and bm_df is not None and not bm_df.empty:
+                    benchmark_frames[bm_sym[1]] = bm_df
+        for bm_sym in {"SPY.US", "QQQ.US" if req.benchmark == "QQQ.US" else "SPY.US", "IEF.US" if req.benchmark == "60_40" else "SPY.US"}:
+            if bm_sym not in benchmark_frames:
+                bm_df = await self.ensure_backtest_frame(bm_sym, mode=mode)
+                if bm_df is not None:
+                    benchmark_frames[bm_sym] = bm_df
+
+        fred_bundle = demo_fred_bundle(utcnow()) if mode == "demo" else self.store.get("macro-fred:live")
+        result = await asyncio.to_thread(
+            run_python_strategy,
+            req,
+            self.store.directory,
+            frames_by_symbol,
+            benchmark_frames=benchmark_frames,
+            fred_bundle=fred_bundle,
+            names_by_symbol=self._names_lookup(mode),
+            lot_sizes=self._lot_sizes_lookup(),
+        )
+        if missing_reasons:
+            result["missing_reasons"] = missing_reasons
+
+        if result.get("available") and req.save_experiment:
+            exp = self._record_experiment(
+                result=result,
+                actor=req.actor,
+                hypothesis=req.hypothesis,
+                mode_tag="python_script",
+                script_file=script_label,
+                script_code=code,
+                symbols=symbols,
+                capital_config={
+                    "initial_capital": req.initial_capital,
+                    "fee_model": req.fee_model,
+                    "cost_bps": req.cost_bps,
+                    "share_rounding": req.share_rounding,
+                    "slippage_mode": req.slippage_mode,
+                    "use_dtb3_rf": req.use_dtb3_rf,
+                    "cash_interest": req.cash_interest,
+                },
+            )
+            result["experiment"] = {k: v for k, v in exp.items() if k not in {"equity_curve", "script_code"}}
+        return result
+
+    async def check_python_causality_job(self, req: PythonCausalityCheckRequest) -> dict:
+        mode = self.settings.mode
+        code, script_label, code_hash = resolve_script_source(
+            self.store.directory,
+            script_file=req.script_file,
+            script_code=req.script_code,
+        )
+        ast_info = validate_python_script_ast(code)
+        raw_syms = [normalize_symbol(s) for s in (req.symbols or ast_info["declared_universe"])]
+        symbols = list(dict.fromkeys(s for s in raw_syms if s))[:30]
+        if not symbols:
+            raise ValueError("请指定标的列表或在脚本中声明 UNIVERSE = [...]")
+
+        frames_by_symbol: dict[str, object] = {}
+        for sym in symbols:
+            fr = await self.ensure_backtest_frame(sym, mode=mode)
+            if fr is not None:
+                frames_by_symbol[sym] = fr
+        benchmark_frames: dict[str, object] = {}
+        with self.frame_lock:
+            for bm_sym, bm_df in self.macro_frames.items():
+                if bm_sym[0] == mode and bm_df is not None and not bm_df.empty:
+                    benchmark_frames[bm_sym[1]] = bm_df
+        if "SPY.US" not in benchmark_frames:
+            spy_df = await self.ensure_backtest_frame("SPY.US", mode=mode)
+            if spy_df is not None:
+                benchmark_frames["SPY.US"] = spy_df
+        fred_bundle = demo_fred_bundle(utcnow()) if mode == "demo" else self.store.get("macro-fred:live")
+
+        def _do_check() -> dict:
+            from .macro import rolling_macro_regime
+
+            spy_f = benchmark_frames.get("SPY.US")
+            prep_map = {}
+            for sym in symbols:
+                f = frames_by_symbol.get(sym)
+                if f is None:
+                    f = benchmark_frames.get(sym)
+                p = prepare_symbol_data(sym, f, spy_frame=spy_f, need_wave=True, need_levels=False, need_academic=True)
+                if p is not None:
+                    prep_map[sym] = p
+            active = [s for s in symbols if s in prep_map]
+            if not active:
+                return {"checked": False, "passed": False, "reason": "无有效历史日线数据"}
+            all_dates = sorted({d for s in active for d in prep_map[s].dates})
+            m_df = rolling_macro_regime(fred_bundle, benchmark_frames, all_dates)
+            macro_map = {
+                str(row["date"]): {
+                    "macro_available": bool(row["macro_available"]),
+                    "quadrant_code": str(row["quadrant_code"]),
+                    "red_count": int(row["red_count"]),
+                    "macro_headwind_flag": bool(row["macro_headwind_flag"]),
+                    "macro_exposure_multiplier": float(row["macro_exposure_multiplier"])
+                    if row["macro_exposure_multiplier"] == row["macro_exposure_multiplier"]
+                    else 1.0,
+                }
+                for _, row in m_df.iterrows()
+            }
+            res = run_causality_check(code, all_dates, active, prep_map, macro_map)
+            return {**res, "script_file": script_label, "script_hash": code_hash, "symbols": active}
+
+        return await asyncio.to_thread(_do_check)
+
+    def list_experiments(self, limit: int = 80) -> dict:
+        rows = self.store.list_experiments(limit=limit)
+        # 列表接口省略大净值曲线，保留代码供前端一键回滚查看
+        slim = [
+            {k: v for k, v in r.items() if k != "equity_curve"}
+            for r in rows
+        ]
+        universe_counts: dict[str, int] = {}
+        for r in slim:
+            uk = str(r.get("universe_key") or "")
+            if uk:
+                universe_counts[uk] = max(universe_counts.get(uk, 0), int(r.get("trial_count") or 0))
+        return {
+            "experiments": slim,
+            "total": len(slim),
+            "max_universe_trials": max(universe_counts.values()) if universe_counts else 0,
+        }
+
+    def delete_experiment(self, exp_id: str) -> bool:
+        return self.store.delete_experiment(exp_id)
+
+    def compare_experiments_job(self, req: ExperimentCompareRequest) -> dict:
+        """直接基于实验账本持久化净值曲线构建多方案同屏 PK 对比。"""
+        import numpy as np
+
+        recs = []
+        for eid in req.experiment_ids:
+            r = self.store.get_experiment(eid)
+            if r and r.get("equity_curve"):
+                recs.append(r)
+        if len(recs) < 2:
+            return {"available": False, "reason": "至少需要 2 条含有效净值曲线的实验记录才能同屏 PK"}
+
+        common_dates = sorted(set.intersection(*(set(p["date"] for p in r["equity_curve"]) for r in recs)))
+        if len(common_dates) < 5:
+            return {"available": False, "reason": "所选实验的共同交易日不足 5 天，无法同屏对比"}
+
+        series_list = []
+        c_start = common_dates[0]
+        for idx, r in enumerate(recs):
+            pt_map = {p["date"]: p for p in r["equity_curve"]}
+            base_v = float(pt_map[c_start]["strategy"] or 1.0)
+            nav_vals = np.array([float(pt_map[d]["strategy"]) / base_v for d in common_dates], dtype=float)
+            dd_vals = (nav_vals / np.maximum.accumulate(nav_vals) - 1.0) * 100.0
+            m = _compute_period_metrics(nav_vals, None)
+            split_c = _in_out_sample_diagnosis(common_dates, nav_vals, None)
+            met_r = r.get("metrics") or {}
+            series_list.append(
+                {
+                    "orig_index": idx,
+                    "experiment_id": r["id"],
+                    "label": r.get("name") or r.get("script_file") or r["id"],
+                    "strategy_id": r.get("strategy_id", "python_script"),
+                    "strategy_name": r.get("script_file") or r.get("name") or "实验方案",
+                    "total_return_pct": m["total_return_pct"],
+                    "cagr_pct": m["cagr_pct"],
+                    "max_drawdown_pct": m["max_drawdown_pct"],
+                    "sharpe": m["sharpe"],
+                    "trade_count": int(met_r.get("trade_count") or 0),
+                    "win_rate_pct": met_r.get("win_rate_pct"),
+                    "split_label": split_c["label"],
+                    "split_tone": split_c["tone"],
+                    "points": [
+                        {"date": d, "nav": round(float(nav_vals[i]), 4), "dd_pct": round(float(dd_vals[i]), 2)}
+                        for i, d in enumerate(common_dates)
+                    ],
+                }
+            )
+        return {
+            "available": True,
+            "start_date": common_dates[0],
+            "end_date": common_dates[-1],
+            "trading_days": len(common_dates),
+            "series": series_list,
+        }
+
+    # ------------------------------------------------------------------
     # 策略与回测工作台：本机 Agent 实时操控接口与前端可视化同步状态
     # ------------------------------------------------------------------
     def _initial_workbench_state(self) -> dict[str, object]:
@@ -3367,6 +3835,15 @@ class Monitor:
                 "weight_mode": "equal",
                 "rebalance": "none",
                 "cost_bps": 10.0,
+                "initial_capital": 100_000.0,
+                "fee_model": "fixed_bps",
+                "share_rounding": "fractional",
+                "slippage_mode": "none",
+                "slippage_bps": 0.0,
+                "use_dtb3_rf": False,
+                "cash_interest": False,
+                "script_file": None,
+                "script_code": None,
                 "benchmark": "SPY.US",
                 "start_date": None,
                 "end_date": None,
@@ -3381,6 +3858,8 @@ class Monitor:
             },
             "last_backtest": None,
             "last_horizons": None,
+            "last_factor_audit": None,
+            "last_causality": None,
             "compare_runs": [],
             "last_compare": None,
             "actions": [],
@@ -3418,6 +3897,8 @@ class Monitor:
                 "config": dict(st["config"]),
                 "last_backtest": st["last_backtest"],
                 "last_horizons": st["last_horizons"],
+                "last_factor_audit": st.get("last_factor_audit"),
+                "last_causality": st.get("last_causality"),
                 "compare_runs": list(st["compare_runs"]),
                 "last_compare": st["last_compare"],
                 "actions": list(st["actions"]),
@@ -3450,12 +3931,20 @@ class Monitor:
                 {"action": "run_horizons", "desc": "应用配置并执行多起点多周期回测矩阵，自动切换至「多起点回测」并展示结果"},
                 {"action": "add_to_compare", "desc": "将当前配置加入多方案同屏 PK 队列（满 2 套自动对比并切至多方案 PK）"},
                 {"action": "clear_compare", "desc": "清空当前多方案 PK 队列"},
-                {"action": "switch_tab", "desc": "切换右侧分析页签（curve / replay / horizons / compare / report）或切换复盘标的"},
+                {"action": "switch_tab", "desc": "切换右侧分析页签（curve / replay / horizons / compare / factors / experiments / report）或切换复盘标的"},
                 {"action": "save_portfolio", "desc": "将当前配置保存为本地模拟策略组合（strategy_portfolios，不污染实盘）"},
                 {"action": "load_portfolio", "desc": "加载指定 portfolio_id 的模拟策略组合到工作台"},
+                {"action": "list_scripts", "desc": "列出本机 strategies/*.py 自由策略脚本与内置示范模板"},
+                {"action": "run_python_script", "desc": "在安全子进程沙箱中运行本地 .py 或内联 Python 策略（含真实资金/费率/自动零未来函数体检与实验入账）并实时推送前端展示"},
+                {"action": "check_causality", "desc": "对指定 Python 策略脚本执行自动尾部截断零未来函数体检"},
+                {"action": "run_factor_audit", "desc": "执行 20 因子横截面 RankIC/ICIR/衰减/五分位/换手与分板块集中度归因并切至「因子体检」页"},
+                {"action": "compare_experiments", "desc": "将实验账本中的 2–4 轮实验直接拉入「多方案 PK」同屏对比"},
             ],
             "strategies": [s["id"] for s in STRATEGY_CATALOG],
-            "tabs": ["curve", "replay", "horizons", "compare", "report"],
+            "tabs": ["curve", "replay", "horizons", "compare", "factors", "experiments", "report"],
+            "fee_models": list(FEE_MODEL_LABELS.keys()),
+            "share_roundings": list(SHARE_ROUNDING_LABELS.keys()),
+            "slippage_modes": list(SLIPPAGE_MODE_LABELS.keys()),
             "horizons": [0, 3, 6, 12, 24, 36, 60, 120],
             "window_modes": ["rolling", "disjoint"],
             "overlays": [o["key"] for o in OVERLAY_SPECS],
@@ -3573,6 +4062,24 @@ class Monitor:
             cfg["min_warmup_bars"] = int(req.min_warmup_bars)
         if "active_tab" in fields_set and req.active_tab is not None:
             cfg["active_tab"] = req.active_tab
+        if "initial_capital" in fields_set and req.initial_capital is not None:
+            cfg["initial_capital"] = float(req.initial_capital)
+        if "fee_model" in fields_set and req.fee_model is not None:
+            cfg["fee_model"] = req.fee_model
+        if "share_rounding" in fields_set and req.share_rounding is not None:
+            cfg["share_rounding"] = req.share_rounding
+        if "slippage_mode" in fields_set and req.slippage_mode is not None:
+            cfg["slippage_mode"] = req.slippage_mode
+        if "slippage_bps" in fields_set and req.slippage_bps is not None:
+            cfg["slippage_bps"] = float(req.slippage_bps)
+        if "use_dtb3_rf" in fields_set and req.use_dtb3_rf is not None:
+            cfg["use_dtb3_rf"] = bool(req.use_dtb3_rf)
+        if "cash_interest" in fields_set and req.cash_interest is not None:
+            cfg["cash_interest"] = bool(req.cash_interest)
+        if "script_file" in fields_set:
+            cfg["script_file"] = req.script_file
+        if "script_code" in fields_set:
+            cfg["script_code"] = req.script_code
 
         strat_name = next(
             (s["name"] for s in STRATEGY_CATALOG if s["id"] == cfg["strategy_id"]),
@@ -3607,6 +4114,13 @@ class Monitor:
                 include_replay_symbol=cfg.get("include_replay_symbol") or (sym_list[0] if sym_list else None),
                 compute_marginal_overlays=True,
                 compute_robustness=bool(cfg.get("compute_robustness", False)),
+                initial_capital=float(cfg.get("initial_capital", 100_000.0)),
+                fee_model=cfg.get("fee_model", "fixed_bps"),
+                share_rounding=cfg.get("share_rounding", "fractional"),
+                slippage_mode=cfg.get("slippage_mode", "none"),
+                slippage_bps=float(cfg.get("slippage_bps", 0.0)),
+                use_dtb3_rf=bool(cfg.get("use_dtb3_rf", False)),
+                cash_interest=bool(cfg.get("cash_interest", False)),
             )
 
         action_result: dict | None = None
@@ -3614,10 +4128,14 @@ class Monitor:
         summary = ""
         new_backtest: dict | None = None
         new_horizons: dict | None = None
+        new_factor_audit: dict | None = None
+        new_causality: dict | None = None
         new_compare_runs = prev_compare
         new_compare_res: dict | None = None
         update_bt = False
         update_hm = False
+        update_fa = False
+        update_ca = False
         update_cmp = False
 
         if req.action == "configure":
@@ -3723,6 +4241,8 @@ class Monitor:
                 "replay": "K 线买卖复盘",
                 "horizons": "多起点回测",
                 "compare": "多方案 PK",
+                "factors": "因子体检",
+                "experiments": "实验账本",
                 "report": "专业量化报告",
             }
             summary = f"已切换至「{tab_names.get(str(target_tab), str(target_tab))}」"
@@ -3749,6 +4269,107 @@ class Monitor:
         elif req.action == "load_portfolio":
             summary = f"已加载模拟组合「{cfg.get('name') or req.portfolio_id}」（{sym_preview}）"
             action_result = {"config": cfg}
+
+        elif req.action == "list_scripts":
+            res_scripts = self.list_python_scripts()
+            action_result = res_scripts
+            summary = f"已列出本地 Python 策略脚本（{len(res_scripts['files'])} 个文件 + {len(res_scripts['starters'])} 个模板）"
+
+        elif req.action == "run_python_script":
+            py_req = PythonStrategyRunRequest(
+                script_file=cfg.get("script_file"),
+                script_code=cfg.get("script_code"),
+                name=str(req.name or cfg.get("name") or ""),
+                hypothesis=str(req.hypothesis or req.note or ""),
+                actor=req.actor.strip() or "Agent",
+                symbols=sym_list if ("symbols" in fields_set or "items" in fields_set) else [],
+                benchmark=cfg.get("benchmark", "SPY.US"),
+                start_date=cfg.get("start_date"),
+                end_date=cfg.get("end_date"),
+                initial_capital=float(cfg.get("initial_capital", 100_000.0)),
+                fee_model=cfg.get("fee_model", "fixed_bps"),
+                cost_bps=float(cfg.get("cost_bps", 10.0)),
+                share_rounding=cfg.get("share_rounding", "fractional"),
+                slippage_mode=cfg.get("slippage_mode", "none"),
+                slippage_bps=float(cfg.get("slippage_bps", 0.0)),
+                use_dtb3_rf=bool(cfg.get("use_dtb3_rf", False)),
+                cash_interest=bool(cfg.get("cash_interest", False)),
+                check_causality=bool(req.check_causality if req.check_causality is not None else True),
+                save_experiment=bool(req.save_experiment if req.save_experiment is not None else True),
+            )
+            res = await self.run_python_strategy_job(py_req)
+            action_result = res
+            if res.get("available"):
+                new_backtest = res
+                update_bt = True
+                if res.get("causality_check"):
+                    new_causality = res["causality_check"]
+                    update_ca = True
+                if "active_tab" not in fields_set:
+                    cfg["active_tab"] = "curve"
+                hl = res.get("headline") or {}
+                ret_v = hl.get("total_return_pct")
+                dd_v = hl.get("max_drawdown_pct")
+                c_ok = "零未来函数✓" if (res.get("causality_check") or {}).get("passed", True) else "⚠️未来函数告警"
+                summary = (
+                    f"完成 Python 策略「{res.get('name')}」({c_ok})："
+                    f"累计 {ret_v:+.1f}% · 最大回撤 {dd_v:.1f}%"
+                    if isinstance(ret_v, (int, float)) and isinstance(dd_v, (int, float))
+                    else f"完成 Python 策略「{res.get('name')}」({c_ok})"
+                )
+            else:
+                status = "error"
+                summary = f"Python 策略未完成：{res.get('reason') or '运行失败'}"
+
+        elif req.action == "check_causality":
+            ca_req = PythonCausalityCheckRequest(
+                script_file=cfg.get("script_file"),
+                script_code=cfg.get("script_code"),
+                symbols=sym_list if ("symbols" in fields_set or "items" in fields_set) else [],
+                start_date=cfg.get("start_date"),
+                end_date=cfg.get("end_date"),
+            )
+            res = await self.check_python_causality_job(ca_req)
+            action_result = res
+            new_causality = res
+            update_ca = True
+            if res.get("passed"):
+                summary = f"零未来函数体检通过：{res.get('script_file')}（截断 {res.get('cut_date')} 前 {res.get('checked_days')} 日完全一致）"
+            else:
+                status = "error"
+                summary = str(res.get("reason") or "检测到未来函数泄露")
+
+        elif req.action == "run_factor_audit":
+            fa_req = FactorAuditRequest(
+                symbols=sym_list if ("symbols" in fields_set or "items" in fields_set) else [],
+            )
+            res = await self.run_factor_audit_job(fa_req)
+            action_result = res
+            if res.get("available"):
+                new_factor_audit = res
+                update_fa = True
+                if "active_tab" not in fields_set:
+                    cfg["active_tab"] = "factors"
+                summary = f"完成 20 因子横截面与分板块体检（{res.get('included_symbols_count', 0)} 只美股 / {res.get('panel_observations', 0)} 截面）"
+            else:
+                status = "error"
+                summary = f"因子体检未完成：{res.get('reason') or '样本不足'}"
+
+        elif req.action == "compare_experiments":
+            eids = list(req.experiment_ids or [])
+            if len(eids) < 2:
+                raise ValueError("compare_experiments 至少需要 2 个 experiment_ids")
+            cmp_res = self.compare_experiments_job(ExperimentCompareRequest(experiment_ids=eids[:4]))
+            action_result = cmp_res
+            if cmp_res.get("available"):
+                new_compare_res = cmp_res
+                update_cmp = True
+                if "active_tab" not in fields_set:
+                    cfg["active_tab"] = "compare"
+                summary = f"已将 {len(cmp_res.get('series', []))} 轮实验拉入同屏 PK 对比"
+            else:
+                status = "error"
+                summary = f"实验对比未完成：{cmp_res.get('reason') or '无共同交易日'}"
 
         duration_ms = int((time.monotonic() - t0) * 1000)
         now_iso = utcnow().isoformat()
@@ -3780,6 +4401,10 @@ class Monitor:
                 st["last_backtest"] = new_backtest
             if update_hm:
                 st["last_horizons"] = new_horizons
+            if update_fa:
+                st["last_factor_audit"] = new_factor_audit
+            if update_ca:
+                st["last_causality"] = new_causality
             if update_cmp:
                 st["compare_runs"] = new_compare_runs
                 st["last_compare"] = new_compare_res
