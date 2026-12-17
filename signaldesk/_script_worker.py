@@ -414,6 +414,7 @@ def _run_bar_loop(
     win_dates = dates[start_idx : end_idx + 1]
     ledger = PortfolioLedger(win_dates, symbols, exec_cfg, lot_sizes=lot_sizes)
 
+    ledger_days = []
     actions_by_day: list[dict[str, Any] | None] = []
     weights_by_day: list[dict[str, float] | None] = []
     reasons_by_day: list[dict[str, str]] = []
@@ -483,6 +484,7 @@ def _run_bar_loop(
             rf_prev=rf_prev,
         )
         portfolio_snap = ledger.step_close(local_t, close_row, valid_row)
+        ledger_days.append({k: portfolio_snap[k] for k in ("cash", "positions", "last_fills")})
 
         if global_t < warmup_bars:
             actions_by_day.append(None)
@@ -584,6 +586,7 @@ def _run_bar_loop(
     sim_result = _serialize_sim_result(ledger.finalize())
     return {
         "sim": sim_result,
+        "ledger_days": ledger_days,
         "actions_by_day": actions_by_day,
         "weights_by_day": weights_by_day,
         "reasons_by_day": reasons_by_day,
@@ -701,7 +704,7 @@ def _execute_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 valid_pos=valid_pos,
                 custom_indicators=custom_indicators,
                 macro_by_date=macro_by_date,
-                warmup_bars=0,
+                warmup_bars=warmup_bars,
                 start_idx=int(win_s),
                 end_idx=int(win_e),
                 eval_start_idx=int(win_s),
@@ -741,6 +744,7 @@ def _execute_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return {
         "ok": True,
         "sim": run_out["sim"],
+        "ledger_days": run_out["ledger_days"] if return_indicator_digest else [],
         "actions_by_day": run_out["actions_by_day"],
         "weights_by_day": run_out["weights_by_day"],
         "reasons_by_day": run_out["reasons_by_day"],
@@ -762,7 +766,16 @@ def main() -> int:
     out_fh = out_path.open("w", encoding="utf-8")
     _install_audit_hook()
     try:
-        result = _execute_payload(payload)
+        if "checks" in payload:
+            checks = []
+            for case in payload["checks"]:
+                run = _execute_payload(case)
+                checks.append({k: run[k] for k in (
+                    "indicator_digest", "actions_by_day", "ledger_days", "warmup_bars"
+                )})
+            result = {"ok": True, "checks": checks}
+        else:
+            result = _execute_payload(payload)
     except Exception as exc:
         tb_lines = traceback.format_exc().splitlines()
         result = {

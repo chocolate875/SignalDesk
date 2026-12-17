@@ -47,6 +47,7 @@ type Props = {
   endDate: string;
   scriptFile?: string | null;
   scriptCode?: string | null;
+  capitalCurrency?: "USD" | "HKD" | "CNY";
   initialCapital?: number;
   feeModel?: FeeModelId;
   shareRounding?: ShareRoundingMode;
@@ -140,6 +141,7 @@ export function HorizonMatrixView({
   endDate,
   scriptFile,
   scriptCode,
+  capitalCurrency,
   initialCapital,
   feeModel,
   shareRounding,
@@ -174,6 +176,11 @@ export function HorizonMatrixView({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [matrix, setMatrix] = useState<HorizonMatrixResult | null>(() => initMat);
+  useEffect(() => {
+    const invalidate = () => setMatrix((prev) => prev && { ...prev, cached: false });
+    window.addEventListener("signaldesk-cache-cleared", invalidate);
+    return () => window.removeEventListener("signaldesk-cache-cleared", invalidate);
+  }, []);
   const [selectedCell, setSelectedCell] = useState<HorizonCell | null>(() => {
     if (!initMat) return null;
     const allCells = (initMat.rows ?? []).flatMap((r) => r.cells);
@@ -221,6 +228,7 @@ export function HorizonMatrixView({
         endDate,
         scriptFile: isScriptMode ? scriptFile : null,
         scriptCode: isScriptMode ? scriptCode : null,
+        capitalCurrency,
         initialCapital: initialCapital ?? null,
         feeModel: feeModel ?? null,
         shareRounding: shareRounding ?? null,
@@ -236,6 +244,7 @@ export function HorizonMatrixView({
       feeModel,
       horizonMonths,
       includePortfolioRow,
+      capitalCurrency,
       initialCapital,
       isScriptMode,
       items,
@@ -280,6 +289,7 @@ export function HorizonMatrixView({
     const runWindowMode = windowMode;
     setError("");
     const scriptOverrideFields: Partial<HorizonMatrixRequestPayload> = {};
+    if (capitalCurrency) scriptOverrideFields.capital_currency = capitalCurrency;
     if (isScriptMode) {
       scriptOverrideFields.script_file = scriptFile?.trim() || null;
       scriptOverrideFields.script_code = scriptCode?.trim() || null;
@@ -392,6 +402,7 @@ export function HorizonMatrixView({
     feeModel,
     horizonMonths,
     includePortfolioRow,
+    capitalCurrency,
     initialCapital,
     isScriptMode,
     items,

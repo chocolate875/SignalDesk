@@ -4,6 +4,13 @@
 
 ---
 
+## v1.7.3 开发版的回测约束
+
+- 通过工作台发起单次或矩阵回测时，`capital_currency` 默认 `USD`。港股和沪深 A 股分别指定 `HKD` 和 `CNY`。混币、币种错配或 `session_mode="extended_24h"` 会返回 `available=false` 和原因。仅支持常规盘日线。
+- 同一计算最多执行一次，重复订阅共享结果。后台最多受理 32 个活跃任务，最多并行计算 4 项，脚本和独立因果检查共用 2 个沙箱槽位。任务列表按 `offset`、`limit` 分页返回最近 25 条完成历史，每页附上全部运行任务。取消时先显示“取消中”，最后一位订阅者退出后回收工作进程。
+- 在具有脚本运行权限的入口，`save_experiment=true` 命中缓存时仍能归档。同一计算、脚本文件、发起人和假设重复提交会复用实验 ID。直接调用脚本运行接口时可用不同的 `experiment_key` 显式另存。
+- 因果检查使用评价窗口内的多个截点与尾部量价扰动。请同时读取 `checked`、`passed`、`first_diff` 与 `limitations`，样本不足时无法验证。
+
 ## 1. 鉴权与最小权限安全边界
 
 - **独立 Agent 会话（`GET /api/agent/bootstrap`）**：
@@ -39,7 +46,7 @@
 | `POST /api/backtest/scripts/cached-lookup` | 零网络、零沙箱探测当前脚本与参数是否命中本地历史持久化仿真缓存 |
 | `GET / POST / DELETE /api/backtest/scripts/{filename}` | 读取、保存（`POST /api/backtest/scripts`）或删除本地 `.py` 脚本 |
 | `POST /api/backtest/run-python` | 在三层隔离沙箱运行本地 `.py` 或内联脚本（未传字段自动按「脚本 `CONFIG` > 系统默认 `$5,000 / longbridge / lot`」解析） |
-| `POST /api/backtest/check-causality` | 对 Python 脚本执行尾部截断零未来函数体检 |
+| `POST /api/backtest/check-causality` | 对 Python 脚本执行多点截断与尾部扰动体检 |
 | `POST /api/backtest/horizons` | 运行内置策略或 Python 脚本的多起点多周期矩阵 |
 | `POST /api/backtest/factor-audit` | 执行 16 项因子横截面 RankIC 与分板块集中度（HHI）归因 |
 | `GET / DELETE /api/backtest/experiments` & `POST /api/backtest/experiments/compare` | 查询/删除实验账本或拉起 2–4 轮实验同屏 PK |
@@ -106,7 +113,7 @@ with httpx.Client(base_url="http://127.0.0.1:8765", timeout=90, trust_env=False)
     # 1. 保存本地策略文件（写入 strategies/demo_mom.py）
     c.post("/api/backtest/scripts", json={"filename": "demo_mom.py", "code": CODE}).raise_for_status()
 
-    # 2. 先做尾部截断零未来函数体检
+    # 2. 先做多点截断与尾部扰动体检
     chk = c.post(
         "/api/backtest/workbench/action",
         json={
@@ -164,7 +171,7 @@ curl -s --noproxy 127.0.0.1 -b sd_agent.cookie "http://127.0.0.1:8765/api/backte
 | `load_portfolio` | 按 `portfolio_id` 加载模拟策略组合 | 左侧立即载入标的与分股策略 |
 | `list_scripts` | 列出本地 `strategies/*.py` 与内置模板 | 返回脚本清单并更新顶部状态条 |
 | `run_python_script` | 在三层隔离子进程运行 `script_file` / `script_code`（含逐日成交反馈、自动因果体检与实验入账） | 切至脚本回测页，刷新收益/资金/权重/批次与自定义曲线 |
-| `check_causality` | 对脚本执行尾部截断零未来函数体检 | 返回 `passed` / 首次偏移日期与标的 |
+| `check_causality` | 对脚本执行多点截断与尾部扰动体检 | 返回 `passed` / 首次偏移日期与标的 |
 | `run_factor_audit` | 运行 16 因子横截面 RankIC 与分板块集中度（HHI）体检 | 自动切至「因子体检（`factors`）」页签 |
 | `compare_experiments` | 传入 `experiment_ids`（2–4 条）同屏 PK 对比 | 切至「实验 PK（`compare`）」并画图 |
 

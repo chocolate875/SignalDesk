@@ -660,7 +660,7 @@ export default function App() {
     subView: "builtin" | "scripts";
     stageTab?: string;
   } | null>(null);
-  const computeJobs = useComputeJobs(api, !lanView);
+  const computeJobs = useComputeJobs(api, !!data && !lanView);
   const runningBuiltinJob = computeJobs.runningJobs.find(
     (j) => (j.target?.subView ?? "builtin") === "builtin",
   );

@@ -17,6 +17,7 @@ BACKTEST_CACHE_MODE = "backtest-cache"
 FULL_MODE = "all"
 _DELETE_SIM_CACHE_SQL = (
     "DELETE FROM kv WHERE key LIKE 'exp-result:%' "
+    "OR key LIKE 'python-sim-cache:%' "
     "OR key LIKE 'bt-sim-cache:%' "
     "OR key LIKE 'horizon-cache:%' "
     "OR key IN ('python-sim-cache-index', 'bt-sim-cache-index', 'horizon-cache-index')"
@@ -67,6 +68,8 @@ def clean_data(directory: Path, *, cache_only: bool, backtest_only: bool = False
                     "DELETE FROM bars WHERE source IN ('backtest-live-fwd-v3', 'backtest-demo')"
                 ).rowcount
                 sim_count = db.execute(_DELETE_SIM_CACHE_SQL).rowcount
+                db.execute("INSERT INTO kv VALUES('simulation-generation','1') "
+                           "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1")
             return (
                 f"已清理 {bar_count:,} 条回测临时 K 线缓存与 {sim_count:,} 条仿真结果缓存，"
                 "自选持仓、设置与实验账本记录已保留。"
@@ -78,6 +81,8 @@ def clean_data(directory: Path, *, cache_only: bool, backtest_only: bool = False
             with closing(sqlite3.connect(f"{database.as_uri()}?mode=rw", uri=True)) as db, db:
                 bar_count = db.execute("DELETE FROM bars").rowcount
                 sim_count = db.execute(_DELETE_SIM_CACHE_SQL).rowcount
+                db.execute("INSERT INTO kv VALUES('simulation-generation','1') "
+                           "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1")
             if sim_count:
                 return f"已清理 {bar_count:,} 条 K 线缓存与 {sim_count:,} 条仿真结果缓存。下次实盘同步会重新拉取。"
             return f"已清理 {bar_count:,} 条 K 线缓存。下次实盘同步会重新拉取。"

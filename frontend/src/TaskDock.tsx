@@ -79,7 +79,7 @@ export function TaskDock({
             className="task-dock-pill-clear"
             onClick={onClearFinished}
             aria-label="关闭任务气泡"
-            title="清空已完成"
+            title="清空已结束"
           >
             <X size={13} aria-hidden="true" />
           </button>
@@ -99,7 +99,7 @@ export function TaskDock({
           )}
           <strong>后台计算</strong>
           <span className="task-dock-count tabular">
-            {running.length > 0 ? `${running.length} 进行中` : `${finished.length} 已完成`}
+            {running.length > 0 ? `${running.length} 进行中` : `${finished.length} 已结束`}
           </span>
         </div>
         <div className="task-dock-head-actions">
@@ -108,8 +108,8 @@ export function TaskDock({
               type="button"
               className="task-dock-icon-btn"
               onClick={onClearFinished}
-              title="清空已完成任务"
-              aria-label="清空已完成任务"
+              title="清空已结束任务"
+              aria-label="清空已结束任务"
             >
               <Trash2 size={13} aria-hidden="true" />
             </button>
@@ -156,6 +156,7 @@ export function TaskDock({
                   <button
                     type="button"
                     className="task-dock-close"
+                    disabled={job.stage === "取消中"}
                     onClick={() => onCancelOrDismiss(job.job_id)}
                     aria-label={isRunning ? "取消任务" : "关闭提醒"}
                     title={isRunning ? "取消后台任务" : "关闭"}

@@ -966,8 +966,8 @@ def create_app(
         return _sanitize_json(job)
 
     @app.get("/api/backtest/jobs")
-    async def list_compute_jobs_endpoint(kind: str | None = None):
-        return _sanitize_json({"jobs": monitor.list_compute_jobs(kind=kind)})
+    async def list_compute_jobs_endpoint(kind: str | None = None, offset: int = 0, limit: int = 25):
+        return _sanitize_json({"jobs": monitor.list_compute_jobs(kind=kind, offset=offset, limit=limit)})
 
     @app.get("/api/backtest/jobs/{job_id}")
     async def get_compute_job_endpoint(job_id: str):
@@ -1116,8 +1116,17 @@ def create_app(
         socket_wake_events.add(wake_ev)
         last_digest = ""
         last_sent = 0.0
+
+        async def wait_for_disconnect():
+            # ASGI may not raise on send after the peer disappears. Read the disconnect
+            # event so server shutdown need not wait for the next dashboard heartbeat.
+            while True:
+                if (await socket.receive())["type"] == "websocket.disconnect":
+                    return
+
+        disconnected = asyncio.create_task(wait_for_disconnect())
         try:
-            while not app.state.shutting_down:
+            while not app.state.shutting_down and not disconnected.done():
                 wake_ev.clear()
                 if scope == "lan" and (
                     not is_lan_enabled()
@@ -1143,7 +1152,9 @@ def create_app(
                     asyncio.create_task(wake_ev.wait()),
                 ]
                 try:
-                    await asyncio.wait(wait_tasks, timeout=2.0, return_when=asyncio.FIRST_COMPLETED)
+                    await asyncio.wait(
+                        [*wait_tasks, disconnected], timeout=2.0, return_when=asyncio.FIRST_COMPLETED
+                    )
                 finally:
                     for wt in wait_tasks:
                         if not wt.done():
@@ -1155,6 +1166,8 @@ def create_app(
         finally:
             socket_wake_events.discard(wake_ev)
             active_sockets.discard(socket)
+            disconnected.cancel()
+            await asyncio.gather(disconnected, return_exceptions=True)
 
     frontend = Path(__file__).resolve().parent.parent / "frontend/dist"
     if (frontend / "assets").exists():

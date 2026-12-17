@@ -1,4 +1,4 @@
-# SignalDesk Python 策略开发手册（`bt-2.0.0` / `v1.7.0`）
+# SignalDesk Python 策略开发手册（`bt-2.0.1` / `v1.7.3` 开发版）
 
 > 本手册可在 SignalDesk「脚本回测」编辑区点击 **「开发文档」** 离线查阅。所有策略代码均运行于独立短生命周期三层安全沙箱中，**仅使用本地模拟账本，严禁且无法访问真实券商账户或下单**。
 
@@ -33,7 +33,7 @@ def on_bar(ctx):
 
 1. **保存**：在前端「脚本回测」页点击「保存 .py」，或由本机 IDE / Agent 直接写入 `strategies/*.py`（面板会自动探测磁盘变更并同步），也可调用 `POST /api/backtest/scripts`。
 2. **前置审查**：保存与运行前自动执行 AST 静态安全审查与 `CONFIG` 字段校验（存在无效或引擎不支持的声明会立即标出具体字段并阻止运行）。
-3. **运行与体检**：点击「运行脚本」（或 `Ctrl+Enter`）启动独立隔离子进程，逐日执行 `T 日开盘成交 → T 日收盘调用 on_bar(ctx)`，并默认自动执行尾部截断零未来函数体检。
+3. **运行与体检**：点击「运行脚本」（或 `Ctrl+Enter`）启动独立隔离子进程，逐日执行 `T 日开盘成交 → T 日收盘调用 on_bar(ctx)`，并默认自动执行多点截断与尾部扰动抽查。
 
 ---
 
@@ -54,7 +54,8 @@ def on_bar(ctx):
 |---|---|---|---|---|
 | `UNIVERSE` | `list[str]` | 无（必填） | 1–30 只代码 | 美股可写 `NVDA` 或 `NVDA.US`；港股 `00700.HK`；A 股 `600519.SH` / `000001.SZ` |
 | `WARMUP_BARS` | `int` | `0` | `>= 0` | 全局索引 `< WARMUP_BARS` 期间跳过 `on_bar(ctx)` |
-| `initial_capital` | `float` | `5000` | `100` – `100,000,000` | 模拟初始资金（美元基准；非美元标的详见第 5 节币种说明） |
+| `initial_capital` | `float` | `5000` | `100` – `100,000,000` | 模拟初始资金，单位由下项指定 |
+| `capital_currency` | `str` | `"USD"` | `USD` / `HKD` / `CNY` | 本金与费用币种，须匹配全部标的 |
 | `fee_model` | `str` | `"longbridge"` | `longbridge` / `longbridge_promo` / `fixed_bps` / `auto` / `us_tiered` / `hk_tiered` / `cn_a_share` / `custom` | 费率模型 |
 | `cost_bps` | `float` | `10.0` | `0` – `100` | 仅 `fee_model == "fixed_bps"` 生效，允许 `0` |
 | `custom_fee`（别名 `fee`） | `dict[str, float]` | `None` | 见第 5.3 节字段表 | 仅 `fee_model == "custom"` 生效；声明即自动激活 `custom` |
@@ -155,7 +156,7 @@ def on_bar(ctx):
 
 ### 5.1 默认口径与币种说明
 
-- **初始资金**：默认 **`5,000` 美元**（`initial_capital = 5000`）。对港股（`HKD`）或沪深 A 股（`CNY`），当前引擎不引入逐日汇率自动折算，系统会在 `capital_summary.currency_note` 显式提示币种边界，请按对应市场实际本金自行设定 `initial_capital`。
+- **初始资金**默认 5,000 美元。港股可在脚本中写 `CONFIG = {"initial_capital": 5000, "capital_currency": "HKD"}`，此处的 5,000 表示港元。沪深 A 股使用 `"CNY"`。没有可靠历史汇率时，混合币种、未确认当地币种和盘外请求会返回不可用。请拆成各自币种的标的池。
 - **取整精度与默认禁买碎股**：
   - `lot`（默认）：美股按 `1` 股整股向下取整，港股按标的 `lot_size`（默认 100 股），A 股按 `100` 股。扣费后资金不足 1 股/1 手时**保留现金并记录未成交原因，绝不自动切换为碎股**。
   - `whole`：全市场按 1 股向下取整。
@@ -186,7 +187,9 @@ def on_bar(ctx):
 
 ## 6. 未来函数反例、沙箱红线与常见排查
 
-### 常见未来函数反例（会被因果体检直接标红拦截）
+体检在指定区间内选取约 65%、95% 和倒数第二个交易日，分别截断重跑，再保留总长度并扰动第一处截点之后的 OHLC 和成交量。对比自定义指标、指令、成交、现金及持仓。参数 `cut_dates`、`perturbed_after`、`objects` 和 `first_diff` 说明抽查范围和首个发现的偏差。扣除预热后不足 30 个交易日，或全程空仓且无有效指标时，结果为无法验证。通过抽查仍需自行检查其他执行路径。
+
+### 常见未来函数反例
 
 - **反例 1**：在 `compute_indicators` 中写 `df["close"].shift(-1)` 或 `df["close"].rolling(20, center=True).mean()` → 截断未来数据后指标数值改变，立刻触发红灯。
 - **反例 2**：在 `compute_indicators` 中用全样本 `df["close"].mean()` / `df["close"].max()` 做归一化 → 截断后均值变化，触发红灯。

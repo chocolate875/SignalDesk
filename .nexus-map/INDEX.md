@@ -13,7 +13,7 @@
 | `signaldesk.web-runtime` | `signaldesk/app.py`, `lan.py`, `desktop.py`, `launcher.py` | FastAPI HTTP/WS 路由、本机同源鉴权、局域网只读配对与托盘守护 | 高热点 (`app.py` 23次) |
 | `signaldesk.monitor-data` | `signaldesk/service.py`, `providers.py`, `history_sources.py`, `storage.py`, `security.py`, `models.py` | 核心 `Monitor` 编排、长桥只读/OAuth、T0–T3 额度治理、东财/腾讯免代理源、SQLite 与 DPAPI 脱敏边界 | 最高热点 (`service.py` 33次) |
 | `signaldesk.quant-research` | `signaldesk/indicators.py`, `factors.py`, `forecast.py`, `wave_trend.py`, `macro.py`, `research.py`, `instruments.py`, `extended_hours.py` | `fusion-2.0.0` 评分、学术因子、126日筹码/波浪、亏损分层、16条 FRED 宏观与跨资产冲击防御 | 中高热点 (`forecast.py` 14次) |
-| `signaldesk.backtest-studio` | `signaldesk/backtest.py`, `execution.py`, `script_runner.py`, `_script_worker.py`, `factor_eval.py` | `bt-2.0.0` 零未来函数回测、逐日成交反馈账本（`PortfolioLedger`）、长桥香港官方费率与自定义费率、16 因子矩阵化板块体检、三层隔离本地 `.py` 沙箱 | 快速演进区 |
+| `signaldesk.backtest-studio` | `signaldesk/backtest.py`, `execution.py`, `script_runner.py`, `_script_worker.py`, `computation.py`, `factor_eval.py` | `bt-2.0.1` 回测调度与取消、因果抽查、逐日成交反馈账本（`PortfolioLedger`）、长桥香港官方费率与自定义费率、16 因子矩阵化板块体检、三层隔离本地 `.py` 沙箱 | 快速演进区 |
 | `signaldesk.agent-notify` | `signaldesk/events.py`, `notifications.py`（原内置 AI 复核桥接已于阶段 6 移除，全面转向 `app.py` 本机 `/api/agent/bootstrap` 脱敏接口） | 事件冷却状态机、桌面/QQ 通知与本机脱敏 Agent 只读+回测作用域 | 稳定 |
 | `signaldesk.frontend-ui` | `frontend/src/`（含 `BufferedNumberInput.tsx`、双独立回测工作台、设置页「Agent 接口」） | 16:9 三栏与手机竖屏看盘、策略/脚本双独立回测工作台、宏观板块热力与设置页 | 高热点 (`style.css`, `types.ts`, `App.tsx`) |
 | `signaldesk.screener` | *planned*（见 `TODO.md`） | 阶段 8 可解释选股与板块集中度防扎堆工作台（`evidence gap`: 尚未实现代码） | 规划中 |

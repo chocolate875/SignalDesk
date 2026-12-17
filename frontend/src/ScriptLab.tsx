@@ -181,6 +181,7 @@ function parseScriptMetaFromCode(code: string): {
 
   const topMap: Record<string, string> = {
     INITIAL_CAPITAL: "initial_capital",
+    CAPITAL_CURRENCY: "capital_currency",
     FEE_MODEL: "fee_model",
     COST_BPS: "cost_bps",
     SHARE_ROUNDING: "share_rounding",
@@ -241,6 +242,8 @@ function parseScriptMetaFromCode(code: string): {
   }
 
   const config: ScriptDeclaredConfig = {};
+  const currency = rawCfg.capital_currency;
+  if (currency === "USD" || currency === "HKD" || currency === "CNY") config.capital_currency = currency;
   if (typeof rawCfg.initial_capital === "number") config.initial_capital = rawCfg.initial_capital;
   if (
     typeof rawCfg.fee_model === "string" &&
@@ -367,6 +370,16 @@ export function ScriptLab({
   const [declaredConfigErrors, setDeclaredConfigErrors] = useState<ScriptConfigError[]>([]);
 
   const [resultsByScript, setResultsByScript] = useState<Record<string, BacktestResult>>({});
+  useEffect(() => {
+    const invalidate = () => {
+      setResultsByScript((prev) => Object.fromEntries(Object.entries(prev).map(([k, v]) => [k, { ...v, cached_hit: false }])));
+      setHorizonsByScript((prev) => Object.fromEntries(Object.entries(prev).map(([k, v]) => [
+        k, { ...v, matrix: { ...v.matrix, cached: false } },
+      ])));
+    };
+    window.addEventListener("signaldesk-cache-cleared", invalidate);
+    return () => window.removeEventListener("signaldesk-cache-cleared", invalidate);
+  }, []);
   const [causalityByScript, setCausalityByScript] = useState<Record<string, CausalityCheckResult>>({});
   const [cacheAutoLoadByScript, setCacheAutoLoadByScript] = useState<
     Record<
@@ -967,7 +980,7 @@ export function ScriptLab({
         timeoutMs: 45000,
       });
       setCausalityByScript((prev) => ({ ...prev, [key]: res }));
-      pushNotice(res.passed ? "未来函数体检通过" : `检测到未来函数风险：${res.reason}`);
+      pushNotice(!res.checked ? res.reason || "无法验证" : res.passed ? "因果抽查通过" : `检测到未来函数风险：${res.reason}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "未来函数体检失败");
     } finally {
@@ -1340,7 +1353,7 @@ export function ScriptLab({
               {/* 初始资金（数值 + 根据脚本/手动切换） */}
               <div className="sl-field-card">
                 <div className="sl-field-head">
-                  <span>初始资金 (USD)</span>
+                  <span>初始资金 ({scriptConfig.capital_currency ?? "USD"})</span>
                   <div className="sl-src-toggle" role="group" aria-label="初始资金来源">
                     <button
                       type="button"
@@ -1379,7 +1392,7 @@ export function ScriptLab({
                   />
                 ) : (
                   <div className="sl-effective-readout tabular">
-                    <b>${effCapital.value.toLocaleString()}</b>
+                    <b>{effCapital.value.toLocaleString()}</b>
                     <em className={`sl-src-pill src-${effCapital.source}`}>
                       {effCapital.source === "script" ? "根据脚本" : "脚本未指定 · 默认 $5,000"}
                     </em>
@@ -1818,7 +1831,7 @@ export function ScriptLab({
                       </span>
                       {result.effective_config && result.config_sources && (
                         <span className="bt-meta-pill tabular">
-                          ${Number(result.effective_config.initial_capital ?? 5000).toLocaleString()} (
+                          {result.effective_config.capital_currency ?? "旧口径"} {Number(result.effective_config.initial_capital ?? 5000).toLocaleString()} (
                           {sourceBadgeLabel(result.config_sources.initial_capital || "default")}) ·{" "}
                           {FEE_LABELS[String(result.effective_config.fee_model || "longbridge")] ||
                             result.effective_config.fee_model}{" "}
@@ -1832,7 +1845,7 @@ export function ScriptLab({
                         >
                           {result.causality_check.passed ? (
                             <>
-                              <ShieldCheck size={12} aria-hidden="true" /> 零未来函数通过
+                              <ShieldCheck size={12} aria-hidden="true" /> 因果抽查通过
                             </>
                           ) : (
                             <>

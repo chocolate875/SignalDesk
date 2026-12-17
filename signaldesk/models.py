@@ -323,6 +323,7 @@ class BacktestRequest(StrictModel):
     custom_sell_stamp_bps: float = Field(default=0.0, ge=0.0, le=200.0)
     custom_per_share_fee: float = Field(default=0.0, ge=0.0, le=5.0)
     custom_fee: dict[str, float] | None = None
+    capital_currency: Literal["USD", "HKD", "CNY"] = "USD"
     session_mode: SessionMode = "regular_daily"
 
     @model_validator(mode="after")
@@ -371,6 +372,7 @@ class HorizonMatrixRequest(StrictModel):
     custom_sell_stamp_bps: float = Field(default=0.0, ge=0.0, le=200.0)
     custom_per_share_fee: float = Field(default=0.0, ge=0.0, le=5.0)
     custom_fee: dict[str, float] | None = None
+    capital_currency: Literal["USD", "HKD", "CNY"] = "USD"
     session_mode: SessionMode = "regular_daily"
 
     @model_validator(mode="after")
@@ -426,8 +428,10 @@ class PythonStrategyRunRequest(StrictModel):
     custom_sell_stamp_bps: float = Field(default=0.0, ge=0.0, le=200.0)
     custom_per_share_fee: float = Field(default=0.0, ge=0.0, le=5.0)
     custom_fee: dict[str, float] | None = None
+    capital_currency: Literal["USD", "HKD", "CNY"] = "USD"
     session_mode: SessionMode = "regular_daily"
     check_causality: bool = True
+    experiment_key: str = Field(default="", max_length=100)
     save_experiment: bool = True
     include_replay_symbol: str | None = None
 
@@ -525,6 +529,7 @@ class BacktestWorkbenchActionRequest(StrictModel):
     custom_sell_stamp_bps: float | None = Field(default=None, ge=0.0, le=200.0)
     custom_per_share_fee: float | None = Field(default=None, ge=0.0, le=5.0)
     custom_fee: dict[str, float] | None = None
+    capital_currency: Literal["USD", "HKD", "CNY"] | None = None
     session_mode: SessionMode | None = None
     script_file: str | None = Field(default=None, max_length=80)
     script_code: str | None = Field(default=None, max_length=60_000)

@@ -362,6 +362,7 @@ export function StrategyLab({
   const [rebalance, setRebalance] = useState<RebalanceFreq>("none");
   const [benchmark, setBenchmark] = useState<BenchmarkId>("SPY.US");
   const [costBps, setCostBps] = useState<number>(10);
+  const [capitalCurrency, setCapitalCurrency] = useState<"USD" | "HKD" | "CNY">("USD");
   const [initialCapital, setInitialCapital] = useState<number>(5000);
   const [feeModel, setFeeModel] = useState<FeeModelId>("longbridge");
   const [shareRounding, setShareRounding] = useState<ShareRoundingMode>("lot");
@@ -406,6 +407,14 @@ export function StrategyLab({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [result, setResult] = useState<BacktestResult | null>(null);
+  useEffect(() => {
+    const invalidate = () => {
+      setResult((prev) => prev && { ...prev, cached_hit: false });
+      setSavedHorizonState((prev) => prev && { ...prev, matrix: { ...prev.matrix, cached: false } });
+    };
+    window.addEventListener("signaldesk-cache-cleared", invalidate);
+    return () => window.removeEventListener("signaldesk-cache-cleared", invalidate);
+  }, []);
   const [replaySymbol, setReplaySymbol] = useState<string>("");
 
   // 右侧分析主视图分页（TradingView Strategy Tester 风格）
@@ -622,6 +631,7 @@ export function StrategyLab({
         include_replay_symbol: targetReplay,
         compute_marginal_overlays: true,
         compute_robustness: computeRobustness,
+        capital_currency: capitalCurrency,
         initial_capital: initialCapital,
         fee_model: feeModel,
         share_rounding: shareRounding,
@@ -641,6 +651,7 @@ export function StrategyLab({
       costBps,
       endDate,
       feeModel,
+      capitalCurrency,
       initialCapital,
       items,
       overlays,
@@ -833,6 +844,7 @@ export function StrategyLab({
       setWeightMode(cfg.weight_mode);
       setRebalance(cfg.rebalance);
       setCostBps(cfg.cost_bps);
+      setCapitalCurrency(cfg.capital_currency ?? "USD");
       if (cfg.initial_capital != null) setInitialCapital(cfg.initial_capital);
       if (cfg.fee_model) setFeeModel(cfg.fee_model);
       if (cfg.share_rounding) setShareRounding(cfg.share_rounding);
@@ -1406,7 +1418,7 @@ export function StrategyLab({
         <div className="bt-cmd-left">
           <div className="bt-cmd-brand">
             <h1>策略与回测</h1>
-            <span className="bt-version-pill">{catalog?.version ?? "bt-2.0.0"}</span>
+            <span className="bt-version-pill">{catalog?.version ?? "bt-2.0.1"}</span>
             {onOpenAgentSettings && (
               <button
                 type="button"
@@ -2113,7 +2125,15 @@ export function StrategyLab({
                   </select>
                 </label>
                 <label className="bt-field">
-                  <span>初始资金量 (USD)</span>
+                  <span>本金币种</span>
+                  <select value={capitalCurrency} onChange={(e) => setCapitalCurrency(e.target.value as typeof capitalCurrency)}>
+                    <option value="USD">USD 美元</option>
+                    <option value="HKD">HKD 港元</option>
+                    <option value="CNY">CNY 人民币</option>
+                  </select>
+                </label>
+                <label className="bt-field">
+                  <span>初始资金量 ({capitalCurrency})</span>
                   <BufferedNumberInput
                     fieldId="initial_capital"
                     registry={numRegistryRef.current}
@@ -2980,6 +3000,7 @@ export function StrategyLab({
                   strategyParams={strategyParams}
                   overlays={overlays}
                   defaultCostBps={costBps}
+                  capitalCurrency={capitalCurrency}
                   initialCapital={initialCapital}
                   feeModel={feeModel}
                   shareRounding={shareRounding}

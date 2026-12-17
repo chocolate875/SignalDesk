@@ -192,7 +192,7 @@ export default function ExperimentLedgerView({
             const caOk = exp.causality_check?.passed !== false;
             const m = exp.metrics;
             const cap = exp.capital_config || {};
-            const capLabel = cap.initial_capital ? `$${Number(cap.initial_capital).toLocaleString()}` : "";
+            const capLabel = cap.initial_capital ? `${cap.capital_currency ?? "旧口径"} ${Number(cap.initial_capital).toLocaleString()}` : "";
             const feeLabel = cap.fee_model ? EXP_FEE_LABELS[cap.fee_model] || cap.fee_model : "";
             return (
               <article key={exp.id} className={`exp-card ${checked ? "selected" : ""}`}>
@@ -215,7 +215,7 @@ export default function ExperimentLedgerView({
                         ) : (
                           <ShieldAlert size={12} aria-hidden="true" />
                         )}
-                        {caOk ? "零未来函数✓" : "未来函数告警"}
+                        {caOk ? "因果抽查通过" : "未来函数告警"}
                       </span>
                     )}
                     <span className="exp-time tabular">{exp.created_at.slice(0, 16).replace("T", " ")}</span>

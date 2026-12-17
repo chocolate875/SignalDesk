@@ -26,6 +26,7 @@ from .backtest import (
 )
 from .broker_oauth import BrokerOAuth, OAuthError
 from .calendar import NY, bar_end, calendar, latest_expected_end, session_for
+from .computation import Scheduler, accepted_job, compute_thread, current, generation_for, scheduled
 from .events import EventEngine
 from .execution import (
     CUSTOM_FEE_FIELD_SPECS,
@@ -36,6 +37,7 @@ from .execution import (
     FEE_SCHEDULES,
     SHARE_ROUNDING_LABELS,
     SLIPPAGE_MODE_LABELS,
+    execution_issue,
 )
 from .extended_hours import summarize_extended_hours
 from .factor_eval import evaluate_factor_panel
@@ -91,7 +93,6 @@ from .script_runner import (
     read_local_script,
     resolve_script_config_with_sources,
     resolve_script_source,
-    run_causality_check,
     run_python_horizon_matrix,
     run_python_strategy,
     save_local_script,
@@ -117,6 +118,8 @@ BACKTEST_CACHE_WARN_MB = 512.0
 class Monitor:
     def __init__(self, store: Store):
         self.store = store
+        self.scheduler = Scheduler()
+        self._cache_generation = store.get("simulation-generation", 0)
         self.vault = Vault(store.directory)
         self.oauth = BrokerOAuth(self.vault)
         self.settings = Settings.model_validate(store.get("settings", {}))
@@ -153,6 +156,7 @@ class Monitor:
         self.workbench_revision = 0
         self.workbench_state: dict[str, object] = self._initial_workbench_state()
         self.script_jobs: dict[str, dict] = {}
+        self.pending_delivery: dict[str, dict] = {}
         self.script_job_tasks: dict[str, asyncio.Task] = {}
         self.frame_lock = RLock()
         self.quotes = {}
@@ -280,6 +284,7 @@ class Monitor:
             if not bars:
                 continue
             frame = enrich(bars, "day", now, self.settings.rules)
+            self._mark_history_source(frame, source, sym)
             with self.frame_lock:
                 self.macro_frames[(mode, sym)] = frame
         with self.frame_lock:
@@ -380,6 +385,7 @@ class Monitor:
             self.store.put_bars("demo", item.symbol, "day", bars)
             venue = market_for(item.symbol)
             regular = enrich(bars, "day", now, self.settings.rules, venue)
+            self._mark_history_source(regular, "demo", item.symbol)
             with self.frame_lock:
                 self.frames[("demo", item.symbol, "day")] = regular
             if not regular.empty:
@@ -434,6 +440,7 @@ class Monitor:
         bars = self.store.bars(mode, symbol, "day")
         venue = market_for(symbol)
         frame = enrich(bars, "day", now, settings.rules, venue)
+        self._mark_history_source(frame, mode, symbol)
         summary = summarize(frame, "day", "regular", now, settings.rules, demo=mode == "demo", market=venue)
         wave_trend = compute_wave_trend(frame, summary, venue)
         fund_metrics = compute_fund_metrics(frame, summary)
@@ -2125,33 +2132,49 @@ class Monitor:
             shifted = False
             if (not switching) and existing:
                 shifted = self._detect_split_adjustment(existing[-30:], bars, market=venue)
-                if shifted and (not need_full):
-                    if prov == "longport" and self.feed is not None:
-                        try:
-                            full_bars = await self._read_daily(self.feed, sym, full=True)
-                            if full_bars:
-                                bars = full_bars
-                        except Exception:
-                            pass
-                    elif prov in self.public_history_sources:
-                        try:
-                            full_bars = await self.public_history_sources[prov].fetch_daily(sym, count=1000, now=now)
-                            if full_bars:
-                                bars = full_bars
-                        except Exception:
-                            pass
+                if shifted and not need_full:
+                    try:
+                        if prov == "longport" and self.feed is not None:
+                            bars = await self._read_daily(self.feed, sym, full=True)
+                        else:
+                            bars = await self.public_history_sources[prov].fetch_daily(sym, count=1000, now=now)
+                    except Exception:
+                        bars = []
 
             full_replace = switching or shifted or bool(existing_split_gaps) or (not existing) or (len(existing) < 20)
-            changed = (
-                self.store.replace_bars(source, sym, "day", bars)
-                if full_replace
-                else self.store.put_bars(source, sym, "day", bars)
-            )
-            self.history_budget.record_provider(
-                source, sym, prov, last_bar_date=last_bar_date_str(bars, venue)
-            )
+            if full_replace and len(existing) >= 20:
+                old = self.store.bars(source, sym, "day")
+                old_dates = {str(b["timestamp"])[:10] for b in old if b.get("confirmed", True)}
+                new_dates = [str(b.get("timestamp", ""))[:10] for b in bars or []]
+                try:
+                    complete = all(
+                        b.get("confirmed", False)
+                        and all(math.isfinite(float(b[k])) and float(b[k]) > 0 for k in ("open", "high", "low", "close"))
+                        and math.isfinite(float(b["volume"])) and float(b["volume"]) >= 0
+                        for b in bars or []
+                    )
+                except (KeyError, TypeError, ValueError):
+                    complete = False
+                if (not complete or not bars or len(bars) < len(old) or new_dates != sorted(set(new_dates))
+                        or not old_dates.issubset(new_dates)
+                        or (last_bar_date_str(bars, venue) or "") < (prev_last_date or "")
+                        or detect_unadjusted_split_gaps(bars, market=venue)):
+                    last_err_msg = f"{prov} 全量复权数据不完整，已保留原历史，待重试"
+                    if shifted:
+                        break
+                    continue
+            if source == "backtest-live" and not current(self.store):
+                return False, None, False
+            last_date = last_bar_date_str(bars, venue)
+            if full_replace:
+                changed = self.history_budget.replace_daily(source, sym, prov, bars, last_date)
+            else:
+                changed = self.store.put_bars(source, sym, "day", bars)
+                self.history_budget.record_provider(source, sym, prov, last_bar_date=last_date)
             return bool(changed), prov, full_replace
 
+        if source == "backtest-live" and not current(self.store):
+            return False, None, False
         if split_tail_fallback is not None:
             fb_prov, fb_bars = split_tail_fallback
             changed = self.store.replace_bars(source, sym, "day", fb_bars)
@@ -2257,6 +2280,7 @@ class Monitor:
             elif changed:
                 all_bars = self.store.bars(source, symbol, "day")
                 enriched = await asyncio.to_thread(enrich, all_bars, "day", utcnow(), self.settings.rules)
+                self._mark_history_source(enriched, "macro-live", symbol)
                 with self.frame_lock:
                     self.macro_frames[("live", symbol)] = enriched
                     self.macro_cache = None
@@ -2339,6 +2363,7 @@ class Monitor:
                 all_bars = self.store.bars("macro-live", symbol, "day")
                 if all_bars:
                     enriched = await asyncio.to_thread(enrich, all_bars, "day", utcnow(), self.settings.rules)
+                    self._mark_history_source(enriched, "macro-live", symbol)
                     with self.frame_lock:
                         self.macro_frames[("live", symbol)] = enriched
                         self.macro_cache = None
@@ -2930,6 +2955,7 @@ class Monitor:
         for task in bg_tasks:
             task.cancel()
         await asyncio.gather(*self.tasks, *bg_tasks, return_exceptions=True)
+        await self.scheduler.close()
         self.script_job_tasks.clear()
         await self._stop_broker_workers()
         if self.feed:
@@ -3070,6 +3096,50 @@ class Monitor:
             self._script_worker_sem = asyncio.Semaphore(2)
         return self._script_worker_sem
 
+    def _sync_simulation_generation(self):
+        generation = self.store.get("simulation-generation", 0)
+        if self._cache_generation != generation:
+            self.horizon_prepared_cache.clear()
+            self.horizon_result_cache.clear()
+            self.backtest_result_cache.clear()
+            self.python_result_cache.clear()
+            self._cache_warn_cache = None
+            self._cache_generation = generation
+
+    def _cached_simulation(self, memory, kind, key):
+        with self.frame_lock, self.store.lock:
+            self._sync_simulation_generation()
+            if not current(self.store):
+                return None
+            value = memory.pop(key, None)
+            if value is not None:
+                self.store.touch_sim_cache(kind + ":", key)
+            else:
+                value = self.store.get_sim_cache(kind + ":", key)
+            if not value or not value.get("available"):
+                return None
+            if len(memory) >= 32:
+                memory.pop(next(iter(memory)))
+            memory[key] = value
+            return value
+
+    def _cache_simulation(self, memory, kind, key, result, limit):
+        if not result.get("available"):
+            return
+        with self.frame_lock, self.store.lock:
+            self._sync_simulation_generation()
+            if not current(self.store):
+                return
+            self.store.put_sim_cache(kind + ":", kind + "-index", key, result, max_entries=limit)
+            retained = set(self.store.get(kind + "-index", []))
+            for obsolete in memory.keys() - retained:
+                memory.pop(obsolete)
+            if key in retained:
+                if len(memory) >= 32:
+                    memory.pop(next(iter(memory)))
+                memory[key] = dict(result)
+            self._cache_warn_cache = None
+
     def backtest_cache_stats(self) -> dict:
         live_stat = self.store.bar_source_stats("backtest-live")
         demo_stat = self.store.bar_source_stats("backtest-demo")
@@ -3118,16 +3188,12 @@ class Monitor:
 
     def clear_backtest_cache(self) -> dict:
         """清空回测临时 K 线缓存、持久化仿真结果快照及全部内存回测缓存，保留自选持仓与实验账本元数据。"""
-        r_live = self.store.clear_bar_source("backtest-live")
-        r_demo = self.store.clear_bar_source("backtest-demo")
-        r_sim = self.store.clear_simulation_caches()
-        self.history_budget.clear_provider_prefix("backtest-live")
         with self.frame_lock:
-            self.horizon_prepared_cache.clear()
-            self.horizon_result_cache.clear()
-            self.backtest_result_cache.clear()
-            self.python_result_cache.clear()
-            self._cache_warn_cache = None
+            r_live = self.store.clear_bar_source("backtest-live")
+            r_demo = self.store.clear_bar_source("backtest-demo")
+            r_sim = self.store.clear_simulation_caches()
+            self.history_budget.clear_provider_prefix("backtest-live")
+            self._sync_simulation_generation()
         return {
             "ok": True,
             "deleted_rows": r_live["deleted_rows"] + r_demo["deleted_rows"],
@@ -3221,6 +3287,15 @@ class Monitor:
                 out[item.symbol] = item.name
         return out
 
+    async def _enrich_history(self, bars, sym, src, now, venue):
+        frame = await compute_thread(enrich, bars, "day", now, self.settings.rules, venue)
+        self._mark_history_source(frame, src, sym)
+        return frame
+
+    def _mark_history_source(self, frame, src, sym):
+        provider = self.history_budget.provider_record(src, sym) or {}
+        frame.attrs["history_source"] = (self.store._bar_source(src), provider.get("provider", ""))
+
     async def ensure_backtest_frame(
         self,
         symbol: str,
@@ -3259,7 +3334,7 @@ class Monitor:
                             break
                     except (KeyError, ValueError, TypeError):
                         pass
-                return await asyncio.to_thread(enrich, bars, "day", now, self.settings.rules, venue)
+                return await self._enrich_history(bars, sym, src, now, venue)
 
         # 3) 演示模式按需生成 1,000 根确定性合成日线并缓存至 backtest-demo
         if active_mode == "demo":
@@ -3269,8 +3344,9 @@ class Monitor:
                 else demo.make_bars(sym, "day", now)
             )
             if bars:
-                self.store.replace_bars("backtest-demo", sym, "day", bars)
-                return await asyncio.to_thread(enrich, bars, "day", now, self.settings.rules, venue)
+                if current(self.store):
+                    self.store.replace_bars("backtest-demo", sym, "day", bars)
+                return await self._enrich_history(bars, sym, bt_source, now, venue)
             if reasons_out is not None:
                 reasons_out[sym] = "演示合成数据生成失败"
             return None
@@ -3282,9 +3358,9 @@ class Monitor:
         if prov_used is not None:
             fresh_bars = self.store.bars("backtest-live", sym, "day", count=2000)
             if len(fresh_bars) >= 60:
-                return await asyncio.to_thread(enrich, fresh_bars, "day", now, self.settings.rules, venue)
+                return await self._enrich_history(fresh_bars, sym, bt_source, now, venue)
         if stale_bt_bars is not None:
-            return await asyncio.to_thread(enrich, stale_bt_bars, "day", now, self.settings.rules, venue)
+            return await self._enrich_history(stale_bt_bars, sym, bt_source, now, venue)
         return None
 
     def _resolve_backtest_request(self, req: BacktestRequest, mode: str) -> BacktestRequest:
@@ -3370,6 +3446,16 @@ class Monitor:
                 fred_bundle = self.store.get("macro-fred:live")
         return frames_by_symbol, benchmark_frames, fred_bundle, missing_reasons
 
+    def _freeze_request(self, req):
+        frozen = req.model_copy(deep=True)
+        if getattr(frozen, "script_file", None) and not (frozen.script_code or "").strip():
+            code, _, _ = resolve_script_source(
+                self.store.directory, script_file=frozen.script_file, strategies_root=self.strategies_directory()
+            )
+            frozen.script_code = code
+        return frozen
+
+    @scheduled
     async def run_backtest_job(
         self,
         req: BacktestRequest,
@@ -3385,6 +3471,8 @@ class Monitor:
 
         mode = self.settings.mode
         resolved = self._resolve_backtest_request(req, mode)
+        if issue := execution_issue([it.symbol for it in resolved.items], resolved.session_mode, resolved.capital_currency):
+            return issue
         frames_by_symbol, benchmark_frames, fred_bundle, missing_reasons = await self._collect_backtest_inputs(
             [resolved], mode, progress_cb=progress_cb
         )
@@ -3409,23 +3497,13 @@ class Monitor:
             ensure_ascii=False,
         )
         bt_cache_key = hashlib.sha256(bt_key_payload.encode("utf-8")).hexdigest()
-        with self.frame_lock:
-            cached_bt = self.backtest_result_cache.get(bt_cache_key)
-        if cached_bt is None:
-            cached_bt = self.store.get_sim_cache("bt-sim-cache:", bt_cache_key)
-            if isinstance(cached_bt, dict) and cached_bt.get("available"):
-                with self.frame_lock:
-                    if len(self.backtest_result_cache) >= 32:
-                        self.backtest_result_cache.pop(next(iter(self.backtest_result_cache)))
-                    self.backtest_result_cache[bt_cache_key] = copy.deepcopy(cached_bt)
-            else:
-                cached_bt = None
+        cached_bt = self._cached_simulation(self.backtest_result_cache, "bt-sim-cache", bt_cache_key)
         if cached_bt is not None:
             _emit(100, "已完成", "命中相同仿真缓存，已直接读取结果")
-            return {**copy.deepcopy(cached_bt), "cached_hit": True}
+            return {**cached_bt, "cached_hit": True}
 
         _emit(62, "执行回测", f"模拟 {len(frames_by_symbol)} 只标的策略信号与资金曲线")
-        result = await asyncio.to_thread(
+        result = await compute_thread(
             run_backtest,
             resolved,
             frames_by_symbol,
@@ -3439,25 +3517,11 @@ class Monitor:
             if not result.get("available"):
                 details = "；".join(f"{sym}：{msg}" for sym, msg in missing_reasons.items())
                 result["reason"] = details
-        if result.get("available"):
-            with self.frame_lock:
-                if len(self.backtest_result_cache) >= 32:
-                    self.backtest_result_cache.pop(next(iter(self.backtest_result_cache)))
-                self.backtest_result_cache[bt_cache_key] = copy.deepcopy(result)
-                self._cache_warn_cache = None
-            try:
-                self.store.put_sim_cache(
-                    "bt-sim-cache:",
-                    "bt-sim-cache-index",
-                    bt_cache_key,
-                    result,
-                    max_entries=40,
-                )
-            except Exception:
-                pass
+        self._cache_simulation(self.backtest_result_cache, "bt-sim-cache", bt_cache_key, result, 40)
         _emit(100, "已完成", "策略回测完成")
         return result
 
+    @scheduled
     async def compare_backtest_jobs(
         self,
         req: BacktestCompareRequest,
@@ -3473,18 +3537,21 @@ class Monitor:
 
         mode = self.settings.mode
         resolved_runs = [self._resolve_backtest_request(r, mode) for r in req.runs]
+        for run in resolved_runs:
+            if issue := execution_issue([it.symbol for it in run.items], run.session_mode, run.capital_currency):
+                return issue
         frames_by_symbol, benchmark_frames, fred_bundle, missing_reasons = await self._collect_backtest_inputs(
             resolved_runs, mode, progress_cb=progress_cb
         )
         names = self._names_lookup(mode)
         _emit(64, "多方案 PK", f"并行对比 {len(resolved_runs)} 套方案")
-        result = await asyncio.to_thread(
+        result = await compute_thread(
             compare_backtests,
             resolved_runs,
             frames_by_symbol,
             benchmark_frames=benchmark_frames,
             fred_bundle=fred_bundle,
-            names_by_symbol=names,
+            names_by_symbol=names, lot_sizes=self._lot_sizes_lookup(),
         )
         if missing_reasons:
             result["missing_reasons"] = missing_reasons
@@ -3496,35 +3563,25 @@ class Monitor:
     @staticmethod
     def _fred_content_signature(fred_bundle: dict | None, *, mode: str) -> str | None:
         """构造严格基于 FRED 宏观观测点内容（而非易变 fetched_at）的确定性指纹。"""
-        if mode == "demo":
-            return f"demo:{utcnow().strftime('%Y-%m-%d')}"
         if not isinstance(fred_bundle, dict):
             return None
-        series = fred_bundle.get("series") or {}
-        if not isinstance(series, dict) or not series:
-            return "empty"
-        digest_items = []
-        for sid in sorted(series.keys()):
-            pts = series.get(sid) or []
-            if isinstance(pts, list) and pts:
-                digest_items.append([str(sid), len(pts), pts[-1]])
-            else:
-                digest_items.append([str(sid), 0, None])
-        raw = json.dumps(digest_items, sort_keys=True, ensure_ascii=False)
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        raw = json.dumps(fred_bundle.get("series"), sort_keys=True, default=str)
+        return hashlib.sha256(raw.encode()).hexdigest()
 
     @staticmethod
     def _frame_fingerprint(frame) -> tuple:
-        if frame is None or frame.empty:
-            return (0, "", "", 0.0)
-        try:
-            first_ts = str(frame["timestamp"].iloc[0])
-            last_ts = str(frame["timestamp"].iloc[-1])
-            last_c = round(float(frame["close"].iloc[-1]), 6)
-            return (len(frame), first_ts, last_ts, last_c)
-        except Exception:
-            return (len(frame), "", "", 0.0)
+        import pandas as pd
 
+        if frame is None or frame.empty:
+            return (0, "")
+        digest = hashlib.sha256(str(list(zip(frame.columns, frame.dtypes))).encode())
+        try:
+            digest.update(pd.util.hash_pandas_object(frame, index=True).values.tobytes())
+        except TypeError:
+            digest.update(frame.to_json(date_unit="ns", double_precision=15).encode())
+        return len(frame), digest.hexdigest(), frame.attrs.get("history_source", "")
+
+    @scheduled
     async def run_horizon_matrix_job(
         self,
         req: HorizonMatrixRequest,
@@ -3560,6 +3617,8 @@ class Monitor:
                 resolved = resolved.model_copy(update=hm_updates)
             raw_syms = [normalize_symbol(s) for s in (resolved.symbols or ast_info["declared_universe"])]
             symbols_py = list(dict.fromkeys(s for s in raw_syms if s))[:24]
+            if issue := execution_issue(symbols_py, resolved.session_mode, resolved.capital_currency):
+                return issue
             if not symbols_py:
                 raise ValueError("请指定标的池或在脚本中声明 UNIVERSE = [...]")
             frames_by_symbol_py: dict[str, object] = {}
@@ -3587,6 +3646,8 @@ class Monitor:
                 {
                     "v": BACKTEST_VERSION,
                     "kind": "python_horizon",
+                    "script_file": resolved.script_file,
+                    "rules": self.settings.rules.model_dump(),
                     "mode": mode,
                     "code_hash": ast_info.get("code_hash") or "",
                     "symbols": symbols_py,
@@ -3612,6 +3673,7 @@ class Monitor:
                             "custom_sell_stamp_bps",
                             "custom_per_share_fee",
                             "custom_fee",
+                            "capital_currency",
                             "session_mode",
                         )
                         if k in req_fields
@@ -3625,27 +3687,17 @@ class Monitor:
                 ensure_ascii=False,
             )
             hm_py_cache_key = hashlib.sha256(hm_py_key_payload.encode("utf-8")).hexdigest()
-            with self.frame_lock:
-                cached_py_hm = self.horizon_result_cache.get(hm_py_cache_key)
-            if cached_py_hm is None:
-                cached_py_hm = self.store.get_sim_cache("horizon-cache:", hm_py_cache_key)
-                if isinstance(cached_py_hm, dict) and cached_py_hm.get("available"):
-                    with self.frame_lock:
-                        if len(self.horizon_result_cache) >= 24:
-                            self.horizon_result_cache.pop(next(iter(self.horizon_result_cache)))
-                        self.horizon_result_cache[hm_py_cache_key] = copy.deepcopy(cached_py_hm)
-                else:
-                    cached_py_hm = None
+            cached_py_hm = self._cached_simulation(self.horizon_result_cache, "horizon-cache", hm_py_cache_key)
             if cached_py_hm is not None:
                 _emit(100, "已完成", "命中相同多起点缓存，已直接读取结果")
-                return {**copy.deepcopy(cached_py_hm), "cached": True}
+                return {**cached_py_hm, "cached": True}
 
             sem = self._get_script_worker_sem()
             if sem.locked():
                 _emit(42, "排队等待", "另一项脚本计算进行中，正在等待沙箱并发槽位")
             async with sem:
                 _emit(50, "多起点模拟", f"沙箱逐月独立模拟（{len(symbols_py)} 只标的）")
-                res_py = await asyncio.to_thread(
+                res_py = await compute_thread(
                     run_python_horizon_matrix,
                     base_dir=self.store.directory,
                     script_file=resolved.script_file,
@@ -3671,6 +3723,7 @@ class Monitor:
                     custom_sell_stamp_bps=resolved.custom_sell_stamp_bps if "custom_sell_stamp_bps" in req_fields else None,
                     custom_per_share_fee=resolved.custom_per_share_fee if "custom_per_share_fee" in req_fields else None,
                     custom_fee=resolved.custom_fee if "custom_fee" in req_fields else None,
+                    capital_currency=resolved.capital_currency if "capital_currency" in req_fields else None,
                     session_mode=resolved.session_mode if "session_mode" in req_fields else None,
                     start_date=resolved.start_date,
                     end_date=resolved.end_date,
@@ -3678,22 +3731,8 @@ class Monitor:
                     lot_sizes=lot_sizes_py,
                     strategies_root=s_root,
                 )
-            if res_py.get("available"):
-                with self.frame_lock:
-                    if len(self.horizon_result_cache) >= 24:
-                        self.horizon_result_cache.pop(next(iter(self.horizon_result_cache)))
-                    self.horizon_result_cache[hm_py_cache_key] = copy.deepcopy(res_py)
-                    self._cache_warn_cache = None
-                try:
-                    self.store.put_sim_cache(
-                        "horizon-cache:",
-                        "horizon-cache-index",
-                        hm_py_cache_key,
-                        res_py,
-                        max_entries=30,
-                    )
-                except Exception:
-                    pass
+            res_py["cached"] = False
+            self._cache_simulation(self.horizon_result_cache, "horizon-cache", hm_py_cache_key, res_py, 30)
             _emit(100, "已完成", "脚本多起点矩阵完成")
             return res_py
         if not req.symbols and req.portfolio_id:
@@ -3713,6 +3752,8 @@ class Monitor:
                 if normalize_symbol(s)
             )
         )
+        if issue := execution_issue(symbols, resolved.session_mode, resolved.capital_currency):
+            return issue
         if not symbols:
             raise ValueError("请至少选择 1 只标的进行多起点回测")
         resolved = resolved.model_copy(update={"symbols": symbols})
@@ -3759,6 +3800,7 @@ class Monitor:
             fred_bundle = demo_fred_bundle(utcnow()) if mode == "demo" else self.store.get("macro-fred:live")
 
         # 构造严格因果缓存键（覆盖标的、复权数据版本、规则与参数版本、脚本、起点、期限与成本）
+        lot_sizes = self._lot_sizes_lookup()
         spy_sig = self._frame_fingerprint(benchmark_frames.get("SPY.US"))
         sym_sigs = {sym: self._frame_fingerprint(frames_by_symbol.get(sym)) for sym in symbols}
         fred_sig = self._fred_content_signature(fred_bundle, mode=mode) if need_macro else None
@@ -3768,48 +3810,20 @@ class Monitor:
                 "mode": mode,
                 "rules": self.settings.rules.model_dump(),
                 "symbols": symbols,
-                "items": [it.model_dump() for it in (resolved.items or [])],
-                "weight_mode": resolved.weight_mode,
-                "rebalance": resolved.rebalance,
-                "include_portfolio_row": bool(resolved.include_portfolio_row),
-                "initial_capital": resolved.initial_capital,
-                "fee_model": resolved.fee_model,
-                "share_rounding": resolved.share_rounding,
-                "slippage_mode": resolved.slippage_mode,
-                "slippage_bps": resolved.slippage_bps,
-                "use_dtb3_rf": resolved.use_dtb3_rf,
-                "cash_interest": resolved.cash_interest,
+                "req": resolved.model_dump(),
+                "lot_sizes": {s: lot_sizes.get(s) for s in symbols},
                 "sym_sigs": sym_sigs,
-                "spy_sig": spy_sig,
+                "bm_sigs": {s: self._frame_fingerprint(f) for s, f in benchmark_frames.items()},
                 "fred_sig": fred_sig,
-                "strategy_id": resolved.strategy_id,
-                "strategy_params": resolved.strategy_params,
-                "overlays": resolved.overlays.model_dump(),
-                "horizon_months": resolved.horizon_months,
-                "window_mode": resolved.window_mode,
-                "cost_bps": resolved.cost_bps,
-                "start_date": resolved.start_date,
-                "end_date": resolved.end_date,
-                "min_warmup_bars": resolved.min_warmup_bars,
             },
             sort_keys=True,
             ensure_ascii=False,
         )
         cache_key = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()
-        with self.frame_lock:
-            cached = self.horizon_result_cache.get(cache_key)
-        if cached is None:
-            cached = self.store.get_sim_cache("horizon-cache:", cache_key)
-            if isinstance(cached, dict) and cached.get("available"):
-                with self.frame_lock:
-                    if len(self.horizon_result_cache) >= 32:
-                        self.horizon_result_cache.pop(next(iter(self.horizon_result_cache)))
-                    self.horizon_result_cache[cache_key] = copy.deepcopy(cached)
-            else:
-                cached = None
+        cached = self._cached_simulation(self.horizon_result_cache, "horizon-cache", cache_key)
         if cached is not None:
             _emit(100, "已完成", "命中相同多起点缓存，已直接读取结果")
-            return {**copy.deepcopy(cached), "cached": True}
+            return {**cached, "cached": True}
 
         # 复用单标的因果预计算（切换 3/6/12/24/36/60/120 月与滚动/不重叠不重算波浪与学术因子）
         prepared_override: dict[str, object] = {}
@@ -3827,9 +3841,11 @@ class Monitor:
                 spy_sig if need_academic else (),
             )
             with self.frame_lock:
-                prep = self.horizon_prepared_cache.get(p_key)
+                prep = self.horizon_prepared_cache.pop(p_key, None)
+                if prep is not None:
+                    self.horizon_prepared_cache[p_key] = prep
             if prep is None:
-                prep = await asyncio.to_thread(
+                prep = await compute_thread(
                     prepare_symbol_data,
                     sym,
                     frame,
@@ -3839,7 +3855,10 @@ class Monitor:
                     need_academic=need_academic,
                 )
                 if prep is not None:
-                    with self.frame_lock:
+                    with self.frame_lock, self.store.lock:
+                        if not current(self.store):
+                            prepared_override[sym] = prep
+                            continue
                         if len(self.horizon_prepared_cache) >= 64:
                             self.horizon_prepared_cache.pop(next(iter(self.horizon_prepared_cache)))
                         self.horizon_prepared_cache[p_key] = prep
@@ -3848,43 +3867,29 @@ class Monitor:
 
         names = self._names_lookup(mode)
         _emit(72, "多起点模拟", f"逐月滚动模拟（{len(prepared_override)} 只标的）")
-        result = await asyncio.to_thread(
+        result = await compute_thread(
             run_horizon_matrix,
             resolved,
             frames_by_symbol,
             benchmark_frames=benchmark_frames,
             fred_bundle=fred_bundle,
             names_by_symbol=names,
-            prepared_override=prepared_override,
+            prepared_override=prepared_override, lot_sizes=lot_sizes,
         )
         if missing_reasons:
             result["missing_reasons"] = missing_reasons
             if not result.get("available"):
                 details = "；".join(f"{sym}：{msg}" for sym, msg in missing_reasons.items())
                 result["reason"] = details
-        if result.get("available"):
-            result["cached"] = False
-            with self.frame_lock:
-                if len(self.horizon_result_cache) >= 32:
-                    self.horizon_result_cache.pop(next(iter(self.horizon_result_cache)))
-                self.horizon_result_cache[cache_key] = copy.deepcopy(result)
-                self._cache_warn_cache = None
-            try:
-                self.store.put_sim_cache(
-                    "horizon-cache:",
-                    "horizon-cache-index",
-                    cache_key,
-                    result,
-                    max_entries=30,
-                )
-            except Exception:
-                pass
+        result["cached"] = False
+        self._cache_simulation(self.horizon_result_cache, "horizon-cache", cache_key, result, 30)
         _emit(100, "已完成", "多起点矩阵计算完成")
         return result
 
     # ------------------------------------------------------------------
     # bt-1.2.0 / bt-2.0.0：因子体检、自由 Python 脚本管理/执行/因果体检与实验账本
     # ------------------------------------------------------------------
+    @scheduled
     async def run_factor_audit_job(
         self,
         req: FactorAuditRequest,
@@ -3957,7 +3962,7 @@ class Monitor:
                 "reason": f"本地满 280 根前复权美股日线的标的仅 {len(bars_by_symbol)} 只（至少需要 5 只才能做横截面因子体检）",
             }
         _emit(42, "横截面评估", f"计算 {len(bars_by_symbol)} 只美股的 16 项因子 IC、衰减与分板块集中度")
-        res = await asyncio.to_thread(
+        res = await compute_thread(
             evaluate_factor_panel,
             bars_by_symbol,
             spy_bars=spy_bars,
@@ -4017,6 +4022,7 @@ class Monitor:
         capital_config: dict,
         requested_start_date: str | None = None,
         requested_end_date: str | None = None,
+        identity: str = "",
     ) -> dict:
         from uuid import uuid4
 
@@ -4061,7 +4067,11 @@ class Monitor:
             )
 
         now_ts = time.time()
-        exp_id = f"exp-{int(now_ts)}-{str(uuid4())[:6]}"
+        exp_id = identity or f"exp-{int(now_ts)}-{str(uuid4())[:6]}"
+        if existing := self.store.get_experiment(exp_id):
+            if not self.store.has_experiment_result_ids([exp_id]):
+                self.store.save_experiment_result(exp_id, {**result, "experiment_id": exp_id})
+            return existing
         record = {
             "id": exp_id,
             "created_ts": now_ts,
@@ -4101,15 +4111,8 @@ class Monitor:
             },
             "equity_curve": eq_compact,
         }
-        self.store.save_experiment(record)
-        try:
-            snap = {k: v for k, v in result.items() if k != "experiment"}
-            snap["experiment_id"] = exp_id
-            self.store.save_experiment_result(exp_id, snap)
-            with self.frame_lock:
-                self._cache_warn_cache = None
-        except Exception:
-            pass
+        self.store.save_experiment(record, {**result, "experiment_id": exp_id})
+        self._cache_warn_cache = None
         return record
 
     def _peek_cached_backtest_frame(self, symbol: str, *, mode: str):
@@ -4128,7 +4131,9 @@ class Monitor:
         for src in (mode, f"macro-{mode}", bt_source):
             bars = self.store.bars(src, sym, "day", count=2000)
             if len(bars) >= 60:
-                return enrich(bars, "day", now, self.settings.rules, venue)
+                frame = enrich(bars, "day", now, self.settings.rules, venue)
+                self._mark_history_source(frame, src, sym)
+                return frame
         return None
 
     def _build_python_sim_cache_key(
@@ -4152,9 +4157,12 @@ class Monitor:
                 "v": BACKTEST_VERSION,
                 "mode": mode,
                 "code_hash": ast_info.get("code_hash") or "",
+                "script_file": req.script_file,
+                "include_replay_symbol": req.include_replay_symbol,
                 "symbols": symbols,
                 "start_date": req.start_date,
                 "end_date": req.end_date,
+                "rules": self.settings.rules.model_dump(),
                 "effective_config": eff_cfg,
                 "config_sources": eff_sources,
                 "check_causality": bool(req.check_causality),
@@ -4170,37 +4178,7 @@ class Monitor:
 
     @staticmethod
     def _effective_config_matches_experiment(eff_cfg: dict, cap_cfg: dict | None) -> bool:
-        if not isinstance(cap_cfg, dict):
-            return False
-        for k in (
-            "initial_capital",
-            "fee_model",
-            "share_rounding",
-            "slippage_mode",
-            "benchmark",
-            "use_dtb3_rf",
-            "cash_interest",
-        ):
-            v1 = eff_cfg.get(k)
-            v2 = cap_cfg.get(k)
-            if isinstance(v1, bool) or isinstance(v2, bool):
-                if bool(v1) != bool(v2):
-                    return False
-            elif isinstance(v1, (int, float)) or isinstance(v2, (int, float)):
-                try:
-                    if abs(float(v1 or 0) - float(v2 or 0)) > 1e-6:
-                        return False
-                except (TypeError, ValueError):
-                    return False
-            elif str(v1 or "") != str(v2 or ""):
-                return False
-        if eff_cfg.get("fee_model") == "fixed_bps":
-            if abs(float(eff_cfg.get("cost_bps") or 0) - float(cap_cfg.get("cost_bps") or 0)) > 1e-6:
-                return False
-        if eff_cfg.get("slippage_mode") == "fixed_bps":
-            if abs(float(eff_cfg.get("slippage_bps") or 0) - float(cap_cfg.get("slippage_bps") or 0)) > 1e-6:
-                return False
-        return True
+        return eff_cfg == cap_cfg
 
     def lookup_python_script_cached_result(self, req: PythonStrategyRunRequest) -> dict:
         """零网络/零沙箱查找当前脚本是否已有匹配的历史持久化仿真快照（切脚本或刷新页面时自动回显）。"""
@@ -4222,6 +4200,8 @@ class Monitor:
         )
         raw_syms = [normalize_symbol(s) for s in (req.symbols or ast_info.get("declared_universe") or [])]
         symbols = list(dict.fromkeys(s for s in raw_syms if s))[:30]
+        if issue := execution_issue(symbols, eff_req.session_mode, eff_req.capital_currency):
+            return {"found": False, **issue}
         if not symbols:
             return {"found": False}
 
@@ -4263,22 +4243,7 @@ class Monitor:
 
         # 1) 精确缓存命中（代码、参数、起止日与底层行情指纹完全一致）
         if py_sim_key:
-            cached_py: dict | None = None
-            with self.frame_lock:
-                cached_py = self.python_result_cache.get(py_sim_key)
-            if cached_py is None:
-                persisted_map = self.store.get("python-sim-cache-index") or {}
-                if isinstance(persisted_map, dict):
-                    mapped_exp_id = persisted_map.get(py_sim_key)
-                    if isinstance(mapped_exp_id, str) and mapped_exp_id:
-                        snap_disk = self.store.get_experiment_result(mapped_exp_id)
-                        exp_meta = self.store.get_experiment(mapped_exp_id)
-                        if isinstance(snap_disk, dict) and snap_disk.get("available"):
-                            cached_py = copy.deepcopy(snap_disk)
-                            if exp_meta:
-                                cached_py["experiment"] = {
-                                    k: v for k, v in exp_meta.items() if k not in {"equity_curve", "script_code"}
-                                }
+            cached_py = self._cached_simulation(self.python_result_cache, "python-sim-cache", py_sim_key)
             if isinstance(cached_py, dict) and cached_py.get("available"):
                 out = copy.deepcopy(cached_py)
                 out["cached_hit"] = True
@@ -4298,6 +4263,8 @@ class Monitor:
             for exp in self.store.list_experiments(limit=80):
                 if exp.get("mode") != "python_script":
                     continue
+                if sorted(symbols) != sorted(exp.get("symbols", [])):
+                    continue
                 if str(exp.get("script_hash") or "") != code_hash:
                     continue
                 if not self._effective_config_matches_experiment(eff_cfg_preview, exp.get("capital_config")):
@@ -4311,7 +4278,7 @@ class Monitor:
                 cur_req_end = str(req.end_date or "")
                 date_diff = (cur_req_start != exp_req_start) or (cur_req_end != exp_req_end)
                 out = copy.deepcopy(snap)
-                out["cached_hit"] = True
+                out["cached_hit"] = False
                 out["experiment"] = {k: v for k, v in exp.items() if k not in {"equity_curve", "script_code"}}
                 return {
                     "found": True,
@@ -4333,6 +4300,29 @@ class Monitor:
         *,
         progress_cb: Callable[[int, str, str], None] | None = None,
     ) -> dict:
+        req = self._freeze_request(req)
+        generation = generation_for(self.store)
+        result = await self._compute_python(req, progress_cb=progress_cb)
+        key = result.pop("_simulation_key", None)
+        symbols = result.pop("_requested_symbols", [])
+        if result.get("available") and req.save_experiment and key:
+            label = req.script_file or "inline_strategy.py"
+            identity = json.dumps([key, req.actor, req.hypothesis, label, req.experiment_key])
+            with self.store.lock:
+                if self.store.get("simulation-generation", 0) != generation:
+                    return result
+                exp = self._record_experiment(
+                    result=result, actor=req.actor, hypothesis=req.hypothesis,
+                    mode_tag="python_script", script_file=label, script_code=req.script_code,
+                    symbols=symbols, capital_config=result.get("effective_config") or {},
+                    requested_start_date=req.start_date, requested_end_date=req.end_date,
+                    identity="exp-" + hashlib.sha256(identity.encode()).hexdigest()[:24],
+                )
+            result["experiment"] = {k: v for k, v in exp.items() if k not in {"equity_curve", "script_code"}}
+        return result
+
+    @scheduled
+    async def _compute_python(self, req, *, progress_cb=None):
         def _emit(pct: int, stage: str, detail: str) -> None:
             if progress_cb is not None:
                 try:
@@ -4355,6 +4345,8 @@ class Monitor:
         )
         raw_syms = [normalize_symbol(s) for s in (req.symbols or ast_info["declared_universe"])]
         symbols = list(dict.fromkeys(s for s in raw_syms if s))[:30]
+        if issue := execution_issue(symbols, eff_req.session_mode, eff_req.capital_currency):
+            return issue
         if not symbols:
             raise ValueError("请在请求中指定标的列表或在脚本中声明 UNIVERSE = [...]")
 
@@ -4401,39 +4393,16 @@ class Monitor:
             lot_sizes=lot_sizes,
         )
         if py_sim_key:
-            cached_py: dict | None = None
-            with self.frame_lock:
-                cached_py = self.python_result_cache.get(py_sim_key)
-            if cached_py is None:
-                persisted_map = self.store.get("python-sim-cache-index") or {}
-                if isinstance(persisted_map, dict):
-                    mapped_exp_id = persisted_map.get(py_sim_key)
-                    if isinstance(mapped_exp_id, str) and mapped_exp_id:
-                        snap_disk = self.store.get_experiment_result(mapped_exp_id)
-                        exp_meta = self.store.get_experiment(mapped_exp_id)
-                        if isinstance(snap_disk, dict) and snap_disk.get("available"):
-                            cached_py = copy.deepcopy(snap_disk)
-                            if exp_meta:
-                                cached_py["experiment"] = {
-                                    k: v for k, v in exp_meta.items() if k not in {"equity_curve", "script_code"}
-                                }
-                            with self.frame_lock:
-                                if len(self.python_result_cache) >= 32:
-                                    self.python_result_cache.pop(next(iter(self.python_result_cache)))
-                                self.python_result_cache[py_sim_key] = copy.deepcopy(cached_py)
-            if cached_py is not None:
+            cached_py = self._cached_simulation(self.python_result_cache, "python-sim-cache", py_sim_key)
+            if cached_py and cached_py.get("available"):
                 _emit(100, "已完成", "命中相同仿真缓存，已直接读取结果")
-                out_cached = copy.deepcopy(cached_py)
-                out_cached["cached_hit"] = True
-                if missing_reasons:
-                    out_cached["missing_reasons"] = missing_reasons
-                return out_cached
+                return {**cached_py, "cached_hit": True, "_simulation_key": py_sim_key, "_requested_symbols": symbols}
 
         sem = self._get_script_worker_sem()
         if sem.locked():
             _emit(38, "排队等待", "另一项脚本计算进行中，正在等待沙箱并发槽位")
         async with sem:
-            result = await asyncio.to_thread(
+            result = await compute_thread(
                 run_python_strategy,
                 req,
                 self.store.directory,
@@ -4448,47 +4417,9 @@ class Monitor:
         if missing_reasons:
             result["missing_reasons"] = missing_reasons
 
-        if result.get("available") and req.save_experiment:
-            _emit(97, "写入账本", "保存回测实验记录")
-            eff_cfg_save = result.get("effective_config") or {
-                "initial_capital": req.initial_capital,
-                "fee_model": req.fee_model,
-                "cost_bps": req.cost_bps,
-                "share_rounding": req.share_rounding,
-                "slippage_mode": req.slippage_mode,
-                "use_dtb3_rf": req.use_dtb3_rf,
-                "cash_interest": req.cash_interest,
-            }
-            exp = self._record_experiment(
-                result=result,
-                actor=req.actor,
-                hypothesis=req.hypothesis,
-                mode_tag="python_script",
-                script_file=script_label,
-                script_code=code,
-                symbols=symbols,
-                capital_config=eff_cfg_save,
-                requested_start_date=req.start_date,
-                requested_end_date=req.end_date,
-            )
-            result["experiment"] = {k: v for k, v in exp.items() if k not in {"equity_curve", "script_code"}}
-            if py_sim_key:
-                try:
-                    idx_map = self.store.get("python-sim-cache-index") or {}
-                    if not isinstance(idx_map, dict):
-                        idx_map = {}
-                    idx_map[py_sim_key] = exp["id"]
-                    if len(idx_map) > 60:
-                        for old_k in list(idx_map.keys())[: len(idx_map) - 60]:
-                            idx_map.pop(old_k, None)
-                    self.store.set("python-sim-cache-index", idx_map)
-                except Exception:
-                    pass
-        if result.get("available") and py_sim_key:
-            with self.frame_lock:
-                if len(self.python_result_cache) >= 32:
-                    self.python_result_cache.pop(next(iter(self.python_result_cache)))
-                self.python_result_cache[py_sim_key] = copy.deepcopy(result)
+        if result.get("available") and py_sim_key and current(self.store):
+            self._cache_simulation(self.python_result_cache, "python-sim-cache", py_sim_key, result, 60)
+            result.update(_simulation_key=py_sim_key, _requested_symbols=symbols)
         _emit(100, "已完成", "脚本回测完成")
         return result
 
@@ -4529,6 +4460,7 @@ class Monitor:
         is_success: Callable[[dict], bool] | None = None,
     ) -> dict:
         """在后端独立事件循环中异步启动任意重计算任务，切页或刷新不中断。"""
+        generation = generation_for(self.store)
         job_id = uuid4().hex[:12]
         now_iso = utcnow().isoformat()
         now_mono = time.monotonic()
@@ -4549,20 +4481,14 @@ class Monitor:
             "error": "",
         }
         with self.frame_lock:
+            if len(self.script_job_tasks) >= self.scheduler.capacity:
+                raise ValueError("计算队列已满，请稍后重试")
             self.script_jobs[job_id] = job_entry
-            if len(self.script_jobs) > 25:
-                finished_ids = [
-                    jid
-                    for jid, j in self.script_jobs.items()
-                    if jid != job_id and j.get("status") != "running"
-                ]
-                for old_id in finished_ids[: max(0, len(self.script_jobs) - 25)]:
-                    self.script_jobs.pop(old_id, None)
 
         def _on_progress(pct: int, stage: str, detail: str) -> None:
             with self.frame_lock:
                 cur = self.script_jobs.get(job_id)
-                if cur is None or cur.get("status") != "running":
+                if cur is None or cur.get("status") != "running" or cur.get("stage") == "取消中":
                     return
                 cur["progress"] = max(int(cur.get("progress") or 0), min(99, int(pct)))
                 cur["stage"] = stage
@@ -4573,7 +4499,7 @@ class Monitor:
 
         async def _runner() -> None:
             try:
-                res = await coro_factory(_on_progress)
+                res = await accepted_job(generation, coro_factory, _on_progress)
                 ok = check_ok(res) if isinstance(res, dict) else False
                 with self.frame_lock:
                     cur = self.script_jobs.get(job_id)
@@ -4610,6 +4536,15 @@ class Monitor:
                         cur["updated_at"] = utcnow().isoformat()
             finally:
                 self.script_job_tasks.pop(job_id, None)
+                with self.frame_lock:
+                    finished = sorted((j["_finished_mono"], k) for k, j in self.script_jobs.items()
+                                      if j.get("_finished_mono") is not None and j["status"] != "running")
+                    for _, old in finished[:-25]:
+                        evicted = self.script_jobs.pop(old)
+                        if not evicted.get("_collected"):
+                            self.pending_delivery[old] = evicted
+                    while len(self.pending_delivery) > self.scheduler.capacity - 25:
+                        self.pending_delivery.pop(next(iter(self.pending_delivery)))
 
         task = asyncio.create_task(_runner(), name=f"signaldesk-{kind}-{job_id}")
         self.script_job_tasks[job_id] = task
@@ -4652,6 +4587,7 @@ class Monitor:
                     script_code=typed.script_code,
                     strategies_root=s_root,
                 )
+                typed.script_code = code
                 ast_info = validate_python_script_ast(code)
                 raw_syms = [normalize_symbol(s) for s in (typed.symbols or ast_info["declared_universe"])]
                 if not [s for s in raw_syms if s]:
@@ -4666,7 +4602,7 @@ class Monitor:
                     is_success=lambda res: bool(res.get("checked")),
                 )
             if kind == "horizon_matrix":
-                typed = HorizonMatrixRequest.model_validate(payload)
+                typed = self._freeze_request(HorizonMatrixRequest.model_validate(payload))
                 is_py = bool(typed.script_file or (typed.script_code and typed.script_code.strip()))
                 title = req.title.strip() or (
                     f"脚本多起点 · {typed.script_file or '当前脚本'}"
@@ -4718,30 +4654,43 @@ class Monitor:
             title=title_override or script_label,
             script_file=script_label,
             initial_detail=f"准备运行「{script_label}」（{len(symbols)} 只标的）",
-            coro_factory=lambda cb: self.run_python_strategy_job(req, progress_cb=cb),
+            coro_factory=lambda cb: self.run_python_strategy_job(req.model_copy(update={"script_code": code}), progress_cb=cb),
         )
 
     def get_compute_job(self, job_id: str) -> dict | None:
         with self.frame_lock:
-            job = self.script_jobs.get(job_id)
+            job = self.script_jobs.get(job_id) or self.pending_delivery.get(job_id)
             if job is None:
                 return None
+            if job["status"] != "running":
+                job["_collected"] = True
             return self._serialize_compute_job(job, include_result=True)
 
-    def list_compute_jobs(self, *, kind: str | None = None) -> list[dict]:
+    def list_compute_jobs(self, *, kind: str | None = None, offset: int = 0, limit: int = 25) -> list[dict]:
         with self.frame_lock:
             jobs = list(self.script_jobs.values())
             if kind:
                 jobs = [j for j in jobs if j.get("kind") == kind]
             jobs.sort(key=lambda j: float(j.get("_started_mono") or 0.0), reverse=True)
-            return [self._serialize_compute_job(j, include_result=False) for j in jobs[:20]]
+            active = [j for j in jobs if j["status"] == "running"]
+            done = [j for j in jobs if j["status"] != "running"]
+            start = max(offset, 0)
+            page = done[start:start + max(0, min(limit, 25))]
+            return [self._serialize_compute_job(j, include_result=False) for j in active + page]
 
     def delete_compute_job(self, job_id: str) -> bool:
-        task = self.script_job_tasks.pop(job_id, None)
-        if task is not None and not task.done():
-            task.cancel()
         with self.frame_lock:
-            return self.script_jobs.pop(job_id, None) is not None
+            job = self.script_jobs.get(job_id)
+            if not job:
+                return self.pending_delivery.pop(job_id, None) is not None
+            task = self.script_job_tasks.get(job_id)
+            if task and not task.done():
+                if job["stage"] != "取消中":
+                    job.update(stage="取消中", detail="等待计算退出或解除订阅")
+                    task.get_loop().call_soon_threadsafe(task.cancel)
+            else:
+                self.script_jobs.pop(job_id, None)
+            return True
 
     def get_python_strategy_job(self, job_id: str) -> dict | None:
         return self.get_compute_job(job_id)
@@ -4749,6 +4698,7 @@ class Monitor:
     def list_python_strategy_jobs(self) -> list[dict]:
         return self.list_compute_jobs(kind="python_script")
 
+    @scheduled
     async def check_python_causality_job(
         self,
         req: PythonCausalityCheckRequest,
@@ -4794,42 +4744,19 @@ class Monitor:
                 benchmark_frames["SPY.US"] = spy_df
         fred_bundle = demo_fred_bundle(utcnow()) if mode == "demo" else self.store.get("macro-fred:live")
 
-        def _do_check() -> dict:
-            from .macro import rolling_macro_regime
-
-            spy_f = benchmark_frames.get("SPY.US")
-            prep_map = {}
-            for idx, sym in enumerate(symbols, start=1):
-                _emit(38 + int(28 * (idx - 1) / total_syms), "计算特征", f"准备因果指标 ({idx}/{total_syms})：{sym}")
-                f = frames_by_symbol.get(sym)
-                if f is None:
-                    f = benchmark_frames.get(sym)
-                p = prepare_symbol_data(sym, f, spy_frame=spy_f, need_wave=True, need_levels=False, need_academic=True)
-                if p is not None:
-                    prep_map[sym] = p
-            active = [s for s in symbols if s in prep_map]
-            if not active:
-                return {"checked": False, "passed": False, "reason": "无有效历史日线数据"}
-            all_dates = sorted({d for s in active for d in prep_map[s].dates})
-            m_df = rolling_macro_regime(fred_bundle, benchmark_frames, all_dates)
-            macro_map = {
-                str(row["date"]): {
-                    "macro_available": bool(row["macro_available"]),
-                    "quadrant_code": str(row["quadrant_code"]),
-                    "red_count": int(row["red_count"]),
-                    "macro_headwind_flag": bool(row["macro_headwind_flag"]),
-                    "macro_exposure_multiplier": float(row["macro_exposure_multiplier"])
-                    if row["macro_exposure_multiplier"] == row["macro_exposure_multiplier"]
-                    else 1.0,
-                }
-                for _, row in m_df.iterrows()
-            }
-            _emit(72, "因果体检", "对比全量与截断/扰动未来 K 线输出")
-            res = run_causality_check(code, all_dates, active, prep_map, macro_map)
-            _emit(100, "已完成", "未来函数体检完成")
-            return {**res, "script_file": script_label, "script_hash": code_hash, "symbols": active}
-
-        return await asyncio.to_thread(_do_check)
+        check = PythonStrategyRunRequest(
+            script_code=code, script_file=req.script_file, symbols=symbols,
+            start_date=req.start_date, end_date=req.end_date, save_experiment=False,
+        )
+        async with self._get_script_worker_sem():
+            result = await compute_thread(
+                run_python_strategy, check, self.store.directory, frames_by_symbol,
+                benchmark_frames=benchmark_frames, fred_bundle=fred_bundle, lot_sizes=self._lot_sizes_lookup(),
+                causality_only=True, progress_cb=progress_cb,
+            )
+        _emit(100, "已完成", "未来函数体检完成")
+        return {"checked": False, "passed": False, **result, "script_file": script_label,
+                "script_hash": code_hash, "symbols": symbols}
 
     def list_experiments(self, limit: int = 80) -> dict:
         rows = self.store.list_experiments(limit=limit)
@@ -4858,9 +4785,11 @@ class Monitor:
         if snap is None:
             return {
                 "available": False,
-                "reason": "该历史实验记录早于快照归档版本，无完整回放结果；可点击「回滚载入代码」重新运行。",
+                "reason": "完整快照已清理或未归档，可点击「回滚载入代码」重新运行。",
                 "experiment": {k: v for k, v in exp.items() if k != "equity_curve"},
             }
+        if not (exp.get("capital_config") or {}).get("capital_currency"):
+            snap["data_notes"] = [*(snap.get("data_notes") or []), "旧口径实验，未确认本金单位，未按历史汇率折算。"]
         return {
             **snap,
             "cached_hit": True,
@@ -4868,20 +4797,7 @@ class Monitor:
         }
 
     def delete_experiment(self, exp_id: str) -> bool:
-        deleted = self.store.delete_experiment(exp_id)
-        if deleted:
-            with self.frame_lock:
-                self.python_result_cache = {
-                    k: v
-                    for k, v in self.python_result_cache.items()
-                    if (v.get("experiment") or {}).get("id") != exp_id
-                }
-            idx_map = self.store.get("python-sim-cache-index")
-            if isinstance(idx_map, dict):
-                cleaned = {k: v for k, v in idx_map.items() if v != exp_id}
-                if len(cleaned) != len(idx_map):
-                    self.store.set("python-sim-cache-index", cleaned)
-        return deleted
+        return self.store.delete_experiment(exp_id)
 
     def compare_experiments_job(self, req: ExperimentCompareRequest) -> dict:
         """直接基于实验账本持久化净值曲线构建多方案同屏 PK 对比。"""
@@ -4892,6 +4808,12 @@ class Monitor:
             r = self.store.get_experiment(eid)
             if r and r.get("equity_curve"):
                 recs.append(r)
+        currencies = {(r.get("capital_config") or {}).get("capital_currency") for r in recs}
+        if len(currencies) > 1 or any(
+            execution_issue(r.get("symbols", []), "regular_daily", (r.get("capital_config") or {}).get("capital_currency", "USD"))
+            for r in recs
+        ):
+            return {"available": False, "reason": "缺少历史汇率或本金单位不一致，请按币种分别对比。"}
         if len(recs) < 2:
             return {"available": False, "reason": "至少需要 2 条含有效净值曲线的实验记录才能同屏 PK"}
 
@@ -5215,6 +5137,12 @@ class Monitor:
             cfg["use_dtb3_rf"] = bool(req.use_dtb3_rf)
         if "cash_interest" in fields_set and req.cash_interest is not None:
             cfg["cash_interest"] = bool(req.cash_interest)
+        execution_options = ("qty_step", "custom_fee", "custom_commission_bps", "custom_min_fee",
+                             "custom_sell_stamp_bps", "custom_per_share_fee", "session_mode", "capital_currency")
+        for option in execution_options:
+            if option in fields_set:
+                cfg[option] = getattr(req, option)
+        extra = {k: cfg[k] for k in execution_options if cfg.get(k) is not None}
         if "script_file" in fields_set:
             cfg["script_file"] = req.script_file
         if "script_code" in fields_set:
@@ -5239,6 +5167,7 @@ class Monitor:
 
         def _build_bt_request() -> BacktestRequest:
             return BacktestRequest(
+                **extra,
                 name=str(cfg.get("name") or "") or default_run_name,
                 strategy_id=cfg["strategy_id"],
                 items=[StrategyPortfolioItem.model_validate(it) for it in cfg["items"]],
@@ -5344,12 +5273,14 @@ class Monitor:
                     "custom_sell_stamp_bps",
                     "custom_per_share_fee",
                     "custom_fee",
+                    "capital_currency",
                     "session_mode",
                 ):
                     if opt_k in fields_set and getattr(req, opt_k) is not None:
                         hm_kwargs[opt_k] = getattr(req, opt_k)
             else:
                 hm_kwargs.update(
+                    **extra,
                     cost_bps=float(cfg.get("cost_bps", 10.0)),
                     initial_capital=float(cfg.get("initial_capital", DEFAULT_INITIAL_CAPITAL)),
                     fee_model=cfg.get("fee_model", DEFAULT_FEE_MODEL),
@@ -5504,6 +5435,7 @@ class Monitor:
                 "custom_sell_stamp_bps",
                 "custom_per_share_fee",
                 "custom_fee",
+                "capital_currency",
                 "session_mode",
             ):
                 if opt_k in fields_set and getattr(req, opt_k) is not None:

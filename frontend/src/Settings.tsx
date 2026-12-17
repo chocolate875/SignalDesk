@@ -1224,7 +1224,7 @@ export default function SettingsPanel({
                         </b>
                         <small>
                           {btCache
-                            ? `${btCache.total_symbols} 只标的 · ${btCache.total_rows.toLocaleString()} 条回测日线 · ${btCache.sim_cache?.snapshots ?? 0} 条仿真快照（约 ${btCache.total_mb_estimate.toFixed(2)} MB），不影响持仓、自选与实验元数据。`
+                            ? `${btCache.total_symbols} 只标的 · ${btCache.total_rows.toLocaleString()} 条回测日线 · ${btCache.sim_cache?.snapshots ?? 0} 条仿真快照（约 ${btCache.total_mb_estimate.toFixed(2)} MB）。512 MB 为提醒阈值。内置、脚本和矩阵缓存各限 256 MiB，自动淘汰保留实验快照，手动清理仅保留实验元数据。`
                             : btCacheErr
                               ? "读取失败，请重新打开设置重试。"
                               : "正在统计缓存占用…"}
@@ -1249,6 +1249,7 @@ export default function SettingsPanel({
                               stats: BacktestCacheStats;
                             }>("/cache/backtest/clear", { method: "POST" });
                             setBtCache(res.stats);
+                            window.dispatchEvent(new Event("signaldesk-cache-cleared"));
                             try {
                               const hs = await api<HistoryGovernanceStatus>("/history/status");
                               setData((old: any) =>

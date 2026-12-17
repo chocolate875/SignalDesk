@@ -16,6 +16,7 @@ class Store:
         if os.name != "nt":
             directory.chmod(0o700)
         self.lock = threading.RLock()
+        self.history_revision = 0
         self.db = sqlite3.connect(directory / "signaldesk.sqlite3", check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
@@ -117,9 +118,11 @@ class Store:
                    (json_extract(excluded.payload,'$.confirmed') OR NOT json_extract(bars.payload,'$.confirmed'))""",
                 [(source, symbol, timeframe, b["timestamp"], json.dumps(b, allow_nan=False)) for b in bars],
             )
+            if cursor.rowcount:
+                self.history_revision += 1
             return cursor.rowcount
 
-    def replace_bars(self, source: str, symbol: str, timeframe: str, bars: list[dict]) -> int:
+    def replace_bars(self, source: str, symbol: str, timeframe: str, bars: list[dict], *, providers: dict | None = None) -> int:
         """检测到拆股/合股/除权因子变化时，原子清空并重写该标的整段前复权历史 K 线。"""
         source = self._bar_source(source)
         with self.lock, self.db:
@@ -127,12 +130,16 @@ class Store:
                 "DELETE FROM bars WHERE source=? AND symbol=? AND timeframe=?",
                 (source, symbol, timeframe),
             )
+            if providers is not None:
+                self._write_kv("history-providers:live", providers)
             if not bars:
                 return 0
             cursor = self.db.executemany(
                 "INSERT OR REPLACE INTO bars VALUES(?,?,?,?,?)",
                 [(source, symbol, timeframe, b["timestamp"], json.dumps(b, allow_nan=False)) for b in bars],
             )
+            if cursor.rowcount:
+                self.history_revision += 1
             return cursor.rowcount
 
     def bars(self, source: str, symbol: str, timeframe: str, count: int = 6000) -> list[dict]:
@@ -299,7 +306,7 @@ class Store:
             ).fetchall()
         return [{**json.loads(r["payload"]), "status": r["status"]} for r in rows]
 
-    def save_experiment(self, record: dict):
+    def save_experiment(self, record: dict, snapshot: dict | None = None):
         with self.lock, self.db:
             self.db.execute(
                 """INSERT INTO backtest_experiments(id, created, universe_key, payload)
@@ -313,6 +320,9 @@ class Store:
                     json.dumps(record, ensure_ascii=False, allow_nan=False),
                 ),
             )
+
+            if snapshot is not None:
+                self._write_kv(f"exp-result:{record['id']}", snapshot)
 
     def list_experiments(self, limit: int = 80) -> list[dict]:
         with self.lock:
@@ -333,6 +343,9 @@ class Store:
     def delete_experiment(self, exp_id: str) -> bool:
         with self.lock, self.db:
             cur = self.db.execute("DELETE FROM backtest_experiments WHERE id=?", (exp_id,))
+            legacy = self.get("python-sim-cache-index")
+            if isinstance(legacy, dict) and exp_id in legacy.values():
+                self._write_kv("python-sim-cache-index", {k: v for k, v in legacy.items() if v != exp_id})
             self.db.execute("DELETE FROM kv WHERE key=?", (f"exp-result:{exp_id}",))
             return cur.rowcount > 0
 
@@ -357,48 +370,54 @@ class Store:
         prefix_len = len("exp-result:")
         return {str(r[0])[prefix_len:] for r in rows}
 
+    def touch_sim_cache(self, prefix: str, key: str):
+        index = prefix.rstrip(":") + "-index"
+        with self.lock, self.db:
+            keys = self.get(index, [])
+            if isinstance(keys, list) and key in keys and keys[-1] != key:
+                keys.remove(key)
+                self._write_kv(index, [*keys, key])
+
     def get_sim_cache(self, prefix: str, key: str) -> dict | None:
-        """读取 SQLite 中按前缀与哈希键持久化的回测/多起点仿真结果快照。"""
-        val = self.get(f"{prefix}{key}")
-        return val if isinstance(val, dict) else None
+        with self.lock:
+            val = self.get(prefix + key)
+            if isinstance(val, dict):
+                self.touch_sim_cache(prefix, key)
+                return val
+        return None
 
     def put_sim_cache(
-        self,
-        prefix: str,
-        index_key: str,
-        key: str,
-        value: dict,
-        *,
-        max_entries: int = 40,
+        self, prefix: str, index_key: str, key: str, value: dict, *,
+        max_entries: int = 40, max_bytes: int = 256 * 1024 * 1024,
     ) -> None:
-        """写入带 LRU 淘汰上限的持久化仿真缓存快照。"""
-        clean_cap = max(1, int(max_entries))
+        """Evict derived snapshots only. Saved experiments have independent ownership."""
+        from .computation import current
+
         with self.lock, self.db:
-            row = self.db.execute("SELECT value FROM kv WHERE key=?", (index_key,)).fetchone()
-            idx_list: list[str] = []
-            if row:
-                try:
-                    loaded = json.loads(row[0])
-                    if isinstance(loaded, list):
-                        idx_list = [str(k) for k in loaded if isinstance(k, str)]
-                except Exception:
-                    idx_list = []
-            if key in idx_list:
-                idx_list = [k for k in idx_list if k != key]
-            idx_list.append(key)
-            while len(idx_list) > clean_cap:
-                old_k = idx_list.pop(0)
-                self.db.execute("DELETE FROM kv WHERE key=?", (f"{prefix}{old_k}",))
-            self._write_kv(f"{prefix}{key}", value)
-            self._write_kv(index_key, idx_list)
+            if not current(self):
+                return
+            self._write_kv(prefix + key, value)
+            sizes = {k[len(prefix):]: size for k, size in self.db.execute(
+                "SELECT key, length(CAST(value AS BLOB)) FROM kv WHERE key GLOB ?", (prefix + "*",)
+            )}
+            index = self.get(index_key, [])
+            keys = [k for k in index if k in sizes and k != key] if isinstance(index, list) else []
+            keys = [k for k in sizes if k not in keys and k != key] + keys + [key]
+            total = sum(sizes.values())
+            while keys and (len(keys) > max_entries or total > max_bytes):
+                evict = keys.pop(0)
+                total -= sizes[evict]
+                self.db.execute("DELETE FROM kv WHERE key=?", (prefix + evict,))
+            self._write_kv(index_key, keys)
 
     def sim_cache_stats(self) -> dict:
         """统计 SQLite 中持久化的全部仿真结果快照（脚本/内置/多起点）与缓存索引条目及占用估算。"""
         with self.lock:
             row = self.db.execute(
-                """SELECT COUNT(*), COALESCE(SUM(LENGTH(value)), 0)
+                """SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(value AS BLOB))), 0)
                    FROM kv
                    WHERE key LIKE 'exp-result:%'
+                      OR key LIKE 'python-sim-cache:%'
                       OR key LIKE 'bt-sim-cache:%'
                       OR key LIKE 'horizon-cache:%'
                       OR key IN ('python-sim-cache-index', 'bt-sim-cache-index', 'horizon-cache-index')"""
@@ -406,6 +425,7 @@ class Store:
             snap_row = self.db.execute(
                 """SELECT COUNT(*) FROM kv
                    WHERE key LIKE 'exp-result:%'
+                      OR key LIKE 'python-sim-cache:%'
                       OR key LIKE 'bt-sim-cache:%'
                       OR key LIKE 'horizon-cache:%'"""
             ).fetchone()
@@ -422,9 +442,11 @@ class Store:
     def clear_simulation_caches(self) -> dict:
         """清理 SQLite 中持久化的全部仿真结果快照与同仿真索引，保留实验账本元数据与组合配置。"""
         with self.lock, self.db:
+            self._write_kv("simulation-generation", self.get("simulation-generation", 0) + 1)
             snap_count = self.db.execute(
                 """DELETE FROM kv
                    WHERE key LIKE 'exp-result:%'
+                      OR key LIKE 'python-sim-cache:%'
                       OR key LIKE 'bt-sim-cache:%'
                       OR key LIKE 'horizon-cache:%'"""
             ).rowcount

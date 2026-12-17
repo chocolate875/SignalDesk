@@ -12,10 +12,8 @@ from fastapi.testclient import TestClient
 from signaldesk.app import create_app
 from signaldesk.backtest import (
     STRATEGY_CATALOG,
-    prepare_symbol_data,
     run_backtest,
     run_horizon_matrix,
-    run_single_asset_strategy,
 )
 from signaldesk.calendar import NY
 from signaldesk.demo import make_bars, make_benchmark_bars
@@ -233,34 +231,25 @@ def test_horizon_matrix_equivalence_zero_lookahead_and_missing_states():
     assert summary["comparable_count"] + summary["missing_count"] == summary["total_cells"]
     assert "滚动" in res_roll["overlapping_warning"]
 
-    # 逐格对齐单次 run_single_asset_strategy
-    aapl_prep = prepare_symbol_data("AAPL.US", frames["AAPL.US"], need_wave=True, need_levels=False, need_academic=False)
-    assert aapl_prep is not None
     first_cell = next(c for c in res_roll["rows"][0]["cells"] if c["status"] != "missing")
-    rs = run_single_asset_strategy(
-        aapl_prep,
-        "wave_pullback",
-        cost_bps=10.0,
-        start_date=first_cell["start_date"],
-        end_date=first_cell["end_date"],
-    )
-    rb = run_single_asset_strategy(
-        aapl_prep,
-        "buy_and_hold",
-        cost_bps=10.0,
-        start_date=first_cell["start_date"],
-        end_date=first_cell["end_date"],
-    )
-    assert abs(round((rs["equity"][-1] - 1.0) * 100.0, 2) - first_cell["strategy_return_pct"]) <= 1e-9
-    assert abs(round((rb["equity"][-1] - 1.0) * 100.0, 2) - first_cell["hold_return_pct"]) <= 1e-9
+    single = run_backtest(BacktestRequest(
+        items=[StrategyPortfolioItem(symbol="AAPL.US", weight=1.0)],
+        strategy_id=req_roll.strategy_id, rebalance=req_roll.rebalance,
+        start_date=first_cell["start_date"], end_date=first_cell["end_date"],
+    ), frames)
+    assert single["headline"]["total_return_pct"] == first_cell["strategy_return_pct"]
+    assert single["headline"]["buy_hold_total_return_pct"] == first_cell["hold_return_pct"]
+    assert single["headline"]["max_drawdown_pct"] == first_cell["strategy_max_dd_pct"]
+    assert len(single["fill_trades"]) == first_cell["fill_count"]
+    assert single["capital_summary"]["total_cost"] == first_cell["total_cost"]
+    assert single["capital_summary"]["ending_cash"] == first_cell["ending_cash"]
 
-    # 不重叠窗口数严格少于滚动窗口
     res_disj = run_horizon_matrix(req_roll.model_copy(update={"window_mode": "disjoint"}), frames)
     assert res_disj["available"] is True
     assert res_disj["summary"]["month_count"] < res_roll["summary"]["month_count"]
 
     # 零未来泄露检验：篡改首窗结束日之后的全部未来行情，首窗结果必须完全不变
-    cut_idx = aapl_prep.dates.index(first_cell["end_date"]) + 1
+    cut_idx = [str(bar["timestamp"])[:10] for bar in aapl_bars].index(first_cell["end_date"]) + 1
     mut_aapl = enrich(_perturb_bars(aapl_bars, cut_idx, "spike"), "day", NOW, rules, US)
     res_mut = run_horizon_matrix(req_roll, {"AAPL.US": mut_aapl, "MSFT.US": frames["MSFT.US"]})
     mut_first = next(
@@ -291,7 +280,7 @@ def test_horizon_matrix_equivalence_zero_lookahead_and_missing_states():
         strategy_id="wave_pullback",
         horizon_months=6,
         window_mode="disjoint",
-        start_date=aapl_prep.dates[10],
+        start_date=str(aapl_bars[10]["timestamp"])[:10],
         min_warmup_bars=252,
     )
     res_early = run_horizon_matrix(early_req, frames)

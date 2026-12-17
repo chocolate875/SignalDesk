@@ -298,8 +298,9 @@ def test_buy_and_hold_accounting_identity_and_overnight_gap_stop():
     )
     bt_cash = run_backtest(req_cash, {"MSFT.US": frame})
     assert bt_cash["available"] is True
-    assert bt_cash["cash_reserve_pct"] == 40.0
     expected_port = 0.40 + 0.60 * expected_nav
+    assert bt_cash["weights_history"][-1]["cash"] == 2000
+    assert bt_cash["cash_reserve_pct"] == round(40.0 / expected_port, 1)
     assert math.isclose(bt_cash["equity_curve"][-1]["strategy"], round(expected_port, 4), abs_tol=1e-4)
 
     # 3) 隔夜暴跌跳空穿年线止损：必须按真实 T+1 开盘价成交，绝不能按收盘价或均线价成交
@@ -534,11 +535,7 @@ def test_audit_regressions_spy_gap_cross_market_rebal_cost_scale_and_sortino():
         cost_bps=10.0,
     )
     bt_xm = run_backtest(req_xm, {"NVDA.US": frame_us, "00700.HK": frame_hk})
-    assert bt_xm["available"] is True
-    # 期末两市场权重都应健康维持在 35%~65% 附近，绝不会被单边休市清零
-    w_map = {it["symbol"]: it["weight_pct"] for it in bt_xm["items"]}
-    assert 30.0 <= (w_map["NVDA.US"] or 0.0) <= 70.0
-    assert 30.0 <= (w_map["00700.HK"] or 0.0) <= 70.0
+    assert not bt_xm["available"] and "跨币种" in bt_xm["reason"]
 
     # 3) 部分仓位持仓期间隔夜跳空不得每日虚增换手；cost_drag_pct 不得被净值倍数放大
     prep = prepare_symbol_data("NVDA.US", frame_us, spy_frame=spy_frame, need_academic=True)

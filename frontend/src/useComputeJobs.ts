@@ -88,6 +88,7 @@ export function useComputeJobs(api: ApiFn, enabled: boolean): ComputeJobsControl
   const jobsRef = useRef<ComputeJobEntry[]>([]);
   const handlersRef = useRef<Map<string, HandlerBag>>(new Map());
   const targetsRef = useRef<Map<string, ComputeJobTarget>>(new Map());
+  const cancellingRef = useRef(new Set<string>());
   const settledRef = useRef<Set<string>>(new Set());
   const dismissedRef = useRef<Set<string>>(new Set());
   const pollTimerRef = useRef<number | null>(null);
@@ -111,30 +112,39 @@ export function useComputeJobs(api: ApiFn, enabled: boolean): ComputeJobsControl
       const handlers = handlersRef.current.get(summary.job_id);
       const target = targetsRef.current.get(summary.job_id) ?? defaultTargetFor(summary.kind);
 
+      let full: ComputeJobEntry;
       try {
-        const full = await api<ComputeJobEntry>(
+        full = await api<ComputeJobEntry>(
           `/backtest/jobs/${encodeURIComponent(summary.job_id)}`,
           { timeoutMs: 20000 },
         );
-        const merged: ComputeJobEntry = { ...full, target };
-        commitJobs((prev) =>
-          prev.map((j) => (j.job_id === merged.job_id ? merged : j)),
-        );
-        if (merged.status === "done") {
-          handlers?.onDone?.(merged.result, merged);
-        } else {
-          const reason = merged.error || "计算未完成";
-          handlers?.onError?.(reason, merged);
-        }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "读取任务结果失败";
-        const failed: ComputeJobEntry = { ...summary, status: "error", error: msg, target };
-        commitJobs((prev) =>
-          prev.map((j) => (j.job_id === failed.job_id ? failed : j)),
-        );
-        handlers?.onError?.(msg, failed);
-      } finally {
-        handlersRef.current.delete(summary.job_id);
+        if ((err as { status?: number })?.status !== 404) {
+          settledRef.current.delete(summary.job_id);
+          commitJobs((prev) => prev.map((j) => j.job_id === summary.job_id
+            ? { ...j, status: "running", stage: "重试读取结果" } : j));
+          return;
+        }
+        full = { ...summary, status: "error", error: "任务记录已过期或服务已重启" };
+      }
+      if (full.status === "running") {
+        settledRef.current.delete(summary.job_id);
+        return;
+      }
+      const merged: ComputeJobEntry = { ...full, target };
+      if (cancellingRef.current.delete(summary.job_id)) {
+        merged.status = "error";
+        merged.stage = "已取消";
+        merged.error = "任务已取消";
+        delete merged.result;
+      }
+      handlersRef.current.delete(summary.job_id);
+      if (dismissedRef.current.has(summary.job_id)) return;
+      commitJobs((prev) => prev.map((j) => j.job_id === merged.job_id ? merged : j));
+      if (merged.status === "done") {
+        handlers?.onDone?.(merged.result, merged);
+      } else {
+        handlers?.onError?.(merged.error || "计算未完成", merged);
       }
     },
     [api, commitJobs],
@@ -144,7 +154,8 @@ export function useComputeJobs(api: ApiFn, enabled: boolean): ComputeJobsControl
   useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
-    (async () => {
+    let retry: number | undefined;
+    const restore = async () => {
       try {
         const resp = await api<{ jobs: ComputeJobEntry[] }>("/backtest/jobs", {
           timeoutMs: 8000,
@@ -159,15 +170,17 @@ export function useComputeJobs(api: ApiFn, enabled: boolean): ComputeJobsControl
         if (active.length > 0) {
           commitJobs((prev) => {
             const existing = new Set(prev.map((x) => x.job_id));
-            return [...active.filter((x) => !existing.has(x.job_id)), ...prev].slice(0, 12);
+            return [...active.filter((x) => !existing.has(x.job_id)), ...prev];
           });
         }
       } catch {
-        // 静默忽略初始探测异常
+        if (!cancelled) retry = window.setTimeout(restore, 2000);
       }
-    })();
+    };
+    void restore();
     return () => {
       cancelled = true;
+      window.clearTimeout(retry);
     };
   }, [api, commitJobs, enabled]);
 
@@ -199,20 +212,9 @@ export function useComputeJobs(api: ApiFn, enabled: boolean): ComputeJobsControl
           .filter((j) => !dismissedRef.current.has(j.job_id))
           .map((cur) => {
             const srv = serverMap.get(cur.job_id);
-            if (!srv) {
-              if (cur.status === "running") {
-                const lost: ComputeJobEntry = {
-                  ...cur,
-                  status: "error",
-                  stage: "已中断",
-                  detail: "后台任务已结束或服务已重启",
-                  error: "后台任务已结束或服务已重启",
-                };
-                if (!settledRef.current.has(cur.job_id)) {
-                  toSettle.push(lost);
-                }
-                return lost;
-              }
+            if (cur.status !== "running") return cur;
+            if (!srv || srv.status !== "running") {
+              if (!settledRef.current.has(cur.job_id)) toSettle.push(cur);
               return cur;
             }
             const next: ComputeJobEntry = {
@@ -220,11 +222,8 @@ export function useComputeJobs(api: ApiFn, enabled: boolean): ComputeJobsControl
               ...srv,
               target: cur.target ?? targetsRef.current.get(cur.job_id) ?? defaultTargetFor(srv.kind),
             };
-            if (srv.status === "running") {
-              handlersRef.current.get(cur.job_id)?.onProgress?.(next);
-            } else if (!settledRef.current.has(cur.job_id)) {
-              toSettle.push(next);
-            }
+            if (cancellingRef.current.has(cur.job_id)) next.stage = "取消中";
+            else handlersRef.current.get(cur.job_id)?.onProgress?.(next);
             return next;
           });
 
@@ -278,7 +277,7 @@ export function useComputeJobs(api: ApiFn, enabled: boolean): ComputeJobsControl
           onError: opts.onError,
         });
         const entry: ComputeJobEntry = { ...started, target };
-        commitJobs((prev) => [entry, ...prev.filter((j) => j.job_id !== entry.job_id)].slice(0, 12));
+        commitJobs((prev) => [entry, ...prev.filter((j) => j.job_id !== entry.job_id)]);
         if (entry.status !== "running") {
           void settleJob(entry);
         } else {
@@ -307,23 +306,24 @@ export function useComputeJobs(api: ApiFn, enabled: boolean): ComputeJobsControl
 
   const cancelOrDismiss = useCallback(
     async (jobId: string) => {
-      dismissedRef.current.add(jobId);
-      settledRef.current.add(jobId);
-      const handlers = handlersRef.current.get(jobId);
-      handlersRef.current.delete(jobId);
-      targetsRef.current.delete(jobId);
-      const targetJob = jobsRef.current.find((j) => j.job_id === jobId);
-      commitJobs((prev) => prev.filter((j) => j.job_id !== jobId));
-      if (targetJob && targetJob.status === "running") {
-        handlers?.onError?.("任务已取消", { ...targetJob, status: "error", error: "任务已取消" });
+      const job = jobsRef.current.find((j) => j.job_id === jobId);
+      if (!job || cancellingRef.current.has(jobId)) return;
+      if (job.status === "running") {
+        cancellingRef.current.add(jobId);
+        commitJobs((prev) => prev.map((j) => j.job_id === jobId
+          ? { ...j, stage: "取消中", detail: "等待后台确认" } : j));
+      } else {
+        dismissedRef.current.add(jobId);
+        handlersRef.current.delete(jobId);
+        targetsRef.current.delete(jobId);
+        commitJobs((prev) => prev.filter((j) => j.job_id !== jobId));
       }
       try {
-        await api(`/backtest/jobs/${encodeURIComponent(jobId)}`, {
-          method: "DELETE",
-          timeoutMs: 8000,
-        });
+        await api(`/backtest/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE", timeoutMs: 8000 });
       } catch {
-        // 忽略清理异常
+        cancellingRef.current.delete(jobId);
+        commitJobs((prev) => prev.map((j) => j.job_id === jobId && j.status === "running"
+          ? { ...j, stage: "取消请求未确认", detail: "正在重新查询任务" } : j));
       }
     },
     [api, commitJobs],

@@ -1,6 +1,6 @@
 # 算子、因子与提醒口径
 
-本文适用于 SignalDesk v1.7.1。
+本文包含 SignalDesk v1.7.3 开发版口径，当前正式版本为 v1.7.1。
 
 CI 触发时机、分支保护及协作流程调整不改变本文的指标、因子或提醒口径。
 
@@ -183,7 +183,15 @@ RVOL日线基准为此前20个已完成交易日的成交量均值；分时基�
    - 同时输出近 60 日客观峰值 `peak_60d` 与 `2.5 × ATR14` 动态回撤保护位 `trailing_stop = max(0.01, peak_60d - 2.5 × ATR14)`，仅作防盈利回吐参考，不替代个人长期固定失效价。
 6. **脱敏边界与参考属性**：`safe_snapshot()` 白名单透传脱敏的 `academic_factors`、`rating`、`levels` 与 `risk_budget`，严禁包含股数、成本、资产净值与账户标识。输出均带免责说明，仅供复核参考，不构成投资建议。
 
-## 策略与回测引擎口径（`bt-2.0.0`，含 `bt-1.2.0` 横截面轮动与开放式 Python 策略引擎）
+## 回测一致性与缓存
+
+- 内置单次、增强层对照、参数扰动和多起点的策略与买入持有基准共用逐日账本。每个窗口重新初始化现金和持仓。超额买入按整股、整手或显式步长求含费后能负担的最大数量。卖出净额允许为负，现金不足以补差时整笔拒绝。
+- 本金及费用按 `capital_currency` 计，默认 USD。港股需明确选 HKD，沪深 A 股需选 CNY。不同币种分开核算，缺少历史汇率时不生成合并净值。盘外请求在读取缓存前拒绝。
+- 检测到复权漂移时隔离增量。完整重拉须覆盖旧交易日、末日不倒退且无未复权断点，日线与来源在同一事务内替换。失败时保留原数据，后台按重试周期补取。
+- 结果键覆盖行情及基准历史内容、来源、宏观序列、撮合与策略配置、脚本摘要和规则版本。脚本在受理时固定源码。历史实验与当前输入不一致时只能回看，`date_diff` 和 `stale_bars` 均不算精确命中。
+- 内置、矩阵、脚本三类磁盘缓存分别保留至多 40、30、60 条，每类另限 256 MiB，读取更新最近使用顺序。512 MB 是总量提醒阈值。自动淘汰不动已保存实验，设置页和清理工具手动清理会删除实验完整快照并保留元数据。清理前已受理的任务不能将旧结果写回缓存。
+
+## 策略与回测引擎口径（`bt-2.0.1`，含 `bt-1.2.0` 横截面轮动与开放式 Python 策略引擎）
 
 `signaldesk/backtest.py`、`signaldesk/execution.py`、`signaldesk/script_runner.py`、`signaldesk/_script_worker.py` 与 `signaldesk/factor_eval.py` 协同提供彻底独立于看盘页的纯只读历史策略回测与因子体检引擎（模拟组合存储于 `strategy_portfolios:{mode}`，回测临时历史日线独立缓存于 `backtest-live-fwd-v3` / `backtest-demo`，实验记录存于 SQLite `backtest_experiments`，绝不污染实盘持仓、自选与告警）。
 
@@ -203,11 +211,11 @@ RVOL日线基准为此前20个已完成交易日的成交量均值；分时基�
 - 剔除早期 `fusion-1.1.0` 已淘汰的 4 项冗余指标（`zscore20`、`rank20`、`corr20`、`volume_v1_1d`），统一归类为 `技术:`（3 项）、`学术:`（8 项）与 `经典:`（5 项：`mom_12_1`、`rev_1m`、`neg_low_vol_60d`、`neg_beta_126d`、`ma200_dist_pct`）共 16 项因子，采用纯 NumPy 矩阵化与 SQLite 批量读取加速计算，对每项因子输出 5/10/20/40/60 日 RankIC 衰减曲线、20 日 ICIR / t 统计量 / 胜率、Q1–Q5 五分位年化收益与 Q5−Q1 多空价差、20 日秩自相关与换手率；
 - 结合 `instruments.py` 的 GICS 板块映射（`SYMBOL_SECTOR_MAP` / `sector_for_symbol`）输出**按板块拆解的板块内 RankIC** 及 **Top-20% 高分池板块集中度（HHI、主导板块占比、相对全池超配倍数 `overweight_ratio` 与扎堆告警）**。
 
-### 4. 开放式本地 Python 策略引擎、三层安全沙箱与零未来函数体检（`script_runner.py` / `_script_worker.py`）
+### 4. 开放式本地 Python 策略引擎、三层安全沙箱与因果抽查（`script_runner.py` / `_script_worker.py`）
 
 - **脚本目录与协议**：默认位于**项目根目录 `strategies/*.py`**（已被 `.gitignore` 忽略，不入 Git），支持在「设置 → 运行方式」或 `SIGNALDESK_STRATEGIES_DIR` 自定义本地目录（使用 `SIGNALDESK_DATA_DIR` 或测试临时目录隔离运行时自动落在 `<data_dir>/strategies/`），亦支持通过 HTTP 提交内联代码；内置 4 套模板（含 `staged_tranche_entry.py` 分批建仓/退出模板）与编辑器离线[开发手册](python-strategy-guide.md)；配置遵循逐字段优先级 `手动覆盖 > 脚本 CONFIG > 系统默认`，面板默认「根据脚本」并完整保留嵌套 `custom_fee`；两段式接口包含 `UNIVERSE` / `WARMUP_BARS` / `CONFIG`、可选 `compute_indicators(data)` 与 `on_bar(ctx)`（物理闭包切片 `BarContext` 仅暴露 `<= T` 数据与当日模拟账本，支持权重字典与显式 `orders` 分批指令）；
 - **三层隔离沙箱**：① 独立短生命周期子进程（超时强杀单次 `15s` / 多起点 `45s`），环境变量经 `strategy_worker_environment()` 彻底剥离券商/QQ/Vault、全部 LLM API Key 及 `APPDATA`/`LOCALAPPDATA`/`USERPROFILE`；② AST 白名单校验拦截所有双下划线属性、帧逃逸、`pd.io`/`np.ctypeslib`/IO 调用与非白名单导入；③ 子进程在 `exec()` 前安装不可撤销的 CPython `sys.addaudithook`，运行时阻断 `subprocess.*`/`socket.*`/`ctypes.*`/`os.system`、文件写入与非标准库文件读取；
-- **自动尾部篡改因果体检（`run_causality_check`）**：自动选取预热后截断点 `K`，将 `K` 之后未来 K 线截断/暴涨 10 倍/暴跌 90% 后重跑脚本，同时校验 `[0 : K]` 内每日 `target_weights` 与 `compute_indicators` 摘要比特级一致（`diff <= 1e-12`），精准捕获 `.shift(-N)` 等未来函数并阻断合并/标注红灯；
+- **因果抽查**（`run_causality_check`）在评价窗口内多次截断并扰动未来量价，比较自定义指标、指令、成交、现金及持仓。结果报告截点、首个偏差及未覆盖范围，详见[脚本手册](python-strategy-guide.md)。
 - **实验台账（`backtest_experiments`）**：自动落盘脚本代码哈希、假设说明、资金费率配置、因果体检状态、全区间/样本外绩效与同标的池试错轮次（Trial Count 多重检验过拟合预警）。
 
 ### 5. 六条零未来函数铁律
@@ -240,7 +248,7 @@ RVOL日线基准为此前20个已完成交易日的成交量均值；分时基�
    - **严格因果收盘门禁**：所有公开直连源日线均经 `calendar.py` 校验 `ts in cal.sessions` 与 `bar_end(open_utc, "day", market) <= now`，当日盘中未收盘 K 线与日历越界日期绝不落盘；
    - **未复权拆股断点检测（`detect_unadjusted_split_gaps`）**：对已确认常规日线检测贴近常见拆股/合股比例（`1/2, 1/3, ..., 2, 3, ...`）且隔夜跳断平滑、盘中波幅温和（`<= 8%`）、前后 3 日中位数台阶持续的未复权断点（如 2025-12-05 `XLK/XLY/XLU/XLB` 2:1 未复权台阶，绝不误判已连续复权的 `XLE` 或盘中巨震）；拉取阶段自动跳过带断点候选源，回测与多起点矩阵对受影响窗口显式告警/标为数据不足。
 
-## 回测口径统一、多起点矩阵与 Agent 工作台接口（`bt-2.0.0`）
+## 回测口径统一、多起点矩阵与 Agent 工作台接口（`bt-2.0.1`）
 
 > 注：早期受限的 3 行表达式 `custom_script` DSL 已移除（历史 SQLite 中的旧组合读取时自动回退至 `wave_pullback`），全面升级为 `bt-2.0.0` 开放式本地 Python 策略引擎与实验研究平台。
 
@@ -249,7 +257,7 @@ RVOL日线基准为此前20个已完成交易日的成交量均值；分时基�
    - **宏观看板与滚动回放统一**：`rolling_macro_regime()` 与 `compute_macro_regime()` 共用同一套六分项亮灯规则（含 `WALCL−TGA−RRP` `-1σ` 与 `SOFR−IORB > 0`、`NFCI`、`HY OAS / BAA10Y` 10 年分位与 `<10%` 过热、`DFII10` 与 `T10Y3M` 倒挂、`SPY/QQQ/RSP/IWM/HYG/IEF` + 11 板块广度与进攻防御风格、`VIX/VIX3M` 与 `SPY HV20` VRP）；缺数项显式计入 `unavailable_count` 与 `missing_pillars`，禁止将缺数判为风险解除；
    - **满 252 日预热与 `SPY` 残差说明**：`high_52w_ratio` 在看板与滚动面板均要求满 252 根连续已确认常规日线（不足诚实返回 `None`/`NaN`，绝不填零）；`SPY.US` 对自身无残差动量（`residual_mom_z` 恒缺失），开启「残差动量 > 0」过滤开关时在回测结果 `data_notes` 显式提示；
    - **本地与第三方云端绩效隔离**：MACD 等递归 EMA 指标在区间起算预热深度不同（如 2023-01-01 截断后需等待 34 根预热），严禁混用长桥云端与本项目本地回测绩效；
-   - **仿真结果持久化缓存与 512 MB 治理**：内置策略单次回测（`bt-sim-cache:*`）、Python 脚本单次回测（`exp-result:*` + `python-sim-cache-index` + 切脚本自动零网络查回 `/api/backtest/scripts/cached-lookup`）与双方多起点矩阵（`horizon-cache:*`）均持久化至本机 SQLite `kv`（实盘宏观签名 `fred_sig` 采用观测内容摘要而非抓取时间戳 `fetched_at`）；设置页「清理缓存」与 `Clean-SignalDesk.cmd` 一并彻底清理，且总占用超过 `512 MB` 时主动提示清理。
+   - **仿真结果持久化缓存与 512 MB 治理**：内置策略单次回测（`bt-sim-cache:*`）、Python 脚本单次回测（`python-sim-cache:*` + `python-sim-cache-index`，实验归档独立保存为 `exp-result:*` + 切脚本自动零网络查回 `/api/backtest/scripts/cached-lookup`）与双方多起点矩阵（`horizon-cache:*`）均持久化至本机 SQLite `kv`（实盘宏观签名 `fred_sig` 采用观测内容摘要而非抓取时间戳 `fetched_at`）；设置页「清理缓存」与 `Clean-SignalDesk.cmd` 一并彻底清理，且总占用超过 `512 MB` 时主动提示清理。
 2. **多起点、多时间尺度回测矩阵（`run_horizon_matrix` / `run_python_horizon_matrix`）**：
    - 同时支持内置策略与自由 Python 脚本；一次固定同一套策略与参数（切换评价期限 `3/6/12/24/36/60/120` 个月或完整样本绝不重选参），支持逐月滚动（`rolling`）与首月锚定不重叠（`disjoint`）；
    - 每格以该月首个交易日收盘为首次决策点、次日开盘执行（同标的/同池基准次日开盘买入），仅使用窗口前历史预热指标，绝不继承前序持仓、成本、峰值或待执行指令，期末按收盘净值结算；

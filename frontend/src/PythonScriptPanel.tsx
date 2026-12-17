@@ -500,14 +500,24 @@ export default function PythonScriptPanel({
         />
       </div>
 
-      {causalityResult?.checked && (
+      {causalityResult && (causalityResult.checked || !causalityResult.passed) && (
         <div className={`py-causality-box ${causalityResult.passed ? "ok" : "err"}`}>
           {causalityResult.passed ? (
             <CheckCircle2 size={14} aria-hidden="true" />
           ) : (
             <ShieldAlert size={14} aria-hidden="true" />
           )}
-          <span>{causalityResult.reason}</span>
+          <div>
+            {causalityResult.reason}
+            {causalityResult.cut_dates?.length ? (
+              <details>
+                <summary>查看抽查范围</summary>
+                <div>截断日 {causalityResult.cut_dates.join("、")}</div>
+                <div>量价扰动从 {causalityResult.perturbed_after} 后开始</div>
+                <div>{causalityResult.limitations}</div>
+              </details>
+            ) : null}
+          </div>
         </div>
       )}
 

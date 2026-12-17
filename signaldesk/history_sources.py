@@ -664,6 +664,16 @@ class HistoryBudgetManager:
             rec = self._providers_cache.get(self._prov_key(source, symbol))
             return dict(rec) if rec is not None else None
 
+    def replace_daily(self, source: str, symbol: str, provider: str, bars: list[dict], last_date: str) -> int:
+        with self._lock:
+            records = dict(self._providers_cache)
+            records[self._prov_key(source, symbol)] = {
+                "provider": provider, "updated_at": time.time(), "last_bar_date": last_date,
+            }
+            changed = self.store.replace_bars(source, symbol, "day", bars, providers=records)
+            self._providers_cache = records
+            return changed
+
     def record_provider(
         self,
         source: str,
