@@ -127,7 +127,7 @@ export function useWorkbenchSync(
         setPanels((prev) => ({ ...prev, [view]: panel }));
         setDeferred(false);
         if (!initial && meta.navigate_requested) navigate("backtest", view);
-        if (!initial && meta.last_summary)
+        if (!initial && !meta.navigate_requested && meta.last_summary)
           notify(`${meta.last_actor} · ${meta.last_summary}`);
       } catch {
         if (!cancelled) timer = window.setTimeout(sync, 2000);

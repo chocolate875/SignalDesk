@@ -20,6 +20,7 @@ import {
 import { BacktestChart } from "./BacktestChart";
 import { BufferedNumberInput, NumericFieldRegistry } from "./BufferedNumberInput";
 import ExperimentLedgerView from "./ExperimentLedgerView";
+import { ExecutionFills } from "./ExecutionFills";
 import { HorizonMatrixView } from "./HorizonMatrixView";
 import PythonScriptPanel, { type ScriptLoadedEvent } from "./PythonScriptPanel";
 import WeightStackChart from "./WeightStackChart";
@@ -408,6 +409,7 @@ export function ScriptLab({
   const [draftNumeric, setDraftNumeric] = useState<
     Partial<Record<"initial_capital" | "cost_bps" | "slippage_bps", number>>
   >({});
+  const stageRef = useRef<HTMLElement>(null);
   const numRegistryRef = useRef<NumericFieldRegistry>(new NumericFieldRegistry());
 
   const parsedScriptMeta = useMemo(() => parseScriptMetaFromCode(pyCode), [pyCode]);
@@ -952,6 +954,7 @@ export function ScriptLab({
     if (!state || syncId <= lastSyncedRevRef.current) return;
     lastSyncedRevRef.current = syncId;
     const cfg = state.config;
+    if (state.navigate_requested && stageRef.current) stageRef.current.scrollTop = 0;
     const changed = state.actions.at(-1)?.updated;
     const code = cfg.resolved_code ?? cfg.script_code;
     const nextFile = cfg.script_file ?? "";
@@ -985,9 +988,12 @@ export function ScriptLab({
       setDatePreset(cfg.start_date || cfg.end_date ? "custom" : "all");
 
       const key = nextFile.trim() || "__inline__";
-      if (lastRunSnapshotByScript[key]?.code !== code) {
+      const codeChanged = lastRunSnapshotByScript[key]?.code !== code;
+      if (codeChanged || (state.result_revisions && !state.result_revisions.backtest)) {
         setResultsByScript(prev => { const next = { ...prev }; delete next[key]; return next; });
         setCausalityByScript(prev => { const next = { ...prev }; delete next[key]; return next; });
+      }
+      if (state.result_revisions && !state.result_revisions.horizons) {
         setHorizonsByScript(prev => { const next = { ...prev }; delete next[key]; return next; });
       }
       autoLookupSeqRef.current[key] = (autoLookupSeqRef.current[key] ?? 0) + 1;
@@ -1689,7 +1695,7 @@ export function ScriptLab({
         </aside>
 
         {/* 右侧：脚本专属 5 大分析视图 */}
-        <section className="bt-main-stage" aria-label="脚本回测成绩单与分析画布">
+        <section ref={stageRef} className="bt-main-stage" aria-label="脚本回测成绩单与分析画布">
           <div className="bt-stage-tabs" role="tablist" aria-label="脚本回测分析视角">
             <button
               type="button"
@@ -1807,6 +1813,11 @@ export function ScriptLab({
                           {FEE_LABELS[String(result.effective_config.fee_model || "longbridge")] ||
                             result.effective_config.fee_model}{" "}
                           ({sourceBadgeLabel(result.config_sources.fee_model || "default")})
+                        </span>
+                      )}
+                      {result.effective_config?.fee_model === "fixed_bps" && result.effective_config.cost_bps != null && (
+                        <span className="bt-meta-pill tabular">
+                          {result.effective_config.cost_bps} bps（{sourceBadgeLabel(result.config_sources?.cost_bps ?? "default")}）
                         </span>
                       )}
                       {result.causality_check?.checked && (
@@ -1972,6 +1983,7 @@ export function ScriptLab({
                     reverse={reverse}
                     isMobile={isMobile}
                   />
+                  <ExecutionFills result={result} />
 
                   {tranchesList.length > 0 && (
                     <details className="bt-chart-card sl-tranche-card">

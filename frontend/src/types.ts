@@ -1458,6 +1458,15 @@ export type BacktestResult = {
     sharpe: number | null;
   }[];
   trades: BacktestTrade[];
+  fill_trades?: {
+    date: string;
+    symbol: string;
+    side: "BUY" | "SELL";
+    shares: number;
+    price: number;
+    fee: number;
+    reason: string;
+  }[];
   open_positions: {
     symbol: string;
     entry_date: string;

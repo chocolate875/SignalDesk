@@ -670,12 +670,6 @@ export function HorizonMatrixView({
               )}
             </div>
           )}
-          {!matrix.portfolio_summary && matrix.cached && (
-            <div className="hm-cache-bar">
-              <span className="bt-meta-pill tone-cache">已命中多起点缓存 · 免重复计算</span>
-            </div>
-          )}
-
           {/* 矩阵滚动容器（窄屏固定股票列，矩阵内部横向滚动） */}
           <div
             className="hm-scroll"

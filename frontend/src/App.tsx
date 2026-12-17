@@ -33,7 +33,7 @@ import { MacroRegimeModal, MacroRegimeTrigger } from "./MacroRegimePanel";
 import { ScriptLab } from "./ScriptLab";
 import SettingsPanel from "./Settings";
 import StockInspector, { type InspectorTab } from "./StockInspector";
-import { StrategyLab } from "./StrategyLab";
+import { StrategyLab, WORKBENCH_ACTION_LABELS } from "./StrategyLab";
 import { TaskDock } from "./TaskDock";
 import { type ComputeJobTarget, useComputeJobs } from "./useComputeJobs";
 import { useWorkbenchSync } from "./useWorkbenchSync";
@@ -840,7 +840,14 @@ export default function App() {
   }, [toast]);
 
   const agentMeta = lanView ? undefined : data?.workbench_meta ?? undefined;
-  const sync = useWorkbenchSync(agentMeta, computeJobs, switchWorkspaceView, notify);
+  const notifyOutsideWorkbench = useCallback((message: string) => {
+    if (workspaceView !== "backtest") notify(message);
+  }, [workspaceView, notify]);
+  const sync = useWorkbenchSync(agentMeta, computeJobs, switchWorkspaceView, notifyOutsideWorkbench);
+  const lastAction = agentMeta?.recent_actions.at(-1);
+  const agentError = agentMeta?.failure ?? (lastAction?.status === "error" ? lastAction : null);
+  const [dismissedError, setDismissedError] = useState("");
+  const errorId = agentMeta?.failure?.request_id ?? lastAction?.id ?? "";
 
   // 回测日线与持久化仿真缓存超过 512 MB 时，向本机用户发起一次去重清理提醒
   useEffect(() => {
@@ -2012,11 +2019,21 @@ export default function App() {
             if ((agentMeta?.pending || sync.busy) && (event.target as Element).closest("button")) sync.protect();
           }}
         >
+          {agentError && !agentMeta?.pending && dismissedError !== errorId && (
+            <div className="bt-agent-live-bar is-error" role="alert">
+              <div className="bt-agent-live-main">
+                <span>{agentError.actor} · {agentError.summary}</span>
+                <button type="button" className="bt-agent-toggle-btn" onClick={() => setDismissedError(errorId)}>
+                  关闭提示
+                </button>
+              </div>
+            </div>
+          )}
           {(agentMeta?.pending || sync.deferred) && (
             <div className="bt-agent-live-bar" role="status">
               <div className="bt-agent-live-main">
                 {agentMeta?.pending
-                  ? <span>{agentMeta.pending.actor} 正在执行 {agentMeta.pending.action}</span>
+                  ? <span>{agentMeta.pending.actor} 正在执行 {WORKBENCH_ACTION_LABELS[agentMeta.pending.action] ?? agentMeta.pending.action}</span>
                   : <><span>{agentMeta?.last_actor} · 已保留本地编辑，最新操作尚未同步</span>
                       <button type="button" className="bt-agent-toggle-btn" disabled={sync.busy}
                         onClick={sync.resume}>应用最新操作并继续同步</button></>}
@@ -2067,7 +2084,7 @@ export default function App() {
                   stocks={data?.stocks ?? []}
                   watchlistGroups={data?.watchlist_groups ?? []}
                   selectedSymbol={selected}
-                  workbenchMeta={sync.panels.builtin ?? null}
+                  workbenchMeta={sync.panels.builtin ?? agentMeta ?? null}
                   theme={resolvedTheme}
                   reverse={reverse}
                   isMobile={isMobile}

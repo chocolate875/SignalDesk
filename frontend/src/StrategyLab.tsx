@@ -26,6 +26,7 @@ import {
 import { BacktestChart } from "./BacktestChart";
 import { BufferedNumberInput, NumericFieldRegistry } from "./BufferedNumberInput";
 import FactorAuditView from "./FactorAuditView";
+import { ExecutionFills } from "./ExecutionFills";
 import { HorizonMatrixView } from "./HorizonMatrixView";
 import { SignalReplayChart } from "./SignalReplayChart";
 import WeightStackChart from "./WeightStackChart";
@@ -79,7 +80,7 @@ type Props = {
   onOpenAgentSettings?: () => void;
 };
 
-const WORKBENCH_ACTION_LABELS: Record<string, string> = {
+export const WORKBENCH_ACTION_LABELS: Record<string, string> = {
   configure: "参数配置",
   run_backtest: "单次回测",
   run_horizons: "多起点回测",
@@ -381,6 +382,7 @@ export function StrategyLab({
   const [executionExtras, setExecutionExtras] = useState<Record<string, unknown>>({});
   const [matrixWarmup, setMatrixWarmup] = useState(252);
   const [portfolioRow, setPortfolioRow] = useState<boolean | undefined>();
+  const stageRef = useRef<HTMLElement>(null);
   const numRegistryRef = useRef<NumericFieldRegistry>(new NumericFieldRegistry());
   const [useDtb3Rf, setUseDtb3Rf] = useState<boolean>(false);
   const [cashInterest, setCashInterest] = useState<boolean>(false);
@@ -809,6 +811,7 @@ export function StrategyLab({
     initialAutoRan.current = true;
     ++reqIdRef.current;
     setRunning(false);
+    if (state.navigate_requested && stageRef.current) stageRef.current.scrollTop = 0;
     const changed = state.actions.at(-1)?.updated;
     const cfg = state.config;
     const hydratedItems =
@@ -861,6 +864,15 @@ export function StrategyLab({
     if (!changed || changed.includes("compare")) {
       setCompareResult(state.last_compare ?? null);
     }
+    const invalidated = state.result_revisions && !state.result_revisions.backtest;
+    if (invalidated) {
+      setResult(null);
+      setLastRunSig("");
+    }
+    if (state.result_revisions && !state.result_revisions.horizons) {
+      setSavedHorizonState(null);
+      setExternalHorizonSync({ revision: 0, matrix: null, months: cfg.horizon_months, mode: cfg.horizon_window_mode });
+    }
     const builtinRes =
       state.last_builtin_backtest ??
       (state.last_backtest && state.last_backtest.mode !== "python_script" ? state.last_backtest : null);
@@ -877,7 +889,7 @@ export function StrategyLab({
       });
     }
     if ((state.navigate_requested || !state.revision) && cfg.active_tab && cfg.active_tab !== "experiments") {
-      setStageTab(cfg.active_tab);
+      setStageTab(invalidated && ["report", "replay"].includes(cfg.active_tab) ? "curve" : cfg.active_tab);
     }
     setError("");
   }, [workbenchMeta]);
@@ -2318,7 +2330,7 @@ export function StrategyLab({
         </aside>
 
         {/* 右侧主成绩单与多页签分析画布（TradingView Strategy Tester 风格） */}
-        <section className="bt-main-stage" aria-label="回测成绩单与复盘图表">
+        <section ref={stageRef} className="bt-main-stage" aria-label="回测成绩单与复盘图表">
           {agentActions.length > 0 && (() => {
             const latest = agentActions[agentActions.length - 1];
             const actionLabel = WORKBENCH_ACTION_LABELS[latest.action] ?? latest.action;
@@ -2505,7 +2517,9 @@ export function StrategyLab({
                         <span className="bt-meta-pill tabular">
                           {result.start_date} ~ {result.end_date}（{result.trading_days} 个交易日）
                         </span>
-                        <span className="bt-meta-pill">单边费率 {result.cost_bps} bps</span>
+                        <span className="bt-meta-pill">{result.capital_summary?.fee_model === "fixed_bps"
+                          ? `单边费率 ${result.cost_bps} bps`
+                          : result.capital_summary?.fee_model_label ?? "费率见资金明细"}</span>
                         <span className="bt-meta-pill">
                           {WEIGHT_MODE_LABELS[result.weight_mode] ?? result.weight_mode} ·{" "}
                           {REBALANCE_LABELS[result.rebalance] ?? result.rebalance}
@@ -2658,9 +2672,9 @@ export function StrategyLab({
 
                       <article
                         className="bt-kpi-card"
-                        title={`胜率：盈利笔数占比；盈亏比：平均每笔盈利 ÷ 平均每笔亏损（>1.5 较佳）；手续费按单边 ${result.cost_bps} bps 估算`}
+                        title="胜率与盈亏比仅统计已平仓交易。逐笔买卖见下方模拟成交明细。"
                       >
-                        <div className="bt-kpi-label">买卖统计</div>
+                        <div className="bt-kpi-label">已平仓交易</div>
                         <div className="bt-kpi-value tabular">
                           {result.headline.trade_count}
                           <small> 笔</small>
@@ -2764,6 +2778,7 @@ export function StrategyLab({
                     reverse={reverse}
                     isMobile={isMobile}
                   />
+                  <ExecutionFills result={result} />
                 </>
               )}
 
@@ -3312,7 +3327,7 @@ export function StrategyLab({
                         className={proTab === "trades" ? "active" : ""}
                         onClick={() => setProTab("trades")}
                       >
-                        成交明细 ({result.trades.length})
+                        已平仓明细 ({result.trades.length})
                       </button>
                     </div>
                   </div>
