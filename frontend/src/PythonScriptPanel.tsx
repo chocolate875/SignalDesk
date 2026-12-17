@@ -51,6 +51,7 @@ type Props = {
   causalityResult: CausalityCheckResult | null;
   onChangeFilename: (name: string) => void;
   onChangeCode: (code: string) => void;
+  beforeSave?: () => boolean;
   onScriptLoaded?: (evt: ScriptLoadedEvent) => void;
   onChangeHypothesis: (hyp: string) => void;
   onRunScript: () => void;
@@ -71,6 +72,7 @@ export default function PythonScriptPanel({
   causalityResult,
   onChangeFilename,
   onChangeCode,
+  beforeSave,
   onScriptLoaded,
   onChangeHypothesis,
   onRunScript,
@@ -264,6 +266,7 @@ export default function PythonScriptPanel({
   };
 
   const handleSave = async () => {
+    if (beforeSave && !beforeSave()) return;
     if (!filename.trim() || !code.trim()) return;
     setSaving(true);
     try {

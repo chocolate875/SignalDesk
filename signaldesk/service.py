@@ -102,6 +102,14 @@ from .script_runner import (
 from .security import Vault, default_strategies_directory, resolve_strategies_directory
 from .storage import Store
 from .wave_trend import compute_wave_trend
+from .workbench import (
+    EXECUTION,
+    WorkbenchConflict,
+    contract,
+    schema_details,
+    target_for,
+    with_execution_config,
+)
 
 # History is limited independently of the SDK's general QuoteContext rate limiter.
 HISTORY_REQUEST_INTERVAL = 0.55
@@ -154,6 +162,14 @@ class Monitor:
         self._cache_warn_cache: tuple[float, dict] | None = None
         self._script_worker_sem: asyncio.Semaphore | None = None
         self.workbench_revision = 0
+        self.workbench_configs = {key: self._initial_workbench_state()["config"] for key in ("builtin", "scripts")}
+        self.workbench_archive: dict = {}
+        self.workbench_results: dict[tuple[str, str], tuple[str, int]] = {}
+        self.workbench_pending: dict = {}
+        self.workbench_latest = None
+        self.workbench_failure = None
+        self.workbench_notify: Callable = lambda: None
+        self.workbench_instance = uuid4().hex
         self.workbench_state: dict[str, object] = self._initial_workbench_state()
         self.script_jobs: dict[str, dict] = {}
         self.pending_delivery: dict[str, dict] = {}
@@ -2952,6 +2968,7 @@ class Monitor:
         for task in self.tasks:
             task.cancel()
         bg_tasks = list(self.script_job_tasks.values())
+        bg_tasks.extend(task for _, task, _ in self.workbench_pending.values())
         for task in bg_tasks:
             task.cancel()
         await asyncio.gather(*self.tasks, *bg_tasks, return_exceptions=True)
@@ -3455,6 +3472,7 @@ class Monitor:
             frozen.script_code = code
         return frozen
 
+    @with_execution_config
     @scheduled
     async def run_backtest_job(
         self,
@@ -3581,6 +3599,7 @@ class Monitor:
             digest.update(frame.to_json(date_unit="ns", double_precision=15).encode())
         return len(frame), digest.hexdigest(), frame.attrs.get("history_source", "")
 
+    @with_execution_config
     @scheduled
     async def run_horizon_matrix_job(
         self,
@@ -4657,14 +4676,25 @@ class Monitor:
             coro_factory=lambda cb: self.run_python_strategy_job(req.model_copy(update={"script_code": code}), progress_cb=cb),
         )
 
-    def get_compute_job(self, job_id: str) -> dict | None:
+    def get_compute_job(self, job_id: str, *, restore: bool = False) -> dict | None:
         with self.frame_lock:
             job = self.script_jobs.get(job_id) or self.pending_delivery.get(job_id)
             if job is None:
                 return None
             if job["status"] != "running":
                 job["_collected"] = True
-            return self._serialize_compute_job(job, include_result=True)
+            result = self._serialize_compute_job(job, include_result=True)
+            if restore and job.get("_restore") and job["status"] == "done":
+                raw = job["_restore"]
+                config = self._initial_workbench_state()["config"]
+                config.update({k: v for k, v in raw.items() if k in config or k in EXECUTION})
+                config["overrides"] = sorted((EXECUTION | {"benchmark"}) & raw.keys())
+                config["script_symbols"] = raw.get("symbols", [])
+                config["horizon_window_mode"] = raw.get("window_mode", "rolling")
+                config["include_portfolio_row"] = raw.get("include_portfolio_row", False)
+                config.update((job.get("result") or {}).get("effective_config") or {})
+                result["restore"] = config
+            return result
 
     def list_compute_jobs(self, *, kind: str | None = None, offset: int = 0, limit: int = 25) -> list[dict]:
         with self.frame_lock:
@@ -4929,9 +4959,22 @@ class Monitor:
                 "active_tab": cfg.get("active_tab", "curve"),
                 "target_view": str(st.get("target_view") or "builtin"),
                 "navigate_requested": bool(st["navigate_requested"]),
+                "instance": self.workbench_instance,
                 "action_count": len(actions),
+                "pending": self.workbench_pending[self.workbench_latest][2]
+                if self.workbench_latest in self.workbench_pending else None,
+                "failure": self.workbench_failure,
                 "recent_actions": actions[-5:],
             }
+
+    @staticmethod
+    def _result_digest(config: dict, kind: str) -> str:
+        # One websocket notification may cover a calculation and a subsequent tab change.
+        ignored = {"active_tab", "config_sources"}
+        if kind != "horizons":
+            ignored.update(("horizon_months", "horizon_window_mode", "min_warmup_bars", "include_portfolio_row"))
+        payload = {key: value for key, value in config.items() if key not in ignored}
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
     def backtest_workbench_state(self) -> dict:
         """返回完整策略工作台状态（供前端同步渲染与本机 Agent 读取当前上下文）。"""
@@ -4946,6 +4989,11 @@ class Monitor:
                 "target_view": str(st.get("target_view") or "builtin"),
                 "navigate_requested": bool(st["navigate_requested"]),
                 "config": dict(st["config"]),
+                "result_revisions": {
+                    kind: revision
+                    for (view, kind), (digest, revision) in self.workbench_results.items()
+                    if view == st["target_view"] and digest == self._result_digest(st["config"], kind)
+                },
                 "last_backtest": st["last_backtest"],
                 "last_builtin_backtest": st.get("last_builtin_backtest"),
                 "last_script_backtest": st.get("last_script_backtest"),
@@ -4957,6 +5005,7 @@ class Monitor:
                 "last_compare": st["last_compare"],
                 "last_script_compare": st.get("last_script_compare"),
                 "actions": list(st["actions"]),
+                "archived": [r["action_record"] for _, r in self.workbench_archive.values() if r["stale"]],
                 "portfolios": self.strategy_portfolios(),
             }
 
@@ -4976,24 +5025,25 @@ class Monitor:
     def backtest_workbench_schema(self) -> dict:
         """面向本机 Agent 的自描述接口契约（严格只读/模拟隔离，零交易权限）。"""
         return {
+            **schema_details(),
             "endpoint": "/api/backtest/workbench/action",
             "state_endpoint": "/api/backtest/workbench",
             "auth": "仅限 127.0.0.1 本机访问；先 GET /api/agent/bootstrap 获取独立脱敏 agent 作用域 signaldesk_session Cookie（局域网一律 403，无法读取个人资金与改设置）。",
             "safety": "严格模拟回测与本机可视化同步；Agent 作用域可读取脱敏实盘行情与操控全套回测，绝不暴露个人持仓股数/成本/资金量或提供下单写操作。",
             "actions": [
-                {"action": "configure", "desc": "更新标的、策略、参数、区间、成本或增强开关，并实时回显到前端界面"},
-                {"action": "run_backtest", "desc": "应用配置并执行单次回测，实时更新前端收益曲线、成绩单与 K 线买卖复盘"},
-                {"action": "run_horizons", "desc": "应用配置并执行多起点多周期回测矩阵，自动切换至「多起点回测」并展示结果"},
-                {"action": "add_to_compare", "desc": "将当前配置加入多方案同屏 PK 队列（满 2 套自动对比并切至多方案 PK）"},
-                {"action": "clear_compare", "desc": "清空当前多方案 PK 队列"},
-                {"action": "switch_tab", "desc": "切换右侧分析页签（curve / replay / horizons / compare / factors / experiments / report）或切换复盘标的"},
-                {"action": "save_portfolio", "desc": "将当前配置保存为本地模拟策略组合（strategy_portfolios，不污染实盘）"},
-                {"action": "load_portfolio", "desc": "加载指定 portfolio_id 的模拟策略组合到工作台"},
-                {"action": "list_scripts", "desc": "列出本机 strategies/*.py 自由策略脚本与内置示范模板"},
-                {"action": "run_python_script", "desc": "在安全子进程沙箱中运行本地 .py 或内联 Python 策略（含真实资金/费率/自动零未来函数体检与实验入账）并实时推送前端展示"},
-                {"action": "check_causality", "desc": "对指定 Python 策略脚本执行自动尾部截断零未来函数体检"},
-                {"action": "run_factor_audit", "desc": "执行 16 项现役/经典因子横截面 RankIC/ICIR/衰减/五分位/换手与分板块集中度归因并切至「因子体检」页"},
-                {"action": "compare_experiments", "desc": "将实验账本中的 2–4 轮实验直接拉入「多方案 PK」同屏对比"},
+                {"action": "configure", **contract("configure"), "desc": "更新标的、策略、参数、区间、成本或增强开关，并实时回显到前端界面"},
+                {"action": "run_backtest", **contract("run_backtest"), "desc": "应用配置并执行单次回测，实时更新前端收益曲线、成绩单与 K 线买卖复盘"},
+                {"action": "run_horizons", **contract("run_horizons"), "desc": "应用配置并执行多起点多周期回测矩阵，自动切换至「多起点回测」并展示结果"},
+                {"action": "add_to_compare", **contract("add_to_compare"), "desc": "将当前配置加入多方案同屏 PK 队列（满 2 套自动对比并切至多方案 PK）"},
+                {"action": "clear_compare", **contract("clear_compare"), "desc": "清空当前多方案 PK 队列"},
+                {"action": "switch_tab", **contract("switch_tab"), "desc": "切换右侧分析页签（curve / replay / horizons / compare / factors / experiments / report）或切换复盘标的"},
+                {"action": "save_portfolio", **contract("save_portfolio"), "desc": "将当前配置保存为本地模拟策略组合（strategy_portfolios，不污染实盘）"},
+                {"action": "load_portfolio", **contract("load_portfolio"), "desc": "加载指定 portfolio_id 的模拟策略组合到工作台"},
+                {"action": "list_scripts", **contract("list_scripts"), "desc": "列出本机 strategies/*.py 自由策略脚本与内置示范模板"},
+                {"action": "run_python_script", **contract("run_python_script"), "desc": "在安全子进程沙箱中运行本地 .py 或内联 Python 策略（含真实资金/费率/自动零未来函数体检与实验入账）并实时推送前端展示"},
+                {"action": "check_causality", **contract("check_causality"), "desc": "对指定 Python 策略脚本执行自动尾部截断零未来函数体检"},
+                {"action": "run_factor_audit", **contract("run_factor_audit"), "desc": "执行 16 项现役/经典因子横截面 RankIC/ICIR/衰减/五分位/换手与分板块集中度归因并切至「因子体检」页"},
+                {"action": "compare_experiments", **contract("compare_experiments"), "desc": "将实验账本中的 2–4 轮实验直接拉入「多方案 PK」同屏对比"},
             ],
             "strategies": [s["id"] for s in STRATEGY_CATALOG],
             "tabs": ["curve", "replay", "horizons", "compare", "factors", "experiments", "report"],
@@ -5034,12 +5084,60 @@ class Monitor:
 
     async def execute_workbench_action(self, req: BacktestWorkbenchActionRequest) -> dict:
         """执行本机 Agent 发起的策略与回测工作台操作，更新共享状态供前端实时联动展示。"""
+        rid = req.request_id or uuid4().hex
+        signature = hashlib.sha256(json.dumps(req.model_dump(exclude_unset=True), sort_keys=True).encode()).hexdigest()
+        with self.frame_lock:
+            cached = self.workbench_archive.get(rid)
+            pending = self.workbench_pending.get(rid)
+            if cached or pending:
+                if (cached or pending)[0] != signature:
+                    raise WorkbenchConflict("同一 request_id 不能用于不同参数")
+                if cached:
+                    return cached[1]
+                task = pending[1]
+            else:
+                target = target_for(req, self.workbench_state["target_view"])
+                if req.expected_revision is not None and req.expected_revision != self.workbench_revision:
+                    raise WorkbenchConflict("工作台版本已变化，请重新读取配置")
+                if len(self.workbench_pending) >= 16:
+                    raise WorkbenchConflict("工作台任务过多，请稍后重试")
+                cfg = dict(self.workbench_configs[target])
+                admission = {
+                    "request_id": rid, "base_revision": self.workbench_revision, "target_view": target,
+                    "actor": req.actor.strip() or "Agent", "action": req.action, "started_at": utcnow().isoformat(),
+                }
+                task = asyncio.create_task(self._finish_workbench(req, cfg, admission, signature))
+                self.workbench_pending[rid] = (signature, task, admission)
+                self.workbench_latest = rid
+                self.workbench_failure = None
+                self.workbench_notify()
+        return await asyncio.shield(task)
+
+    async def _finish_workbench(self, req, cfg, admission, signature):
+        rid = admission["request_id"]
+        try:
+            response = await self._apply_workbench_action(req, cfg, admission)
+            with self.frame_lock:
+                self.workbench_archive[rid] = (signature, response)
+                while len(self.workbench_archive) > 20:
+                    del self.workbench_archive[next(iter(self.workbench_archive))]
+            return response
+        except Exception:
+            if self.workbench_latest == rid:
+                self.workbench_failure = {**admission, "summary": "操作未完成，请检查输入、脚本和行情数据"}
+            raise
+        finally:
+            with self.frame_lock:
+                self.workbench_pending.pop(rid, None)
+                self.workbench_notify()
+
+    async def _apply_workbench_action(self, req, cfg, admission):
+        target_view = admission["target_view"]
         t0 = time.monotonic()
         mode = self.settings.mode
         fields_set = req.model_fields_set
 
         with self.frame_lock:
-            cfg = dict(self.workbench_state["config"])
             prev_compare = list(self.workbench_state["compare_runs"])
 
         # 1) 合并本次动作携带的配置覆写
@@ -5143,10 +5241,51 @@ class Monitor:
             if option in fields_set:
                 cfg[option] = getattr(req, option)
         extra = {k: cfg[k] for k in execution_options if cfg.get(k) is not None}
+        for option in ("compute_marginal_overlays", "include_portfolio_row"):
+            if getattr(req, option) is not None:
+                cfg[option] = getattr(req, option)
+        if "script_file" in fields_set or "script_code" in fields_set:
+            cfg.update(script_file=None, script_code=None, script_symbols=[], resolved_code=None, declared_config={})
+        if target_view == "scripts" and req.symbols is not None:
+            cfg["script_symbols"] = [it["symbol"] for it in cfg["items"]]
         if "script_file" in fields_set:
             cfg["script_file"] = req.script_file
         if "script_code" in fields_set:
             cfg["script_code"] = req.script_code
+
+        if target_view == "scripts" and req.action in {"run_python_script", "check_causality", "run_horizons", "configure"}:
+            if cfg.get("script_file") or cfg.get("script_code"):
+                code, _, _ = resolve_script_source(
+                    self.store.directory, script_file=cfg.get("script_file"), script_code=cfg.get("script_code"),
+                    strategies_root=self.strategies_directory(),
+                )
+                cfg["resolved_code"] = code
+                analysis = validate_python_script_ast(code)
+                cfg["declared_config"] = analysis.get("declared_config") or {}
+                if not cfg.get("script_symbols"):
+                    sym_list_declared = analysis.get("declared_universe") or []
+                    cfg["items"] = [{"symbol": sym, "weight": 1 / len(sym_list_declared)} for sym in sym_list_declared]
+        if target_view == "scripts":
+            # Supplying a script starts a fresh run. An omitted source reuses the panel overrides.
+            overrides = set(cfg.get("overrides", []))
+            if {"script_file", "script_code"} & fields_set:
+                overrides.clear()
+            for field in fields_set & (EXECUTION | {"benchmark"}):
+                if getattr(req, field) is None:
+                    overrides.discard(field)
+                else:
+                    overrides.add(field)
+            cfg["overrides"] = sorted(overrides)
+            if cfg.get("resolved_code") and req.action == "configure":
+                probe = PythonStrategyRunRequest(script_code=cfg["resolved_code"], **{k: cfg[k] for k in overrides})
+                _, values, sources = resolve_script_config_with_sources(probe, cfg["declared_config"])
+                cfg.update(values)
+                cfg["config_sources"] = sources
+        else:
+            cfg["overrides"] = sorted(set(cfg.get("overrides", [])) | (fields_set & (EXECUTION | {"benchmark"})))
+        if req.action == "configure" and cfg.get("session_mode") not in {None, "regular_daily"}:
+            raise ValueError("缺少历史 23h 分时数据，不支持盘外撮合")
+        admission["config_digest"] = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()[:16]
 
         strat_name = next(
             (s["name"] for s in STRATEGY_CATALOG if s["id"] == cfg["strategy_id"]),
@@ -5180,7 +5319,7 @@ class Monitor:
                 strategy_params=dict(cfg.get("strategy_params") or {}),
                 overlays=BacktestOverlayOptions.model_validate(cfg.get("overlays") or {}),
                 include_replay_symbol=cfg.get("include_replay_symbol") or (sym_list[0] if sym_list else None),
-                compute_marginal_overlays=True,
+                compute_marginal_overlays=cfg.get("compute_marginal_overlays", True),
                 compute_robustness=bool(cfg.get("compute_robustness", False)),
                 initial_capital=float(cfg.get("initial_capital", DEFAULT_INITIAL_CAPITAL)),
                 fee_model=cfg.get("fee_model", DEFAULT_FEE_MODEL),
@@ -5213,7 +5352,7 @@ class Monitor:
         update_ca = False
         update_cmp = False
         update_script_cmp = False
-        target_view = str(self.workbench_state.get("target_view") or "builtin")
+
 
         if req.action == "configure":
             summary = f"已配置「{str(cfg.get('name') or '') or (default_run_name if is_mixed_strat else strat_name)}」· {sym_preview}"
@@ -5242,7 +5381,10 @@ class Monitor:
                 summary = f"单次回测未完成：{res.get('reason') or '历史数据不足'}"
 
         elif req.action == "run_horizons":
-            is_script_hm = bool(cfg.get("script_file") or (cfg.get("script_code") or "").strip())
+            is_script_hm = target_view == "scripts"
+            cfg.setdefault("include_portfolio_row", False)
+            if is_script_hm and not (cfg.get("script_file") or cfg.get("resolved_code")):
+                raise ValueError("脚本矩阵需要 script_file 或 script_code")
             target_view = "scripts" if is_script_hm else "builtin"
             hm_kwargs: dict[str, object] = {
                 "symbols": sym_list,
@@ -5255,32 +5397,16 @@ class Monitor:
                 "end_date": cfg.get("end_date"),
                 "min_warmup_bars": int(cfg.get("min_warmup_bars", 252)),
                 "script_file": cfg.get("script_file") if is_script_hm else None,
-                "script_code": cfg.get("script_code") if is_script_hm else None,
+                "script_code": cfg.get("resolved_code") if is_script_hm else None,
             }
             if is_script_hm:
-                for opt_k in (
-                    "initial_capital",
-                    "fee_model",
-                    "cost_bps",
-                    "share_rounding",
-                    "slippage_mode",
-                    "slippage_bps",
-                    "use_dtb3_rf",
-                    "cash_interest",
-                    "qty_step",
-                    "custom_commission_bps",
-                    "custom_min_fee",
-                    "custom_sell_stamp_bps",
-                    "custom_per_share_fee",
-                    "custom_fee",
-                    "capital_currency",
-                    "session_mode",
-                ):
-                    if opt_k in fields_set and getattr(req, opt_k) is not None:
-                        hm_kwargs[opt_k] = getattr(req, opt_k)
+                hm_kwargs["symbols"] = cfg.get("script_symbols", [])
+                hm_kwargs.update({k: cfg[k] for k in cfg["overrides"] if k != "benchmark"})
             else:
                 hm_kwargs.update(
                     **extra,
+                    items=cfg["items"], weight_mode=cfg["weight_mode"], rebalance=cfg["rebalance"],
+                    include_portfolio_row=cfg.get("include_portfolio_row", False),
                     cost_bps=float(cfg.get("cost_bps", 10.0)),
                     initial_capital=float(cfg.get("initial_capital", DEFAULT_INITIAL_CAPITAL)),
                     fee_model=cfg.get("fee_model", DEFAULT_FEE_MODEL),
@@ -5409,37 +5535,17 @@ class Monitor:
             target_view = "scripts"
             py_kwargs: dict[str, object] = {
                 "script_file": cfg.get("script_file"),
-                "script_code": cfg.get("script_code"),
+                "script_code": cfg.get("resolved_code"),
                 "name": str(req.name or cfg.get("name") or ""),
                 "hypothesis": str(req.hypothesis or req.note or ""),
                 "actor": req.actor.strip() or "Agent",
-                "symbols": sym_list if ("symbols" in fields_set or "items" in fields_set) else [],
+                "symbols": cfg.get("script_symbols", []),
                 "start_date": cfg.get("start_date"),
                 "end_date": cfg.get("end_date"),
                 "check_causality": bool(req.check_causality if req.check_causality is not None else True),
                 "save_experiment": bool(req.save_experiment if req.save_experiment is not None else True),
             }
-            for opt_k in (
-                "benchmark",
-                "initial_capital",
-                "fee_model",
-                "cost_bps",
-                "share_rounding",
-                "slippage_mode",
-                "slippage_bps",
-                "use_dtb3_rf",
-                "cash_interest",
-                "qty_step",
-                "custom_commission_bps",
-                "custom_min_fee",
-                "custom_sell_stamp_bps",
-                "custom_per_share_fee",
-                "custom_fee",
-                "capital_currency",
-                "session_mode",
-            ):
-                if opt_k in fields_set and getattr(req, opt_k) is not None:
-                    py_kwargs[opt_k] = getattr(req, opt_k)
+            py_kwargs.update({k: cfg[k] for k in cfg["overrides"]})
             py_req = PythonStrategyRunRequest(**py_kwargs)
             res = await self.run_python_strategy_job(py_req)
             action_result = res
@@ -5457,6 +5563,8 @@ class Monitor:
                 ret_v = hl.get("total_return_pct")
                 dd_v = hl.get("max_drawdown_pct")
                 c_ok = "零未来函数✓" if (res.get("causality_check") or {}).get("passed", True) else "⚠️未来函数告警"
+                if not (res.get("causality_check") or {}).get("checked"):
+                    c_ok = "未执行因果体检"
                 summary = (
                     f"完成 Python 策略「{res.get('name')}」({c_ok})："
                     f"累计 {ret_v:+.1f}% · 最大回撤 {dd_v:.1f}%"
@@ -5471,8 +5579,8 @@ class Monitor:
             target_view = "scripts"
             ca_req = PythonCausalityCheckRequest(
                 script_file=cfg.get("script_file"),
-                script_code=cfg.get("script_code"),
-                symbols=sym_list if ("symbols" in fields_set or "items" in fields_set) else [],
+                script_code=cfg.get("resolved_code"),
+                symbols=cfg.get("script_symbols", []),
                 start_date=cfg.get("start_date"),
                 end_date=cfg.get("end_date"),
             )
@@ -5522,12 +5630,35 @@ class Monitor:
 
         duration_ms = int((time.monotonic() - t0) * 1000)
         now_iso = utcnow().isoformat()
+        if action_result and action_result.get("effective_config"):
+            if target_view == "scripts":
+                cfg.update({k: v for k, v in action_result["effective_config"].items()
+                            if not (k == "benchmark" and req.action == "run_horizons")})
+                cfg["config_sources"] = action_result["config_sources"]
+            else:
+                sources = {k: "override" if k in cfg["overrides"] else "default"
+                           for k in action_result["effective_config"]}
+                action_result["config_sources"] = sources
+                cfg["config_sources"] = sources
+        if req.action == "switch_tab" and action_result and action_result.get("available") is False:
+            status = "error"
+            summary = action_result.get("reason") or "复盘未完成"
 
         with self.frame_lock:
-            self.workbench_revision += 1
+            stale = (
+                self.workbench_latest != admission["request_id"]
+                or self.workbench_revision != admission["base_revision"] or self.settings.mode != mode
+            )
+            if not stale:
+                self.workbench_revision += 1
             rev = self.workbench_revision
             record = {
-                "id": f"wb-{rev}",
+                **admission,
+                "stale": stale,
+                "updated": [k for k, flag in (("backtest", update_bt), ("horizons", update_hm or update_script_hm),
+                            ("causality", update_ca), ("compare", update_cmp or update_script_cmp),
+                            ("factors", update_fa)) if flag],
+                "id": f"wb-{rev}" if not stale else f"archived-{admission['request_id']}",
                 "revision": rev,
                 "timestamp": now_iso,
                 "actor": req.actor.strip() or "Agent",
@@ -5539,14 +5670,21 @@ class Monitor:
                 "note": req.note.strip(),
             }
             st = self.workbench_state
+            if stale:
+                return {"ok": status == "ok", "stale": True, "revision": rev, "action_record": record,
+                        "workbench_meta": self.workbench_meta(), "result": action_result}
+            if status == "ok":
+                self.workbench_configs[target_view] = cfg
+                for kind in record["updated"]:
+                    self.workbench_results[target_view, kind] = (self._result_digest(cfg, kind), rev)
             st["revision"] = rev
             st["updated_at"] = now_iso
             st["last_actor"] = record["actor"]
             st["last_action"] = req.action
             st["last_summary"] = summary
             st["target_view"] = target_view
-            st["navigate_requested"] = bool(req.navigate_to_backtest)
-            st["config"] = cfg
+            st["navigate_requested"] = status == "ok" and bool(req.navigate_to_backtest)
+            st["config"] = self.workbench_configs[target_view]
             if update_bt:
                 st["last_backtest"] = new_backtest
             if update_builtin_bt:
@@ -5566,15 +5704,15 @@ class Monitor:
                 st["last_compare"] = new_compare_res
             if update_script_cmp:
                 st["last_script_compare"] = new_script_compare_res
-                st["last_compare"] = new_script_compare_res
             actions_list = list(st["actions"])
             actions_list.append(record)
             st["actions"] = actions_list[-20:]
 
         return {
+            "stale": False,
             "ok": status == "ok",
             "revision": rev,
             "action_record": record,
-            "workbench_meta": self.workbench_meta(),
+            "workbench_meta": {**self.workbench_meta(), "pending": None},
             "result": action_result,
         }

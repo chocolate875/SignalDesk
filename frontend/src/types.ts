@@ -1761,6 +1761,8 @@ export type WorkbenchActionKind =
   | "compare_experiments";
 
 export type WorkbenchActionRecord = {
+  updated?: string[];
+  target_view?: "builtin" | "scripts";
   id: string;
   revision: number;
   timestamp: string;
@@ -1774,6 +1776,11 @@ export type WorkbenchActionRecord = {
 };
 
 export type WorkbenchMeta = {
+  instance?: string;
+  snapshot?: BacktestWorkbenchState;
+  syncId?: number;
+  pending?: { request_id: string; actor: string; action: string; target_view: "builtin" | "scripts" } | null;
+  failure?: { request_id: string; actor: string; summary: string } | null;
   revision: number;
   updated_at: string | null;
   last_actor: string;
@@ -1787,6 +1794,14 @@ export type WorkbenchMeta = {
 };
 
 export type WorkbenchConfig = {
+  resolved_code?: string | null;
+  declared_config?: ScriptDeclaredConfig;
+  script_symbols?: string[];
+  overrides?: string[];
+  custom_fee?: Record<string, number>;
+  qty_step?: number;
+  include_portfolio_row?: boolean;
+  compute_marginal_overlays?: boolean;
   portfolio_id: string | null;
   name: string;
   strategy_id: StrategyId;
@@ -1818,6 +1833,7 @@ export type WorkbenchConfig = {
 };
 
 export type BacktestWorkbenchState = {
+  result_revisions?: Record<string, number>;
   revision: number;
   updated_at: string | null;
   last_actor: string;

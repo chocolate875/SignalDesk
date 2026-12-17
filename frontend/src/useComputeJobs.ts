@@ -1,3 +1,4 @@
+import type { WorkbenchConfig } from "./types";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 export type ComputeJobKind =
@@ -25,6 +26,8 @@ export type ComputeJobEntry = {
   elapsed_sec: number;
   error?: string;
   result?: unknown;
+  restore?: WorkbenchConfig;
+  recovered?: boolean;
   target?: ComputeJobTarget;
 };
 
@@ -39,6 +42,7 @@ export type StartComputeJobOptions<T = unknown> = {
 };
 
 export type ComputeJobsController = {
+  restoring: boolean;
   jobs: ComputeJobEntry[];
   runningJobs: ComputeJobEntry[];
   startJob: <T = unknown>(opts: StartComputeJobOptions<T>) => Promise<string | null>;
@@ -83,7 +87,32 @@ function defaultTargetFor(kind: ComputeJobKind): ComputeJobTarget {
   }
 }
 
+// Only routing metadata survives a refresh. Source code and results stay on the local server.
+const routingKey = "sd-running-jobs";
+type Routes = Record<string, { kind: ComputeJobKind; target: ComputeJobTarget }>;
+function routes(): Routes {
+  try { return JSON.parse(sessionStorage.getItem(routingKey) || "{}") ?? {}; }
+  catch { return {}; }
+}
+function remember(id: string, route?: Routes[string]) {
+  const saved = routes();
+  if (route) saved[id] = route;
+  else delete saved[id];
+  try { sessionStorage.setItem(routingKey, JSON.stringify(saved)); } catch { /* private browsing */ }
+}
+
 export function useComputeJobs(api: ApiFn, enabled: boolean): ComputeJobsController {
+  const [restoring, setRestoring] = useState(true);
+  const refreshRef = useRef<Promise<unknown> | null>(null);
+  const jobRequest = useCallback(async <T,>(path: string, init: RequestInit & { timeoutMs?: number }) => {
+    try { return await api<T>(path, init); }
+    catch (error) {
+      if ((error as { status?: number }).status !== 401) throw error;
+      refreshRef.current ??= api("/bootstrap").finally(() => { refreshRef.current = null; });
+      await refreshRef.current;
+      return api<T>(path, init);
+    }
+  }, [api]);
   const [jobs, setJobs] = useState<ComputeJobEntry[]>([]);
   const jobsRef = useRef<ComputeJobEntry[]>([]);
   const handlersRef = useRef<Map<string, HandlerBag>>(new Map());
@@ -110,12 +139,12 @@ export function useComputeJobs(api: ApiFn, enabled: boolean): ComputeJobsControl
       if (settledRef.current.has(summary.job_id)) return;
       settledRef.current.add(summary.job_id);
       const handlers = handlersRef.current.get(summary.job_id);
-      const target = targetsRef.current.get(summary.job_id) ?? defaultTargetFor(summary.kind);
+      const target = summary.target ?? targetsRef.current.get(summary.job_id) ?? defaultTargetFor(summary.kind);
 
       let full: ComputeJobEntry;
       try {
-        full = await api<ComputeJobEntry>(
-          `/backtest/jobs/${encodeURIComponent(summary.job_id)}`,
+        full = await jobRequest<ComputeJobEntry>(
+          `/backtest/jobs/${encodeURIComponent(summary.job_id)}${summary.recovered ? "?restore=true" : ""}`,
           { timeoutMs: 20000 },
         );
       } catch (err) {
@@ -131,7 +160,8 @@ export function useComputeJobs(api: ApiFn, enabled: boolean): ComputeJobsControl
         settledRef.current.delete(summary.job_id);
         return;
       }
-      const merged: ComputeJobEntry = { ...full, target };
+      const merged: ComputeJobEntry = { ...full, target, recovered: summary.recovered };
+      remember(summary.job_id);
       if (cancellingRef.current.delete(summary.job_id)) {
         merged.status = "error";
         merged.stage = "已取消";
@@ -147,7 +177,7 @@ export function useComputeJobs(api: ApiFn, enabled: boolean): ComputeJobsControl
         handlers?.onError?.(merged.error || "计算未完成", merged);
       }
     },
-    [api, commitJobs],
+    [jobRequest, commitJobs],
   );
 
   // 挂载时探测后端仍在进行的异步计算（浏览器刷新后仍可无感续接进度）
@@ -157,16 +187,22 @@ export function useComputeJobs(api: ApiFn, enabled: boolean): ComputeJobsControl
     let retry: number | undefined;
     const restore = async () => {
       try {
-        const resp = await api<{ jobs: ComputeJobEntry[] }>("/backtest/jobs", {
+        const resp = await jobRequest<{ jobs: ComputeJobEntry[] }>("/backtest/jobs", {
           timeoutMs: 8000,
         });
         if (cancelled) return;
-        const active = (resp.jobs ?? [])
-          .filter((j) => j.status === "running" && !dismissedRef.current.has(j.job_id))
-          .map((j) => ({
-            ...j,
-            target: targetsRef.current.get(j.job_id) ?? defaultTargetFor(j.kind),
-          }));
+        const saved = routes();
+        const active = (resp.jobs ?? []).filter(j => j.status === "running" && !dismissedRef.current.has(j.job_id))
+          .map(j => ({ ...j, target: saved[j.job_id]?.target ?? targetsRef.current.get(j.job_id) ??
+            (j.kind === "horizon_matrix" && j.script_file ? { subView: "scripts" as const, stageTab: "horizons" } : defaultTargetFor(j.kind)),
+            recovered: !!saved[j.job_id] }));
+        // A task can finish while bootstrap is in flight, or disappear after a server restart.
+        for (const [job_id, route] of Object.entries(saved)) {
+          if (active.some(j => j.job_id === job_id)) continue;
+          active.push({ ...route, job_id, title: COMPUTE_JOB_KIND_LABEL[route.kind], recovered: true,
+            status: "running", stage: "恢复计算结果", elapsed_sec: 0, detail: "", progress: 0 });
+        }
+        setRestoring(false);
         if (active.length > 0) {
           commitJobs((prev) => {
             const existing = new Set(prev.map((x) => x.job_id));
@@ -182,7 +218,7 @@ export function useComputeJobs(api: ApiFn, enabled: boolean): ComputeJobsControl
       cancelled = true;
       window.clearTimeout(retry);
     };
-  }, [api, commitJobs, enabled]);
+  }, [jobRequest, commitJobs, enabled]);
 
   // 仅当存在运行中任务时以 450ms 频率共享轮询，空闲时零网络开销
   useEffect(() => {
@@ -197,7 +233,7 @@ export function useComputeJobs(api: ApiFn, enabled: boolean): ComputeJobsControl
     let disposed = false;
     const pollOnce = async () => {
       try {
-        const resp = await api<{ jobs: ComputeJobEntry[] }>("/backtest/jobs", {
+        const resp = await jobRequest<{ jobs: ComputeJobEntry[] }>("/backtest/jobs", {
           timeoutMs: 12000,
         });
         if (disposed) return;
@@ -233,8 +269,9 @@ export function useComputeJobs(api: ApiFn, enabled: boolean): ComputeJobsControl
         for (const item of toSettle) {
           void settleJob(item);
         }
-      } catch {
-        // 忽略单次瞬时网络波动，下轮重试
+      } catch (err) {
+        const stage = (err as { status?: number }).status === 401 ? "等待重新授权" : "连接中断，正在重试";
+        if (!disposed) commitJobs(prev => prev.map(j => j.status === "running" ? { ...j, stage } : j));
       } finally {
         if (!disposed) {
           pollTimerRef.current = window.setTimeout(() => {
@@ -255,7 +292,7 @@ export function useComputeJobs(api: ApiFn, enabled: boolean): ComputeJobsControl
         pollTimerRef.current = null;
       }
     };
-  }, [api, enabled, runningCount, settleJob]);
+  }, [jobRequest, commitJobs, enabled, runningCount, settleJob]);
 
   const startJob = useCallback(
     async <T = unknown,>(opts: StartComputeJobOptions<T>): Promise<string | null> => {
@@ -270,6 +307,7 @@ export function useComputeJobs(api: ApiFn, enabled: boolean): ComputeJobsControl
           }),
           timeoutMs: 20000,
         });
+        remember(started.job_id, { kind: opts.kind, target });
         targetsRef.current.set(started.job_id, target);
         handlersRef.current.set(started.job_id, {
           onProgress: opts.onProgress,
@@ -363,6 +401,7 @@ export function useComputeJobs(api: ApiFn, enabled: boolean): ComputeJobsControl
 
   return useMemo(
     () => ({
+      restoring,
       jobs,
       runningJobs,
       startJob,
@@ -370,6 +409,6 @@ export function useComputeJobs(api: ApiFn, enabled: boolean): ComputeJobsControl
       clearFinished,
       getRunningByKind,
     }),
-    [cancelOrDismiss, clearFinished, getRunningByKind, jobs, runningJobs, startJob],
+    [cancelOrDismiss, clearFinished, getRunningByKind, jobs, runningJobs, startJob, restoring],
   );
 }

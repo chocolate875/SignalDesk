@@ -27,6 +27,7 @@
 ## 4. 策略回测、因子体检与 Python 脚本沙箱（`signaldesk.backtest-studio`）
 - **核心文件**：`signaldesk/execution.py`、`signaldesk/backtest.py`、`signaldesk/script_runner.py`、`signaldesk/_script_worker.py`、`signaldesk/factor_eval.py`、`signaldesk/replay.py`
 - **边界与职责**：
+  - v1.7.4 起，`signaldesk/workbench.py` 定义各动作的字段与目标，`Monitor` 负责版本和幂等检查，`frontend/src/useWorkbenchSync.ts` 负责浏览器工作台同步和草稿保护。隔离演示入口为 `scripts/preview_workbench.py`。
   - `execution.py` 提供通用目标权重撮合 `simulate_target_weights()`、真实资金、美/港/A 股阶梯费率、整股/整手取整与 `Amihud` 滑点；
   - `backtest.py` 实现 10 套内置策略（含 `cross_section_rotation`）、7 项学术/宏观增强层与多起点多周期矩阵；
   - `script_runner.py` + `_script_worker.py` 实现本地 `.py` 策略读写、AST 白名单、三层隔离短生命周期子进程沙箱（`sys.addaudithook` + 闭包切片 `BarContext`）与尾部篡改零未来函数体检；
