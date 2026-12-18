@@ -81,7 +81,7 @@
 uv sync --frozen
 
 # 2. 后端代码规范
-uv run ruff check signaldesk tests
+uv run --frozen ruff check signaldesk tests scripts/check_commits.py
 
 # 3. CSS 最小字号合规审计（必须输出 bad=0）
 uv run python -c "import re, pathlib; text=pathlib.Path('frontend/src/style.css').read_text(encoding='utf-8'); vals=[float(m.group(1)) for m in re.finditer(r'font-size\s*:\s*([0-9.]+)px', text)]; bad=[v for v in vals if v < 12.0]; print(f'total={len(vals)}, min={min(vals) if vals else 0}px, bad={len(bad)}')"
@@ -92,8 +92,10 @@ npm ci
 npm run build
 Set-Location ..
 
-# 5. 全量测试（API 图标路由需要上一步生成的静态资源）
-uv run pytest -q
+# 5. 日常快速回归（API 图标路由需要上一步生成的静态资源）
+uv run --frozen pytest -q -m "not slow"
+# 发布、高风险或范围不明时直接运行全量，无需重复执行快速集
+uv run --frozen pytest -q
 
 # 6. 启动无界面本机服务（或双击 Start-SignalDesk.cmd）
 uv run signaldesk --headless --port 8765
@@ -104,7 +106,7 @@ uv run signaldesk --headless --port 8765
 遵循 [版本号规范](TODO.md#版本号规范)。产品使用 SemVer，阶段按整数连续编号，阶段 N 对应 `v1.N.0`。新增功能阶段递增次版本号，阶段内修复与小优化只递增补丁号，仅架构级不兼容变更才升级主版本。模块规则号随算法、数据口径或接口契约独立更新，不用作阶段名。`develop` 上的版本号仅用于规划，只有合入 `main` 正式发布时才创建 `vMAJOR.MINOR.PATCH` 标签。
 
 1. 每次完成功能、口径或 UI 变更后，同步更新 [README.md](README.md)、[TODO.md](TODO.md)、[docs/signals.md](docs/signals.md) 与 [docs/verification.md](docs/verification.md)。
-2. 提交前运行 `git status --short` 与 `uv run pytest tests/test_integrations.py -k test_no_private_runtime_files_tracked -q`，确保 `.runtime/`、`data/`、`strategies/`、`*.sqlite*`、`*.encrypted`、`**/codex-exports/`、`**/agent-exports/`、`frontend/dist/`、`.env` 等绝不进入 Git 追踪区。
+2. 提交前按[验证范围](CONTRIBUTING.md#本地与-ci-验证范围)运行受影响用例，并执行 `git status --short` 与 `uv run --frozen pytest tests/test_integrations.py -k test_no_private_runtime_files_tracked -q`，确保 `.runtime/`、`data/`、`strategies/`、`*.sqlite*`、`*.encrypted`、`**/codex-exports/`、`**/agent-exports/`、`frontend/dist/`、`.env` 等绝不进入 Git 追踪区。
 3. 提交和 PR 标题使用 `类型（可选范围）：中文摘要`，类型和冒号支持中英文；正文按需说明原因与验证。日常任务从 `develop` 建分支，发布目标为 `main`。分支流向、示例和初始化命令见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 4. **Agent 只在本地临时分支工作**，日常从最新 `develop` 创建无 upstream 的 `codex/<主题>` 或 `agent/<主题>`。个人独立开发且临时分支未共享时，可将该分支 rebase 到最新本地 `develop`；涉及协作或多人共享分支时，优先使用 merge 整合上游，不改写他人已使用的提交历史。merge 仍可能产生冲突，须解决后重新验证。验证通过后切回 `develop` 快进合并，直接执行 `git push origin develop`。确认推送成功后用 `git branch -d <临时分支>` 清理，保留仍有未交付改动的分支。
    日常任务交付到 `develop` 即结束。外部贡献或需要独立评审的改动走正式分支 PR，发布到 `main` 走受保护的发布 PR。禁止推送 Agent 临时分支、改名推送临时 HEAD、镜像推送或批量推送分支。

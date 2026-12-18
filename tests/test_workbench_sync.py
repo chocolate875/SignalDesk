@@ -113,6 +113,7 @@ def test_agent_contract_and_socket(tmp_path, monkeypatch):
             )
 
 
+@pytest.mark.slow
 def test_agent_direct_and_job_execution(tmp_path, monkeypatch):
     monkeypatch.setenv("SIGNALDESK_STRATEGIES_DIR", str(tmp_path / "strategies"))
     with TestClient(create_app(tmp_path, background=False)) as c:
@@ -166,11 +167,13 @@ def test_agent_direct_and_job_execution(tmp_path, monkeypatch):
         assert not denied["workbench_meta"]["navigate_requested"]
 
 
+@pytest.mark.slow
 def test_agent_all_documented_actions(tmp_path, monkeypatch):
     monkeypatch.setenv("SIGNALDESK_STRATEGIES_DIR", str(tmp_path / "strategies"))
     with TestClient(create_app(tmp_path, background=False)) as client:
         client.get("/api/agent/bootstrap").raise_for_status()
         actions = {row["action"]: row for row in client.get(WB + "/schema").json()["actions"]}
+        before = client.app.state.monitor.store.get("portfolio:demo")
         seen = set()
 
         def run(action, **kwargs):
@@ -183,24 +186,48 @@ def test_agent_all_documented_actions(tmp_path, monkeypatch):
             assert data["ok"] and not data["stale"], data["action_record"]["summary"]
             assert data["action_record"]["action"] == action
             assert data["workbench_meta"]["revision"] == data["revision"]
+            meta = data["workbench_meta"]
+            if action == "switch_tab":
+                assert meta["active_tab"] == kwargs["active_tab"]
+            elif action == "run_backtest":
+                assert meta["last_actor"] == "Codex" and meta["navigate_requested"]
+                assert meta["active_tab"] == "replay"
+                dash = client.get("/api/dashboard").json()["workbench_meta"]
+                assert dash["revision"] == data["revision"] and dash["last_action"] == action
+            elif action == "run_factor_audit":
+                assert meta["active_tab"] == "factors"
+            elif action == "run_horizons":
+                assert meta["active_tab"] == "horizons"
+            elif action == "add_to_compare" and action in seen:
+                assert meta["active_tab"] == "compare"
             seen.add(action)
             return data["result"]
 
-        run("configure", symbols=["NVDA.US"], strategy_id="buy_and_hold", initial_capital=5000)
-        run("run_backtest")
-        run("switch_tab", active_tab="replay")
+        run("configure", symbols=["NVDA.US", "MSFT.US"], strategy_id="wave_pullback", initial_capital=5000)
+        assert client.get(WB).json()["revision"] == 1
+        assert run("run_backtest", symbols=["NVDA.US"], actor="Codex", active_tab="replay")["available"]
+        run("switch_tab", active_tab="report")
         state = client.get(WB).json()
         assert state["result_revisions"]["backtest"] == state["revision"] - 1
-        run("configure", initial_capital=7500)
-        assert "backtest" not in client.get(WB).json()["result_revisions"]
-        run("run_horizons", horizon_months=0)
-        run("add_to_compare")
+        assert run("run_horizons", symbols=["NVDA.US", "AAPL.US"], horizon_months=12,
+                   horizon_window_mode="rolling")["available"]
+        run("add_to_compare", name="波浪回踩", symbols=["NVDA.US"], strategy_id="wave_pullback")
+        assert run("add_to_compare", name="均线趋势", symbols=["NVDA.US"], strategy_id="ma200_trend")["available"]
         run("clear_compare")
         saved = run("save_portfolio", name="test")
+        assert saved["portfolio"]["id"]
         run("load_portfolio", portfolio_id=saved["portfolio"]["id"])
+        state = client.get(WB).json()
+        assert state["last_backtest"]["available"] and state["last_horizons"]["available"]
+        assert len(state["actions"]) >= 8
+        assert client.app.state.monitor.store.get("portfolio:demo") == before
+        client.post(WB + "/clear-log").raise_for_status()
+        assert client.get(WB).json()["actions"] == []
+        run("configure", initial_capital=7500)
+        assert "backtest" not in client.get(WB).json()["result_revisions"]
         run("list_scripts")
         run("check_causality", script_code=CODE)
         ids = [run("run_python_script", script_code=CODE, cost_bps=bps)["experiment"]["id"] for bps in (10, 25)]
         run("compare_experiments", experiment_ids=ids)
-        run("run_factor_audit")
+        assert "mom_12_1" in run("run_factor_audit")["factor_ic"]
         assert seen == set(actions)

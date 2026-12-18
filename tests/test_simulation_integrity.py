@@ -277,6 +277,26 @@ async def test_revisions_and_execution_gates(monitor, monkeypatch):
     assert all(not r["available"] and "23h" in r["reason"] for r in results)
 
 
+def test_cache_bytes_and_warning_boundary(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    monitor = Monitor(store)
+    assert store.sim_cache_stats()["bytes_estimate"] == 0
+    store.set("exp-result:x", "旧")
+    store.set("exp-result:x", "中文😀")
+    store.set("unrelated", "ignored")
+    store.replace_bars("backtest-demo", SYM, "day", [{"timestamp": "2026-01-01", "label": "测试"}])
+    size = len('"中文😀"'.encode()) + len(store.db.execute("SELECT payload FROM bars").fetchone()[0].encode())
+    monkeypatch.setattr(service, "BACKTEST_CACHE_WARN_MB", (size + 1) / 1024**2)
+    stats = monitor.backtest_cache_stats()
+    assert stats["total_bytes_estimate"] == size and not stats["over_limit"]
+    assert not monitor.backtest_cache_warning_summary()["over_limit"]
+    store.set("exp-result:x", "中文😀!")
+    assert monitor.backtest_cache_warning_summary(force=True)["over_limit"]
+    monitor.clear_backtest_cache()
+    assert monitor.backtest_cache_stats()["total_bytes_estimate"] == 0
+    store.close()
+
+
 def test_size_and_lru_restart(tmp_path):
     store = Store(tmp_path)
     prefix = "bt-sim-cache:"
@@ -294,6 +314,9 @@ def test_size_and_lru_restart(tmp_path):
     store = Store(tmp_path)
     keys = store.get("python-sim-cache-index")
     assert len(keys) == 60 and store.sim_cache_stats()["snapshots"] == 61
+    expected = sum(len(value.encode()) for key, value in store.db.execute("SELECT key,value FROM kv")
+                   if key.startswith(("bt-sim-cache", "python-sim-cache", "exp-result:")))
+    assert store.sim_cache_stats()["bytes_estimate"] == expected
     assert store.get_experiment_result("kept") and all(
         store.get_sim_cache("python-sim-cache:", k) for k in keys
     )
@@ -381,6 +404,7 @@ async def test_failed_flight_can_be_retried(monitor, monkeypatch):
 
 
 @pytest.mark.parametrize("model", ["fixed_bps", "longbridge"])
+@pytest.mark.slow
 def test_windows_and_marginals_share_execution(monitor, monkeypatch, model):
     from signaldesk import backtest
 
@@ -464,7 +488,19 @@ async def test_monitor_shutdown_drains_worker(tmp_path, monkeypatch):
 def test_causality_detects_ledger_only_offset(monkeypatch, field):
     dates = [str(d.date()) for d in pd.date_range("2026-01-01", periods=60)]
 
+    calls = []
+    source = {"date": dates[::2], "close": [100] * 30}
+
+    def serialize(*args, **kwargs):
+        calls.append(kwargs["cutoff_date"])
+        return {SYM: source}
+
     def simulate(payload, **kwargs):
+        baseline, *prefixes, perturbed = payload["checks"]
+        assert baseline["frames"][SYM]["close"] == [100] * 30
+        assert perturbed["frames"][SYM]["close"][-1] == 127
+        for case in prefixes:
+            assert case["frames"][SYM]["date"] == case["dates"][::2]
         outputs = []
         for i, case in enumerate(payload["checks"]):
             days = [dict(cash=100, last_fills=[], positions={}) for _ in case["dates"]]
@@ -481,8 +517,9 @@ def test_causality_detects_ledger_only_offset(monkeypatch, field):
         return {"ok": True, "checks": outputs}
 
     monkeypatch.setattr(script_runner, "_invoke_worker_subprocess", simulate)
-    monkeypatch.setattr(script_runner, "_serialize_prepared_for_worker", lambda *a, **kw: {})
+    monkeypatch.setattr(script_runner, "_serialize_prepared_for_worker", serialize)
     check = script_runner.run_causality_check(CODE, dates, [SYM], {}, {})
+    assert calls == [dates[-1]] and source["close"] == [100] * 30
     assert check["checked"] and not check["passed"] and check["first_diff"]["object"] == field
 
 

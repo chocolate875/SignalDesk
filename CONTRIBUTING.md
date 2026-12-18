@@ -141,5 +141,17 @@ chore(release): 发布 0.2.0 版本
 - `main` 通过 PR 更新，禁止强推和删除。合并前须与目标分支保持最新、解决所有审查讨论，并通过 GitHub Actions 的 **提交规范** 和 **工程验证**。
 - CI 在推送到 `develop` 时运行，也会在面向 `develop` 或 `main` 的 PR 上运行；`main` 的 PR 合并后不再因推送重复执行。PR 检查覆盖合并前的候选结果，实际合并提交或绕过 PR 的 `main` 推送不会再单独触发此工作流。
 - [CODEOWNERS](.github/CODEOWNERS) 指定 `@chocolate875` 审查全仓库，包括 CI 和规则文件。向 `main` 提交的 PR 启用维护者审批，新改动影响已有审查时须重新审批。维护者可以通过 PR 自合，但同样需要通过两项 CI。
-- **提交规范** 检查中文提交及 PR 标题、误跟踪的忽略文件和本机技能目录历史，并限制 Agent 临时分支直接发起 PR。`main` 的 PR 须来自本仓库的 `develop`、`release/*` 或 `hotfix/*`；外部贡献先向 `develop` 提交。**工程验证** 在 Windows 上运行 Ruff、最小字号审计、前端锁定依赖安装、生产构建和全量 pytest。GitHub 上独立配置的保护规则仍可能适用。
-- CI 在 `pull_request` 事件下用只读令牌验证外部代码。同一 PR 推送新改动时，旧运行会取消。规则可在仓库的 [Rulesets](https://github.com/chocolate875/SignalDesk/settings/rules) 中查看。
+- **提交规范** 检查中文提交及 PR 标题、误跟踪的忽略文件和本机技能目录历史，并限制 Agent 临时分支直接发起 PR。`main` 的 PR 须来自本仓库的 `develop`、`release/*` 或 `hotfix/*`；外部贡献先向 `develop` 提交。**工程验证** 在 Windows 上按下表选择一次验证。GitHub 上独立配置的保护规则仍可能适用。
+- CI 在 `pull_request` 事件下用只读令牌验证外部代码。同一开发 PR 或 develop 分支的旧运行会取消，发布检查保留。规则可在仓库的 [Rulesets](https://github.com/chocolate875/SignalDesk/settings/rules) 中查看。
+
+### 本地与 CI 验证范围
+
+提交前查看 `git status --short`，运行受影响用例和 `uv run --frozen pytest tests/test_integrations.py -k test_no_private_runtime_files_tracked -q`。CI 始终检查提交规范与私密文件，按整次推送或 PR 相对共同祖先的差异选取范围，重命名同时看新旧路径。
+
+| 场景 | 工程验证 |
+|---|---|
+| 发布到 main、手动触发、CI、锁文件、依赖、公共夹具、撮合、因果、沙箱、鉴权、存储或调度变更，差异不明 | 构建检查并执行 `uv run --frozen pytest -q` |
+| 仅改根目录或 docs 下的 Markdown | 说明文档记录跳过原因。策略指南和 Agent 接口文档分别运行对应的 `test_docs_` 示例，示例与代码混改执行全量 |
+| 其他日常改动 | 构建检查并执行 `uv run --frozen pytest -q -m "not slow"` |
+
+构建检查包括冻结依赖、Ruff、字号审计和前端生产构建。`slow` 用于长历史、多窗口、真实子进程和完整流程等耗时场景。全量已包含快速集。仅修改 PR 标题或正文时仍校验标题，仅在能确认同一 PR、基线与提交最近一次验证成功时复用结果。

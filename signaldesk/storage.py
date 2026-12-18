@@ -9,6 +9,13 @@ from pathlib import Path
 from .markets import normalize_symbol
 
 
+def _byte_length(column: str) -> str:
+    # SQLite 3.43+ reads the byte count from the record header, even for overflow pages.
+    if sqlite3.sqlite_version_info >= (3, 43, 0):
+        return f"octet_length({column})"
+    return f"length(CAST({column} AS BLOB))"
+
+
 class Store:
     def __init__(self, directory: Path):
         self.directory = directory
@@ -187,8 +194,8 @@ class Store:
             if source is not None:
                 resolved = self._bar_source(source)
                 row = self.db.execute(
-                    """SELECT COUNT(*) AS rows, COUNT(DISTINCT symbol) AS symbols,
-                              COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0) AS bytes_estimate
+                    f"""SELECT COUNT(*) AS rows, COUNT(DISTINCT symbol) AS symbols,
+                              COALESCE(SUM({_byte_length('payload')}), 0) AS bytes_estimate
                        FROM bars WHERE source=?""",
                     (resolved,),
                 ).fetchone()
@@ -199,8 +206,8 @@ class Store:
                     "bytes_estimate": int(row["bytes_estimate"]) if row else 0,
                 }
             rows = self.db.execute(
-                """SELECT source, COUNT(*) AS rows, COUNT(DISTINCT symbol) AS symbols,
-                          COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0) AS bytes_estimate
+                f"""SELECT source, COUNT(*) AS rows, COUNT(DISTINCT symbol) AS symbols,
+                          COALESCE(SUM({_byte_length('payload')}), 0) AS bytes_estimate
                    FROM bars GROUP BY source ORDER BY source"""
             ).fetchall()
             sources = [
@@ -398,7 +405,7 @@ class Store:
                 return
             self._write_kv(prefix + key, value)
             sizes = {k[len(prefix):]: size for k, size in self.db.execute(
-                "SELECT key, length(CAST(value AS BLOB)) FROM kv WHERE key GLOB ?", (prefix + "*",)
+                f"SELECT key, {_byte_length('value')} FROM kv WHERE key GLOB ?", (prefix + "*",)
             )}
             index = self.get(index_key, [])
             keys = [k for k in index if k in sizes and k != key] if isinstance(index, list) else []
@@ -414,7 +421,8 @@ class Store:
         """统计 SQLite 中持久化的全部仿真结果快照（脚本/内置/多起点）与缓存索引条目及占用估算。"""
         with self.lock:
             row = self.db.execute(
-                """SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(value AS BLOB))), 0)
+                f"""SELECT COUNT(*), COALESCE(SUM({_byte_length('value')}), 0),
+                          COUNT(CASE WHEN instr(key, ':') > 0 THEN 1 END)
                    FROM kv
                    WHERE key LIKE 'exp-result:%'
                       OR key LIKE 'python-sim-cache:%'
@@ -422,16 +430,7 @@ class Store:
                       OR key LIKE 'horizon-cache:%'
                       OR key IN ('python-sim-cache-index', 'bt-sim-cache-index', 'horizon-cache-index')"""
             ).fetchone()
-            snap_row = self.db.execute(
-                """SELECT COUNT(*) FROM kv
-                   WHERE key LIKE 'exp-result:%'
-                      OR key LIKE 'python-sim-cache:%'
-                      OR key LIKE 'bt-sim-cache:%'
-                      OR key LIKE 'horizon-cache:%'"""
-            ).fetchone()
-        kv_rows = int(row[0] or 0) if row else 0
-        bytes_est = int(row[1] or 0) if row else 0
-        snapshots = int(snap_row[0] or 0) if snap_row else 0
+        kv_rows, bytes_est, snapshots = row
         return {
             "snapshots": snapshots,
             "kv_rows": kv_rows,

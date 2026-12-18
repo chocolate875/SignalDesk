@@ -106,7 +106,9 @@ def test_agent_bootstrap_scope_sanitizes_live_data_and_blocks_management_routes(
 
 def test_agent_api_disable_switch_immediately_revokes_session_and_blocks_lan(tmp_path):
     app = create_app(tmp_path, background=False, lan=True)
-    with TestClient(app) as browser_client, TestClient(app) as agent_client:
+    # 两个独立 cookie 会话共用一次应用生命周期。
+    with TestClient(app) as browser_client:
+        agent_client = TestClient(app)
         assert browser_client.get("/api/bootstrap").status_code == 200
         assert agent_client.get("/api/agent/bootstrap").status_code == 200
         assert agent_client.get("/api/dashboard").status_code == 200

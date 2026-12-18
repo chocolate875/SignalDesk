@@ -28,6 +28,7 @@ packages = ["signaldesk"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["slow: 长历史、多窗口、全策略或完整示例回归"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 

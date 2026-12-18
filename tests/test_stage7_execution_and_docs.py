@@ -507,6 +507,7 @@ def test_order_conflict_cash_competition_and_last_bar_no_fill():
 # ---------------------------------------------------------------------------
 # 5. 分批策略零未来函数体检 + 单次运行与多起点矩阵同窗口完全一致
 # ---------------------------------------------------------------------------
+@pytest.mark.slow
 def test_staged_script_causality_and_horizon_consistency(tmp_path):
     script = '''"""分批策略一致性与因果测试"""
 UNIVERSE = ["NVDA.US", "AAPL.US"]
@@ -589,6 +590,7 @@ def _extract_tagged_blocks(md_path: Path, prefix: str) -> list[tuple[str, str]]:
     return [(m.group(1), m.group(2).strip()) for m in pattern.finditer(text)]
 
 
+@pytest.mark.slow
 def test_docs_python_strategy_guide_all_examples_run_and_pass_causality(tmp_path):
     guide_path = REPO_ROOT / "docs" / "python-strategy-guide.md"
     assert guide_path.exists()
@@ -615,6 +617,7 @@ def test_docs_python_strategy_guide_all_examples_run_and_pass_causality(tmp_path
 # ---------------------------------------------------------------------------
 # 7. Docs-as-Tests：抽取并真实执行 docs/agent-workbench-api.md 全部 Agent 示例 + 文档端点
 # ---------------------------------------------------------------------------
+@pytest.mark.slow
 def test_docs_agent_workbench_api_examples_execute_against_live_app(tmp_path, monkeypatch):
     doc_path = REPO_ROOT / "docs" / "agent-workbench-api.md"
     assert doc_path.exists()

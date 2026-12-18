@@ -64,6 +64,7 @@ def _assert_series_equal_prefix(s1: pd.Series, s2: pd.Series, cut: int, label: s
         assert bool(np.all(both_nan | same_val)), f"{label} 在截断点 {cut} 之前发生数值偏移"
 
 
+@pytest.mark.slow
 def test_rolling_wave_and_levels_prefix_invariance_and_endpoint_consistency():
     """破坏性零未来函数测试：rolling_wave_trend_signals 与 rolling_price_levels。"""
     rules = RuleSettings()
@@ -122,6 +123,7 @@ def test_rolling_wave_and_levels_prefix_invariance_and_endpoint_consistency():
                 _assert_series_equal_prefix(full_levels[col], m_levels[col], cut, f"levels.{col}({mode})")
 
 
+@pytest.mark.slow
 def test_rolling_academic_panel_consistency_and_prefix_invariance():
     """rolling_academic_panel 末行与 compute_academic_factors 一致且零未来泄露。"""
     rules = RuleSettings()
@@ -163,6 +165,7 @@ def test_rolling_academic_panel_consistency_and_prefix_invariance():
         _assert_series_equal_prefix(panel[col], m_panel[col], cut, f"academic.{col}")
 
 
+@pytest.mark.slow
 def test_rolling_macro_regime_release_time_and_prefix_invariance():
     """rolling_macro_regime 严格按发布时刻截断且尾部篡改零泄露。"""
     rules = RuleSettings()
@@ -236,6 +239,7 @@ def _prefix_invariance_bundles():
 
 
 @pytest.mark.parametrize("strategy_id", [item["id"] for item in STRATEGY_CATALOG])
+@pytest.mark.slow
 def test_all_strategies_prefix_invariance_zero_lookahead(strategy_id: str, _prefix_invariance_bundles):
     """最高红线门禁：全部 6+1+2 套策略 + 全开 7 项学术宏观增强，尾部删除/暴涨10x/暴跌90% 100% 比特一致。"""
     prep_full, macro_map, perturbed = _prefix_invariance_bundles
@@ -328,6 +332,7 @@ def test_buy_and_hold_accounting_identity_and_overnight_gap_stop():
     assert first_exit["exit_price"] == 98.0  # 严格按 T+1 真实低开价 98.0 成交，诚实承担跳空损耗
 
 
+@pytest.mark.slow
 def test_portfolio_rebalance_inv_vol_prefix_invariance_and_compare():
     """多股组合（波动率倒数配权 + 月度再平衡）零未来函数校验与多方案同屏 PK 对比。"""
     rules = RuleSettings()
@@ -396,6 +401,7 @@ def test_portfolio_rebalance_inv_vol_prefix_invariance_and_compare():
     assert len(cmp["series"]) == 2
 
 
+@pytest.mark.slow
 def test_backtest_api_portfolios_isolation_cache_clear_and_lan_boundary(tmp_path):
     """验证回测 API、模拟组合与实盘隔离、缓存清理不碰实盘、LAN 403 与标准化 AI 复核契约。"""
     app = create_app(tmp_path, background=False, lan=True)

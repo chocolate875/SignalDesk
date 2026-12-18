@@ -36,7 +36,7 @@ def envelope():
 
 
 @pytest.mark.asyncio
-async def test_qq_official_token_reuse_and_business_response():
+async def test_qq_official_token_reuse_and_business_response(monkeypatch):
     calls = []
 
     def transport(request):
@@ -51,11 +51,20 @@ async def test_qq_official_token_reuse_and_business_response():
         return httpx.Response(200, json={"id": "official-receipt"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
-        qq = QQOfficial(
-            FakeVault(), QQSettings(enabled=True, app_id="test-app", target_openid="test-openid"), client
-        )
+        created = []
+
+        def factory(**kwargs):
+            created.append(kwargs)
+            return client
+
+        monkeypatch.setattr(httpx, "AsyncClient", factory)
+        qq = QQOfficial(FakeVault(), QQSettings())
+        assert (await qq.send(envelope())).status == "blocked"
+        assert not created
+        qq.configure(QQSettings(enabled=True, app_id="test-app", target_openid="test-openid"))
         assert (await qq.send(envelope())).status == "delivered"
         assert (await qq.send(envelope())).status == "delivered"
+        assert created == [{"timeout": 12, "trust_env": False}]
         assert len([r for r in calls if r.url.path.endswith("getAppAccessToken")]) == 1
 
 

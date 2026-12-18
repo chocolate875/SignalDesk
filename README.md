@@ -2,7 +2,7 @@
 
 当前正式发布版本为 **v1.7.1**（2026-12-17），在首个正式大版本 `v1.0.0` 基础上合并交付阶段 1–7 与阶段 7.6 补丁，包含美股、港股和沪深 A 股看板、本地缓存、局域网只读访问、策略与回测工作台及本机 Agent 脱敏接口。
 
-**开发进度**　`develop` 已推进到 `v1.7.4`，尚未发布。工作台按请求编号跟踪 Agent 操作，保护本地草稿并隔离过期结果。内置与脚本回测均可在收益页展开逐笔模拟成交明细。详见[工作台联动验收记录](docs/verification.md#v174-工作台联动)。内置单次回测、多起点和买入持有基准共用逐日账本。港股选 HKD，沪深 A 股选 CNY，各币种分别回测。相同的并发请求共享一次计算，取消一个任务不会中断其他订阅者。详见[计算口径](docs/signals.md#回测一致性与缓存)和[验证记录](docs/verification.md)。
+**开发进度**　`develop` 已推进到 `v1.7.5`，尚未发布。日常 CI 按改动范围选择测试，缓存容量统计和脚本因果检查减少了重复读取与转换。工作台按请求编号跟踪 Agent 操作，保护本地草稿并隔离过期结果。内置与脚本回测均可在收益页展开逐笔模拟成交明细。详见[工作台联动验收记录](docs/verification.md#v174-工作台联动)。内置单次回测、多起点和买入持有基准共用逐日账本。港股选 HKD，沪深 A 股选 CNY，各币种分别回测。相同的并发请求共享一次计算，取消一个任务不会中断其他订阅者。详见[计算口径](docs/signals.md#回测一致性与缓存)和[验证记录](docs/verification.md)。
 
 [版本号规范与路线图](TODO.md#版本号规范)按整数阶段排列。阶段 8（`v1.8.0`）规划选股工作台。正式发布以 `main` 上的 Git 标签为准。
 
@@ -183,9 +183,12 @@ uv sync --frozen
 npm --prefix frontend ci
 npm --prefix frontend run build
 
-# 运行代码静态检查与全量单元测试
-uv run ruff check signaldesk tests
-uv run pytest -q
+# 静态检查与日常快速回归
+uv run --frozen ruff check signaldesk tests scripts/check_commits.py
+uv run --frozen pytest -q -m "not slow"
+
+# 发布或高风险改动直接运行全量，包含快速集
+uv run --frozen pytest -q
 
 # 启动无界面本机开发/实盘服务
 uv run signaldesk --headless --port 8765

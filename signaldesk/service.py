@@ -3179,7 +3179,7 @@ class Monitor:
             "total_bytes_estimate": total_bytes,
             "total_mb_estimate": total_mb,
             "warn_threshold_mb": BACKTEST_CACHE_WARN_MB,
-            "over_limit": total_mb >= BACKTEST_CACHE_WARN_MB,
+            "over_limit": total_bytes >= BACKTEST_CACHE_WARN_MB * 1024**2,
         }
 
     def backtest_cache_warning_summary(self, *, force: bool = False) -> dict:
@@ -3189,15 +3189,11 @@ class Monitor:
             cached = self._cache_warn_cache
             if not force and cached is not None and (now_mono - cached[0]) < 20.0:
                 return dict(cached[1])
-        live_stat = self.store.bar_source_stats("backtest-live")
-        demo_stat = self.store.bar_source_stats("backtest-demo")
-        sim_stat = self.store.sim_cache_stats()
-        total_bytes = live_stat["bytes_estimate"] + demo_stat["bytes_estimate"] + sim_stat["bytes_estimate"]
-        total_mb = round(total_bytes / (1024 * 1024), 2)
+        stats = self.backtest_cache_stats()
         summary = {
-            "total_mb": total_mb,
-            "threshold_mb": BACKTEST_CACHE_WARN_MB,
-            "over_limit": total_mb >= BACKTEST_CACHE_WARN_MB,
+            "total_mb": stats["total_mb_estimate"],
+            "threshold_mb": stats["warn_threshold_mb"],
+            "over_limit": stats["over_limit"],
         }
         with self.frame_lock:
             self._cache_warn_cache = (now_mono, summary)

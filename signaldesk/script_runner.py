@@ -1118,8 +1118,14 @@ def run_causality_check(
     if n - first < 30:
         return insufficient
 
+    # 每个标的交易日可能不同，按各自日期截断。独立切片防止扰动污染基准。
+    source = _serialize_prepared_for_worker(prepared_map, symbols, cutoff_date=dates[-1])
+
     def case(last: int, perturb: int | None = None) -> dict:
-        frames = _serialize_prepared_for_worker(prepared_map, symbols, cutoff_date=dates[last])
+        frames = {}
+        for symbol, columns in source.items():
+            stop = sum(day <= dates[last] for day in columns["date"])
+            frames[symbol] = {name: values[:stop] for name, values in columns.items()}
         if perturb is not None:
             for rec in frames.values():
                 for idx, day in enumerate(rec["date"]):

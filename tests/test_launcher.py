@@ -47,6 +47,7 @@ def test_occupied_port_fails_before_initialising_monitor(tmp_path, monkeypatch):
     assert launcher.active_instance(tmp_path) is None
 
 
+@pytest.mark.slow
 def test_headless_stop_shuts_down_server_and_releases_port(tmp_path, monkeypatch):
     monkeypatch.setenv("SIGNALDESK_DATA_DIR", str(tmp_path))
     with socket.socket() as listener:
