@@ -434,6 +434,7 @@ def test_comex_gold_parsers_and_context_linkage():
 
 
 @pytest.mark.asyncio
+@pytest.mark.slow
 async def test_fetch_comex_gold_eastmoney_tencent_priority(monkeypatch):
     import httpx
 

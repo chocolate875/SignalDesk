@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from .computation import checkpoint
 from .markets import CN, HK, US, market_for
 
 DEFAULT_INITIAL_CAPITAL: float = 5_000.0
@@ -496,7 +497,7 @@ def _solve_affordable_buy_qty(
     if budget <= 1e-9 or fill_px <= 1e-12 or desired_qty <= 1e-12:
         return 0.0, 0.0, estimate_trade_fee_detail(symbol, "BUY", 0.0, fill_px, cfg)
 
-    qty = _round_shares(desired_qty, symbol, cfg, lot_sizes)
+    qty = _round_shares(min(desired_qty, budget / fill_px), symbol, cfg, lot_sizes)
     if qty <= 1e-12:
         return 0.0, 0.0, estimate_trade_fee_detail(symbol, "BUY", 0.0, fill_px, cfg)
 
@@ -506,43 +507,32 @@ def _solve_affordable_buy_qty(
     if gross + fee <= budget + 1e-9:
         return qty, gross, fee_detail
 
-    # 超出预算时迭代向下收缩，确保绝不透支现金
-    avail = max(0.0, budget - fee)
-    qty = _round_shares(avail / fill_px, symbol, cfg, lot_sizes)
-    if qty <= 1e-12:
-        return 0.0, 0.0, estimate_trade_fee_detail(symbol, "BUY", 0.0, fill_px, cfg)
-
-    fee_detail = estimate_trade_fee_detail(symbol, "BUY", qty, fill_px, cfg)
-    fee = float(fee_detail["total"])
-    gross = qty * fill_px
-    if gross + fee <= budget + 1e-9:
-        return qty, gross, fee_detail
-
+    # 首次申请可能远超预算，按实际成交数量重新计费。所有支持的买入总成本单调不减。
+    cap = min(qty, budget / fill_px)
     step = _min_unit(symbol, cfg, lot_sizes)
-    if step > 0.0:
-        # 离散步长（整股 / 整手 / 碎股步长）：逐档收缩至严格 <= budget
-        excess = (gross + fee) - budget
-        drop_steps = max(1, int(math.ceil(excess / max(step * fill_px, 1e-9))))
-        qty = max(0.0, _round_shares(qty - drop_steps * step, symbol, cfg, lot_sizes))
-        while qty >= step - 1e-12:
-            fee_detail = estimate_trade_fee_detail(symbol, "BUY", qty, fill_px, cfg)
-            fee = float(fee_detail["total"])
-            gross = qty * fill_px
-            if gross + fee <= budget + 1e-9:
-                return qty, gross, fee_detail
-            qty = max(0.0, _round_shares(qty - step, symbol, cfg, lot_sizes))
-        return 0.0, 0.0, estimate_trade_fee_detail(symbol, "BUY", 0.0, fill_px, cfg)
+    low, high = 0, (int(Decimal(str(cap)) / Decimal(str(step))) if step else 2**52)
+    best = (0.0, 0.0, estimate_trade_fee_detail(symbol, "BUY", 0.0, fill_px, cfg))
+    while low < high:
+        mid = (low + high + 1) // 2
+        trial = float(Decimal(str(step)) * mid) if step else cap * (mid / 2**52)
+        detail = estimate_trade_fee_detail(symbol, "BUY", trial, fill_px, cfg)
+        if trial * fill_px + detail["total"] <= budget + 1e-9:
+            low = mid
+            best = (trial, trial * fill_px, detail)
+        else:
+            high = mid - 1
+    return best
 
-    # 连续碎股无步长
-    for _ in range(4):
-        scale = max(0.0, (budget - fee) / max(gross, 1e-12))
-        qty *= scale
-        gross = qty * fill_px
-        fee_detail = estimate_trade_fee_detail(symbol, "BUY", qty, fill_px, cfg)
-        fee = float(fee_detail["total"])
-        if gross + fee <= budget + 1e-9:
-            return qty, gross, fee_detail
-    return 0.0, 0.0, estimate_trade_fee_detail(symbol, "BUY", 0.0, fill_px, cfg)
+
+def execution_issue(symbols, session_mode: str, capital_currency: str) -> dict | None:
+    if session_mode != "regular_daily":
+        return {"available": False, "reason": "缺少历史 23h 分时数据，不支持盘外撮合，请使用常规盘日线。"}
+    currencies = {currency_for_symbol(s) for s in symbols}
+    if len(currencies) > 1:
+        return {"available": False, "reason": "缺少历史汇率，跨币种组合请按 USD / HKD / CNY 分账回测。"}
+    if currencies and capital_currency not in currencies:
+        return {"available": False, "reason": f"请确认本金单位为 {next(iter(currencies))}，不自动折算 {capital_currency}。"}
+    return None
 
 
 class PortfolioLedger:
@@ -627,7 +617,13 @@ class PortfolioLedger:
         fee_detail = estimate_trade_fee_detail(symbol, "SELL", sell_qty, fill_px, self.cfg)
         fee = float(fee_detail["total"])
         slip_cost = sell_qty * op * slip_r
-        net_proceeds = max(0.0, gross - fee)
+        net_proceeds = gross - fee
+        if self.cash + net_proceeds < 0:
+            self._record_unfilled(
+                d_str=d_str, symbol=symbol, side="SELL", reason="现金不足以支付卖出费用",
+                trigger=reason, tranche_id=tranche_id, signal_date=signal_date, requested_qty=requested_qty or sell_qty,
+            )
+            return {}
         cost_basis = self.avg_cost[symbol] * sell_qty
         realized = net_proceeds - cost_basis
         ret_pct = (realized / cost_basis * 100.0) if cost_basis > 1e-9 else 0.0
@@ -1294,6 +1290,7 @@ class PortfolioLedger:
             )
 
     def step_close(self, t: int, close_px_row: dict[str, float], valid_row: dict[str, bool]) -> dict[str, Any]:
+        checkpoint()
         """在 T 日收盘按收盘价盯市，返回仅供脚本读取的只读模拟账本快照。"""
         d_str = self.dates[t]
         pos_val_sum = 0.0
@@ -1424,19 +1421,7 @@ class PortfolioLedger:
 
         sym_currencies = {s: currency_for_symbol(s) for s in self.symbols}
         unique_ccys = sorted(set(sym_currencies.values()))
-        non_usd = [c for c in unique_ccys if c != "USD"]
-        currency_note = ""
-        if non_usd:
-            if len(unique_ccys) == 1:
-                currency_note = (
-                    f"标的计价币种为 {unique_ccys[0]}；系统默认初始资金按 5,000 USD 基准设置，回测不做自动汇率折算，"
-                    f"请结合 {unique_ccys[0]} 实际本金手动设定 initial_capital。"
-                )
-            else:
-                currency_note = (
-                    f"组合包含跨币种标的（{', '.join(unique_ccys)}），当前回测未引入逐日历史汇率折算，"
-                    f"初始资金 {self.init_cap:,.0f} 按名义账户单位计价，跨币种汇总结果仅供参考。"
-                )
+        currency_note = f"本金及成交以 {unique_ccys[0]} 计价，不做汇率折算。" if unique_ccys else ""
 
         return {
             "available": True,
@@ -1463,7 +1448,7 @@ class PortfolioLedger:
                 "total_cost": round(total_cost_money, 4),
                 "cost_pct_of_initial": round(total_cost_money / self.init_cap * 100.0, 2),
                 "cash_interest_total": round(self.total_cash_interest, 2),
-                "base_currency": "USD" if not non_usd else unique_ccys[0],
+                "base_currency": unique_ccys[0] if unique_ccys else "USD",
                 "symbol_currencies": sym_currencies,
                 "currency_note": currency_note,
                 "fee_model": self.cfg.fee_model,

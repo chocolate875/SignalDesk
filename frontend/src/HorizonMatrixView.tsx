@@ -33,6 +33,9 @@ type ApiFn = <T = Record<string, unknown>>(
 
 type Props = {
   api: ApiFn;
+  prepareExecution: () => Record<string, unknown> | null;
+  executionSignature?: string;
+  minWarmupBars?: number;
   symbols: string[];
   items?: StrategyPortfolioItem[];
   weightMode?: WeightMode;
@@ -47,6 +50,7 @@ type Props = {
   endDate: string;
   scriptFile?: string | null;
   scriptCode?: string | null;
+  capitalCurrency?: "USD" | "HKD" | "CNY";
   initialCapital?: number;
   feeModel?: FeeModelId;
   shareRounding?: ShareRoundingMode;
@@ -126,6 +130,9 @@ function todayIso(): string {
 
 export function HorizonMatrixView({
   api,
+  prepareExecution,
+  executionSignature,
+  minWarmupBars = 252,
   symbols,
   items,
   weightMode,
@@ -140,6 +147,7 @@ export function HorizonMatrixView({
   endDate,
   scriptFile,
   scriptCode,
+  capitalCurrency,
   initialCapital,
   feeModel,
   shareRounding,
@@ -174,13 +182,20 @@ export function HorizonMatrixView({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [matrix, setMatrix] = useState<HorizonMatrixResult | null>(() => initMat);
+  useEffect(() => {
+    const invalidate = () => setMatrix((prev) => prev && { ...prev, cached: false });
+    window.addEventListener("signaldesk-cache-cleared", invalidate);
+    return () => window.removeEventListener("signaldesk-cache-cleared", invalidate);
+  }, []);
   const [selectedCell, setSelectedCell] = useState<HorizonCell | null>(() => {
     if (!initMat) return null;
     const allCells = (initMat.rows ?? []).flatMap((r) => r.cells);
     return allCells.find((c) => c.status !== "missing") ?? allCells[0] ?? null;
   });
   const reqIdRef = useRef(0);
-  const lastExternalRevRef = useRef<number>(externalMatrix ? externalRevision : 0);
+  const scopeRef = useRef(cacheScopeKey);
+  scopeRef.current = cacheScopeKey;
+  const lastExternalRevRef = useRef<number>(0);
   const [lastRunSig, setLastRunSig] = useState<string>(() => persistedSig || "");
 
   // 切回多起点页签或切换不同脚本时，立即恢复父级保留的该作用域多起点结果（绝不丢失）
@@ -201,12 +216,14 @@ export function HorizonMatrixView({
   const activeCostBps =
     costChoice === "10" ? 10 : costChoice === "25" ? 25 : defaultCostBps;
 
-  const isScriptMode = Boolean(scriptCode?.trim() || scriptFile?.trim());
+  const isScriptMode = subView === "scripts" || Boolean(scriptCode?.trim() || scriptFile?.trim());
 
   const configSig = useMemo(
     () =>
       JSON.stringify({
         symbols,
+        executionSignature,
+        minWarmupBars,
         items: isScriptMode ? null : items,
         weightMode: isScriptMode ? null : weightMode,
         rebalance: isScriptMode ? null : rebalance,
@@ -221,6 +238,7 @@ export function HorizonMatrixView({
         endDate,
         scriptFile: isScriptMode ? scriptFile : null,
         scriptCode: isScriptMode ? scriptCode : null,
+        capitalCurrency,
         initialCapital: initialCapital ?? null,
         feeModel: feeModel ?? null,
         shareRounding: shareRounding ?? null,
@@ -231,11 +249,14 @@ export function HorizonMatrixView({
       }),
     [
       activeCostBps,
+      minWarmupBars,
+      executionSignature,
       cashInterest,
       endDate,
       feeModel,
       horizonMonths,
       includePortfolioRow,
+      capitalCurrency,
       initialCapital,
       isScriptMode,
       items,
@@ -273,6 +294,9 @@ export function HorizonMatrixView({
       setError("请先在左侧载入或编写 Python 策略脚本");
       return;
     }
+    const submitted = prepareExecution();
+    if (!submitted) return;
+    if (!isScriptMode && costChoice !== "sync") submitted.cost_bps = activeCostBps;
     const myId = ++reqIdRef.current;
     const runSig = configSig;
     const startScopeKey = cacheScopeKey;
@@ -280,17 +304,10 @@ export function HorizonMatrixView({
     const runWindowMode = windowMode;
     setError("");
     const scriptOverrideFields: Partial<HorizonMatrixRequestPayload> = {};
+    if (capitalCurrency) scriptOverrideFields.capital_currency = capitalCurrency;
     if (isScriptMode) {
       scriptOverrideFields.script_file = scriptFile?.trim() || null;
       scriptOverrideFields.script_code = scriptCode?.trim() || null;
-      if (initialCapital !== undefined) scriptOverrideFields.initial_capital = initialCapital;
-      if (feeModel !== undefined) scriptOverrideFields.fee_model = feeModel;
-      if (feeModel === "fixed_bps" && activeCostBps !== undefined) scriptOverrideFields.cost_bps = activeCostBps;
-      if (shareRounding !== undefined) scriptOverrideFields.share_rounding = shareRounding;
-      if (slippageMode !== undefined) scriptOverrideFields.slippage_mode = slippageMode;
-      if (slippageBps !== undefined) scriptOverrideFields.slippage_bps = slippageBps;
-      if (useDtb3Rf !== undefined) scriptOverrideFields.use_dtb3_rf = useDtb3Rf;
-      if (cashInterest !== undefined) scriptOverrideFields.cash_interest = cashInterest;
     } else {
       if (items && items.length > 0) scriptOverrideFields.items = items;
       if (weightMode) scriptOverrideFields.weight_mode = weightMode;
@@ -316,8 +333,9 @@ export function HorizonMatrixView({
       ...(isScriptMode ? {} : { cost_bps: activeCostBps }),
       start_date: startDate || null,
       end_date: endDate || null,
-      min_warmup_bars: 252,
+      min_warmup_bars: minWarmupBars,
       ...scriptOverrideFields,
+      ...submitted,
     };
 
     const applyResult = (res: HorizonMatrixResult) => {
@@ -328,6 +346,7 @@ export function HorizonMatrixView({
         return;
       }
       onMatrixPersist?.(res, runSig, runMonths, runWindowMode, startScopeKey);
+      if (scopeRef.current !== startScopeKey) return;
       setMatrix(res);
       setLastRunSig(runSig);
       const allCells = (res.rows ?? []).flatMap((r) => r.cells);
@@ -350,12 +369,14 @@ export function HorizonMatrixView({
           stageTab: "horizons",
         },
         onDone: (res) => {
-          if (myId === reqIdRef.current) setLoading(false);
+          if (myId !== reqIdRef.current) return;
+          setLoading(false);
           applyResult(res);
         },
         onError: (reason) => {
-          if (myId === reqIdRef.current) setLoading(false);
-          setError(reason || "多起点回测未完成");
+          if (myId !== reqIdRef.current) return;
+          setLoading(false);
+          if (scopeRef.current === startScopeKey) setError(reason || "多起点回测未完成");
         },
       });
       if (!startedId && myId === reqIdRef.current) {
@@ -383,6 +404,8 @@ export function HorizonMatrixView({
     }
   }, [
     activeCostBps,
+    prepareExecution,
+    costChoice,
     api,
     cacheScopeKey,
     cashInterest,
@@ -392,6 +415,7 @@ export function HorizonMatrixView({
     feeModel,
     horizonMonths,
     includePortfolioRow,
+    capitalCurrency,
     initialCapital,
     isScriptMode,
     items,
@@ -420,14 +444,17 @@ export function HorizonMatrixView({
       return;
     }
     lastExternalRevRef.current = externalRevision;
+    ++reqIdRef.current;
     const nextMonths = externalHorizonMonths ?? externalMatrix.horizon_months ?? 12;
     const nextMode = externalWindowMode ?? externalMatrix.window_mode ?? "rolling";
     setHorizonMonths(nextMonths);
     setWindowMode(nextMode);
     setCostChoice("sync");
     setMatrix(externalMatrix);
-    setLastRunSig(configSig);
-    onMatrixPersist?.(externalMatrix, configSig, nextMonths, nextMode, cacheScopeKey);
+    const signature = JSON.stringify({ ...JSON.parse(configSig), horizonMonths: nextMonths, windowMode: nextMode,
+      activeCostBps: isScriptMode ? undefined : defaultCostBps });
+    setLastRunSig(signature);
+    onMatrixPersist?.(externalMatrix, signature, nextMonths, nextMode, cacheScopeKey);
     setError("");
     setLoading(false);
     const allCells = (externalMatrix.rows ?? []).flatMap((r) => r.cells);
@@ -497,7 +524,7 @@ export function HorizonMatrixView({
             </button>
           </div>
 
-          <label className="hm-ctrl-field">
+          {!isScriptMode && <label className="hm-ctrl-field">
             <span>单边成本</span>
             <select
               aria-label="选择单边交易成本"
@@ -509,7 +536,7 @@ export function HorizonMatrixView({
               <option value="10">10 bp（标准对照）</option>
               <option value="25">25 bp（高成本压力）</option>
             </select>
-          </label>
+          </label>}
 
           <button
             type="button"
@@ -643,12 +670,6 @@ export function HorizonMatrixView({
               )}
             </div>
           )}
-          {!matrix.portfolio_summary && matrix.cached && (
-            <div className="hm-cache-bar">
-              <span className="bt-meta-pill tone-cache">已命中多起点缓存 · 免重复计算</span>
-            </div>
-          )}
-
           {/* 矩阵滚动容器（窄屏固定股票列，矩阵内部横向滚动） */}
           <div
             className="hm-scroll"

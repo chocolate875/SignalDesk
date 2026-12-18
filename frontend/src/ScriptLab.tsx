@@ -20,6 +20,7 @@ import {
 import { BacktestChart } from "./BacktestChart";
 import { BufferedNumberInput, NumericFieldRegistry } from "./BufferedNumberInput";
 import ExperimentLedgerView from "./ExperimentLedgerView";
+import { ExecutionFills } from "./ExecutionFills";
 import { HorizonMatrixView } from "./HorizonMatrixView";
 import PythonScriptPanel, { type ScriptLoadedEvent } from "./PythonScriptPanel";
 import WeightStackChart from "./WeightStackChart";
@@ -27,7 +28,6 @@ import type {
   BacktestCompareResult,
   BacktestOverlayOptions,
   BacktestResult,
-  BacktestWorkbenchState,
   BenchmarkId,
   CausalityCheckResult,
   ConfigFieldSource,
@@ -76,7 +76,7 @@ type Props = {
   onOpenAgentSettings?: () => void;
 };
 
-const EMPTY_SYMBOLS: string[] = [];
+
 
 const SYSTEM_DEFAULT_CONFIG = {
   initial_capital: 5000,
@@ -181,6 +181,7 @@ function parseScriptMetaFromCode(code: string): {
 
   const topMap: Record<string, string> = {
     INITIAL_CAPITAL: "initial_capital",
+    CAPITAL_CURRENCY: "capital_currency",
     FEE_MODEL: "fee_model",
     COST_BPS: "cost_bps",
     SHARE_ROUNDING: "share_rounding",
@@ -241,6 +242,8 @@ function parseScriptMetaFromCode(code: string): {
   }
 
   const config: ScriptDeclaredConfig = {};
+  const currency = rawCfg.capital_currency;
+  if (currency === "USD" || currency === "HKD" || currency === "CNY") config.capital_currency = currency;
   if (typeof rawCfg.initial_capital === "number") config.initial_capital = rawCfg.initial_capital;
   if (
     typeof rawCfg.fee_model === "string" &&
@@ -367,6 +370,16 @@ export function ScriptLab({
   const [declaredConfigErrors, setDeclaredConfigErrors] = useState<ScriptConfigError[]>([]);
 
   const [resultsByScript, setResultsByScript] = useState<Record<string, BacktestResult>>({});
+  useEffect(() => {
+    const invalidate = () => {
+      setResultsByScript((prev) => Object.fromEntries(Object.entries(prev).map(([k, v]) => [k, { ...v, cached_hit: false }])));
+      setHorizonsByScript((prev) => Object.fromEntries(Object.entries(prev).map(([k, v]) => [
+        k, { ...v, matrix: { ...v.matrix, cached: false } },
+      ])));
+    };
+    window.addEventListener("signaldesk-cache-cleared", invalidate);
+    return () => window.removeEventListener("signaldesk-cache-cleared", invalidate);
+  }, []);
   const [causalityByScript, setCausalityByScript] = useState<Record<string, CausalityCheckResult>>({});
   const [cacheAutoLoadByScript, setCacheAutoLoadByScript] = useState<
     Record<
@@ -396,13 +409,17 @@ export function ScriptLab({
   const [draftNumeric, setDraftNumeric] = useState<
     Partial<Record<"initial_capital" | "cost_bps" | "slippage_bps", number>>
   >({});
+  const stageRef = useRef<HTMLElement>(null);
   const numRegistryRef = useRef<NumericFieldRegistry>(new NumericFieldRegistry());
 
   const parsedScriptMeta = useMemo(() => parseScriptMetaFromCode(pyCode), [pyCode]);
   const scriptUniverse = parsedScriptMeta.universe;
   // 合并前端即时解析与后端 AST 解析（后端 AST 可无损保留复杂 nested custom_fee）
   const scriptConfig = useMemo<ScriptDeclaredConfig>(
-    () => ({ ...backendDeclaredCfg, ...parsedScriptMeta.config }),
+    () => ({
+      ...backendDeclaredCfg, ...parsedScriptMeta.config,
+      custom_fee: backendDeclaredCfg.custom_fee ?? parsedScriptMeta.config.custom_fee,
+    }),
     [backendDeclaredCfg, parsedScriptMeta.config],
   );
 
@@ -459,6 +476,7 @@ export function ScriptLab({
   const resetAllToScript = useCallback(() => {
     setFieldModes({ ...INITIAL_FIELD_MODES });
     setDraftNumeric({});
+    setExtraOverrides({});
     notify?.("已全部恢复为「根据脚本」（未声明项自动采用系统默认）");
   }, [notify]);
 
@@ -480,53 +498,26 @@ export function ScriptLab({
     [],
   );
 
-  const serializeParamsSig = useCallback(
-    (numericOverrides?: Partial<Record<"initial_capital" | "cost_bps" | "slippage_bps", number>>) => {
-      const cap =
-        fieldModes.initial_capital === "override"
-          ? (numericOverrides?.initial_capital ?? effCapital.value)
-          : effCapital.value;
-      const fm = effFeeModel.value;
-      const cbps =
-        fm === "fixed_bps"
-          ? fieldModes.cost_bps === "override"
-            ? (numericOverrides?.cost_bps ?? effCostBps.value)
-            : effCostBps.value
-          : null;
-      const sm = effSlippageMode.value;
-      const sbps =
-        sm === "fixed_bps"
-          ? fieldModes.slippage_bps === "override"
-            ? (numericOverrides?.slippage_bps ?? effSlippageBps.value)
-            : effSlippageBps.value
-          : null;
-      return JSON.stringify({
-        initial_capital: Number(cap),
-        fee_model: fm,
-        cost_bps: cbps != null ? Number(cbps) : null,
-        share_rounding: effRounding.value,
-        slippage_mode: sm,
-        slippage_bps: sbps != null ? Number(sbps) : null,
-        benchmark: effBenchmark.value,
-        use_dtb3_rf: Boolean(effDtb3.value),
-        cash_interest: Boolean(effCashInterest.value),
-      });
-    },
-    [
-      effBenchmark.value,
-      effCapital.value,
-      effCashInterest.value,
-      effCostBps.value,
-      effDtb3.value,
-      effFeeModel.value,
-      effRounding.value,
-      effSlippageBps.value,
-      effSlippageMode.value,
-      fieldModes.cost_bps,
-      fieldModes.initial_capital,
-      fieldModes.slippage_bps,
-    ],
-  );
+  const [extraOverrides, setExtraOverrides] = useState<Record<string, unknown>>({});
+  const [matrixWarmup, setMatrixWarmup] = useState(252);
+  const [agentSymbols, setAgentSymbols] = useState<string[]>([]);
+  const scriptOverrides = useCallback((values: Record<string, number | undefined> = {}) => {
+    const out: Record<string, unknown> = { ...extraOverrides };
+    for (const field of Object.keys(fieldModes) as PanelFieldKey[]) {
+      if (fieldModes[field] === "override") out[field] = values[field] ?? manualValues[field];
+    }
+    return out;
+  }, [fieldModes, manualValues, extraOverrides]);
+  const serializeParamsSig = useCallback((values: Record<string, number | undefined>) =>
+    JSON.stringify(scriptOverrides(values)), [scriptOverrides]);
+  const commitScript = useCallback(() => {
+    const committed = numRegistryRef.current.commitAll();
+    if (!committed.ok) {
+      setError(committed.firstError || "请先修正无效的数值输入");
+      return null;
+    }
+    return scriptOverrides(committed.values);
+  }, [scriptOverrides]);
 
   // 右侧分析画布状态
   const [stageTab, setStageTab] = useState<ScriptStageTab>("curve");
@@ -597,17 +588,7 @@ export function ScriptLab({
         check_causality: true,
         save_experiment: false,
       };
-      if (!useScriptDefaults) {
-        if (fieldModes.initial_capital === "override") reqBody.initial_capital = manualValues.initial_capital;
-        if (fieldModes.fee_model === "override") reqBody.fee_model = manualValues.fee_model;
-        if (fieldModes.cost_bps === "override") reqBody.cost_bps = manualValues.cost_bps;
-        if (fieldModes.share_rounding === "override") reqBody.share_rounding = manualValues.share_rounding;
-        if (fieldModes.slippage_mode === "override") reqBody.slippage_mode = manualValues.slippage_mode;
-        if (fieldModes.slippage_bps === "override") reqBody.slippage_bps = manualValues.slippage_bps;
-        if (fieldModes.benchmark === "override") reqBody.benchmark = manualValues.benchmark;
-        if (fieldModes.use_dtb3_rf === "override") reqBody.use_dtb3_rf = manualValues.use_dtb3_rf;
-        if (fieldModes.cash_interest === "override") reqBody.cash_interest = manualValues.cash_interest;
-      }
+      if (!useScriptDefaults) Object.assign(reqBody, scriptOverrides(), { symbols: agentSymbols });
       try {
         const res = await api<{
           found: boolean;
@@ -659,7 +640,7 @@ export function ScriptLab({
         // 自动缓存探测失败静默降级至未运行占位，不干扰编辑
       }
     },
-    [api, fieldModes, manualValues],
+    [api, scriptOverrides, agentSymbols],
   );
 
   const handleScriptLoaded = useCallback(
@@ -670,6 +651,10 @@ export function ScriptLab({
       const resetOverrides =
         evt.source === "select" || evt.source === "template" || evt.source === "init";
       if (resetOverrides) {
+        setAgentSymbols([]);
+        setMatrixWarmup(252);
+        setExtraOverrides({});
+        setExternalHorizonSync({ revision: 0, matrix: null });
         setFieldModes({ ...INITIAL_FIELD_MODES });
         setDraftNumeric({});
       }
@@ -723,6 +708,7 @@ export function ScriptLab({
       scopeKey: string,
     ) => {
       const k = scopeKey || "__inline__";
+      setExternalHorizonSync(prev => prev.matrix === mat ? { revision: 0, matrix: null } : prev);
       setHorizonsByScript((prev) => ({
         ...prev,
         [k]: { matrix: mat, sig, horizonMonths: hm, windowMode: wm },
@@ -796,33 +782,7 @@ export function ScriptLab({
         check_causality: true,
         save_experiment: true,
       };
-      if (fieldModes.initial_capital === "override") {
-        payload.initial_capital = commitRes.values.initial_capital ?? manualValues.initial_capital;
-      }
-      if (fieldModes.fee_model === "override") {
-        payload.fee_model = manualValues.fee_model;
-      }
-      if (fieldModes.cost_bps === "override") {
-        payload.cost_bps = commitRes.values.cost_bps ?? manualValues.cost_bps;
-      }
-      if (fieldModes.share_rounding === "override") {
-        payload.share_rounding = manualValues.share_rounding;
-      }
-      if (fieldModes.slippage_mode === "override") {
-        payload.slippage_mode = manualValues.slippage_mode;
-      }
-      if (fieldModes.slippage_bps === "override") {
-        payload.slippage_bps = commitRes.values.slippage_bps ?? manualValues.slippage_bps;
-      }
-      if (fieldModes.benchmark === "override") {
-        payload.benchmark = manualValues.benchmark;
-      }
-      if (fieldModes.use_dtb3_rf === "override") {
-        payload.use_dtb3_rf = manualValues.use_dtb3_rf;
-      }
-      if (fieldModes.cash_interest === "override") {
-        payload.cash_interest = manualValues.cash_interest;
-      }
+      Object.assign(payload, scriptOverrides(commitRes.values), { symbols: agentSymbols });
 
       const runSnap = {
         code: effCode,
@@ -912,8 +872,8 @@ export function ScriptLab({
       api,
       computeJobs,
       endDate,
-      fieldModes,
-      manualValues,
+      scriptOverrides,
+      agentSymbols,
       pushNotice,
       pyCode,
       pyFilename,
@@ -924,6 +884,7 @@ export function ScriptLab({
   );
 
   const handleCheckCausality = useCallback(async () => {
+    if (!commitScript()) return;
     if (!pyCode.trim()) {
       setError("请先编写或载入 Python 策略代码");
       return;
@@ -933,7 +894,7 @@ export function ScriptLab({
     const payload = {
       script_file: pyFilename.trim() || null,
       script_code: pyCode,
-      symbols: [],
+      symbols: agentSymbols,
       start_date: startDate || null,
       end_date: endDate || null,
     };
@@ -967,13 +928,13 @@ export function ScriptLab({
         timeoutMs: 45000,
       });
       setCausalityByScript((prev) => ({ ...prev, [key]: res }));
-      pushNotice(res.passed ? "未来函数体检通过" : `检测到未来函数风险：${res.reason}`);
+      pushNotice(!res.checked ? res.reason || "无法验证" : res.passed ? "因果抽查通过" : `检测到未来函数风险：${res.reason}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "未来函数体检失败");
     } finally {
       setCheckingCausality(false);
     }
-  }, [api, computeJobs, endDate, pushNotice, pyCode, pyFilename, startDate]);
+  }, [agentSymbols, api, commitScript, computeJobs, endDate, pushNotice, pyCode, pyFilename, startDate]);
 
   useEffect(() => {
     if (!active) return;
@@ -988,63 +949,90 @@ export function ScriptLab({
   }, [active, dateInvalid, handleRunScript, pyCode, running]);
 
   useEffect(() => {
-    const rev = workbenchMeta?.revision ?? 0;
-    if (!rev || rev <= lastSyncedRevRef.current) return;
-    if (workbenchMeta?.target_view !== "scripts") return;
-    let cancelled = false;
-    (async () => {
-      try {
-        const state = await api<BacktestWorkbenchState>("/backtest/workbench");
-        if (cancelled) return;
-        lastSyncedRevRef.current = state.revision;
-        const cfg = state.config;
-        const nextFile = cfg.script_file || pyFilename;
-        if (cfg.script_file) setPyFilename(cfg.script_file);
-        if (cfg.script_code) setPyCode(cfg.script_code);
-        setStartDate(cfg.start_date ?? "");
-        setEndDate(cfg.end_date ?? "");
-        setDatePreset(cfg.start_date || cfg.end_date ? "custom" : "all");
-
-        const key = (nextFile || "__inline__").trim() || "__inline__";
-        if (state.last_script_backtest) {
-          setResultsByScript((prev) => ({ ...prev, [key]: state.last_script_backtest! }));
-          setLastRunSnapshotByScript((prev) => ({
-            ...prev,
-            [key]: {
-              code: cfg.script_code || pyCode,
-              startDate: cfg.start_date ?? "",
-              endDate: cfg.end_date ?? "",
-              paramsSig: currentParamsSig,
-            },
-          }));
-          setExpRefreshToken((v) => v + 1);
-        }
-        if (state.last_causality) {
-          setCausalityByScript((prev) => ({ ...prev, [key]: state.last_causality! }));
-        }
-        if (state.last_script_horizons) {
-          setExternalHorizonSync({
-            revision: state.revision,
-            matrix: state.last_script_horizons,
-            horizonMonths: cfg.horizon_months,
-            windowMode: cfg.horizon_window_mode,
-          });
-        }
-        if (state.last_script_compare) {
-          setCompareResult(state.last_script_compare);
-        }
-        const tab = cfg.active_tab;
-        if (tab === "curve" || tab === "horizons" || tab === "experiments" || tab === "compare" || tab === "report") {
-          setStageTab(tab);
-        }
-      } catch {
-        // 静默忽略网络瞬断
+    const state = workbenchMeta?.snapshot;
+    const syncId = workbenchMeta?.syncId ?? 0;
+    if (!state || syncId <= lastSyncedRevRef.current) return;
+    lastSyncedRevRef.current = syncId;
+    const cfg = state.config;
+    if (state.navigate_requested && stageRef.current) stageRef.current.scrollTop = 0;
+    const changed = state.actions.at(-1)?.updated;
+    const code = cfg.resolved_code ?? cfg.script_code;
+    const nextFile = cfg.script_file ?? "";
+    if (code && !["list_scripts", "compare_experiments"].includes(state.last_action)) {
+      setPyFilename(nextFile);
+      setPyCode(code);
+      setBackendDeclaredCfg(cfg.declared_config ?? {});
+      setDeclaredConfigErrors([]);
+      setDraftNumeric({});
+      setAgentSymbols(cfg.script_symbols ?? []);
+      setMatrixWarmup(cfg.min_warmup_bars ?? 252);
+      const modes = { ...INITIAL_FIELD_MODES };
+      const values = { ...SYSTEM_DEFAULT_CONFIG };
+      const fields = new Set(cfg.overrides ?? []);
+      const extras: Record<string, unknown> = {};
+      for (const k of fields) {
+        if (!(k in modes)) extras[k] = cfg[k as keyof typeof cfg];
       }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [api, pyFilename, workbenchMeta?.revision, workbenchMeta?.target_view]);
+      const submitted = { ...extras };
+      for (const key of Object.keys(modes) as PanelFieldKey[]) {
+        if (!fields.has(key)) continue;
+        modes[key] = "override";
+        Object.assign(values, { [key]: cfg[key] });
+        submitted[key] = cfg[key];
+      }
+      setManualValues(values);
+      setFieldModes(modes);
+      setExtraOverrides(extras);
+      setStartDate(cfg.start_date ?? "");
+      setEndDate(cfg.end_date ?? "");
+      setDatePreset(cfg.start_date || cfg.end_date ? "custom" : "all");
+
+      const key = nextFile.trim() || "__inline__";
+      const codeChanged = lastRunSnapshotByScript[key]?.code !== code;
+      if (codeChanged || (state.result_revisions && !state.result_revisions.backtest)) {
+        setResultsByScript(prev => { const next = { ...prev }; delete next[key]; return next; });
+        setCausalityByScript(prev => { const next = { ...prev }; delete next[key]; return next; });
+      }
+      if (state.result_revisions && !state.result_revisions.horizons) {
+        setHorizonsByScript(prev => { const next = { ...prev }; delete next[key]; return next; });
+      }
+      autoLookupSeqRef.current[key] = (autoLookupSeqRef.current[key] ?? 0) + 1;
+      if (state.last_script_backtest && (!changed || changed.includes("backtest"))) {
+        setResultsByScript((prev) => ({ ...prev, [key]: state.last_script_backtest! }));
+        setLastRunSnapshotByScript((prev) => ({
+          ...prev,
+          [key]: {
+            code,
+            startDate: cfg.start_date ?? "",
+            endDate: cfg.end_date ?? "",
+            paramsSig: JSON.stringify(submitted),
+          },
+        }));
+        setExpRefreshToken((v) => v + 1);
+      }
+      if (state.last_causality && (!changed || changed.includes("causality"))) {
+        setCausalityByScript((prev) => ({ ...prev, [key]: state.last_causality! }));
+      }
+      if (state.last_script_horizons && (!changed || changed.includes("horizons"))) {
+        setExternalHorizonSync({
+          revision: syncId,
+          matrix: state.last_script_horizons,
+          horizonMonths: cfg.horizon_months,
+          windowMode: cfg.horizon_window_mode,
+        });
+      } else {
+        setExternalHorizonSync({ revision: 0, matrix: null });
+      }
+    }
+    if (state.last_script_compare && (!changed || changed.includes("compare"))) {
+      setCompareResult(state.last_script_compare);
+    }
+    const tab = cfg.active_tab;
+    if ((state.navigate_requested || !state.revision) && tab !== "replay" && tab !== "factors") {
+      setStageTab(tab);
+    }
+    setError("");
+  }, [workbenchMeta]);
 
   const applyDatePreset = (preset: Exclude<DatePreset, "custom">) => {
     const { start, end } = computePresetDates(preset);
@@ -1271,8 +1259,10 @@ export function ScriptLab({
               onChangeFilename={handleSelectFilename}
               onChangeCode={(nextCode) => {
                 setPyCode(nextCode);
+                setBackendDeclaredCfg({});
                 if (declaredConfigErrors.length) setDeclaredConfigErrors([]);
               }}
+              beforeSave={() => !!commitScript()}
               onScriptLoaded={handleScriptLoaded}
               onChangeHypothesis={setPyHypothesis}
               onRunScript={() => void handleRunScript()}
@@ -1340,7 +1330,7 @@ export function ScriptLab({
               {/* 初始资金（数值 + 根据脚本/手动切换） */}
               <div className="sl-field-card">
                 <div className="sl-field-head">
-                  <span>初始资金 (USD)</span>
+                  <span>初始资金 ({scriptConfig.capital_currency ?? "USD"})</span>
                   <div className="sl-src-toggle" role="group" aria-label="初始资金来源">
                     <button
                       type="button"
@@ -1379,7 +1369,7 @@ export function ScriptLab({
                   />
                 ) : (
                   <div className="sl-effective-readout tabular">
-                    <b>${effCapital.value.toLocaleString()}</b>
+                    <b>{effCapital.value.toLocaleString()}</b>
                     <em className={`sl-src-pill src-${effCapital.source}`}>
                       {effCapital.source === "script" ? "根据脚本" : "脚本未指定 · 默认 $5,000"}
                     </em>
@@ -1705,7 +1695,7 @@ export function ScriptLab({
         </aside>
 
         {/* 右侧：脚本专属 5 大分析视图 */}
-        <section className="bt-main-stage" aria-label="脚本回测成绩单与分析画布">
+        <section ref={stageRef} className="bt-main-stage" aria-label="脚本回测成绩单与分析画布">
           <div className="bt-stage-tabs" role="tablist" aria-label="脚本回测分析视角">
             <button
               type="button"
@@ -1818,11 +1808,16 @@ export function ScriptLab({
                       </span>
                       {result.effective_config && result.config_sources && (
                         <span className="bt-meta-pill tabular">
-                          ${Number(result.effective_config.initial_capital ?? 5000).toLocaleString()} (
+                          {result.effective_config.capital_currency ?? "旧口径"} {Number(result.effective_config.initial_capital ?? 5000).toLocaleString()} (
                           {sourceBadgeLabel(result.config_sources.initial_capital || "default")}) ·{" "}
                           {FEE_LABELS[String(result.effective_config.fee_model || "longbridge")] ||
                             result.effective_config.fee_model}{" "}
                           ({sourceBadgeLabel(result.config_sources.fee_model || "default")})
+                        </span>
+                      )}
+                      {result.effective_config?.fee_model === "fixed_bps" && result.effective_config.cost_bps != null && (
+                        <span className="bt-meta-pill tabular">
+                          {result.effective_config.cost_bps} bps（{sourceBadgeLabel(result.config_sources?.cost_bps ?? "default")}）
                         </span>
                       )}
                       {result.causality_check?.checked && (
@@ -1832,7 +1827,7 @@ export function ScriptLab({
                         >
                           {result.causality_check.passed ? (
                             <>
-                              <ShieldCheck size={12} aria-hidden="true" /> 零未来函数通过
+                              <ShieldCheck size={12} aria-hidden="true" /> 因果抽查通过
                             </>
                           ) : (
                             <>
@@ -1988,6 +1983,7 @@ export function ScriptLab({
                     reverse={reverse}
                     isMobile={isMobile}
                   />
+                  <ExecutionFills result={result} />
 
                   {tranchesList.length > 0 && (
                     <details className="bt-chart-card sl-tranche-card">
@@ -2038,7 +2034,14 @@ export function ScriptLab({
           {stageTab === "horizons" && (
             <HorizonMatrixView
               api={api}
-              symbols={EMPTY_SYMBOLS}
+              symbols={agentSymbols}
+              executionSignature={currentParamsSig}
+              minWarmupBars={matrixWarmup}
+              prepareExecution={() => {
+                const values = commitScript();
+                if (values) delete values.benchmark;
+                return values;
+              }}
               strategyId="buy_and_hold"
               strategyName={pyFilename || "Python 脚本策略"}
               strategyParams={{}}

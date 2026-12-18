@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -34,8 +35,10 @@ from .backtest import (
     _trade_summary,
     prepare_symbol_data,
 )
+from .computation import checkpoint
 from .execution import (
     ExecutionConfig,
+    execution_issue,
     simulate_target_weights,
     validate_custom_fee,
 )
@@ -401,6 +404,7 @@ _ALLOWED_SLIPPAGES = {"none", "fixed_bps", "amihud"}
 _ALLOWED_BENCHMARKS = {"SPY.US", "QQQ.US", "60_40"}
 _ALLOWED_SESSIONS = {"regular_daily", "extended_24h"}
 _TOP_LEVEL_CONFIG_MAP = {
+    "CAPITAL_CURRENCY": "capital_currency",
     "INITIAL_CAPITAL": "initial_capital",
     "FEE_MODEL": "fee_model",
     "COST_BPS": "cost_bps",
@@ -420,6 +424,7 @@ _TOP_LEVEL_CONFIG_MAP = {
 }
 
 _TRACKED_CONFIG_FIELDS: tuple[str, ...] = (
+    "capital_currency",
     "initial_capital",
     "fee_model",
     "cost_bps",
@@ -450,7 +455,12 @@ def _validate_script_config(raw: dict[str, Any]) -> tuple[dict[str, Any], list[d
         if key not in known_keys:
             errors.append({"field": key, "message": f"脚本 CONFIG 包含引擎不支持的字段：{key}"})
             continue
-        if key == "initial_capital":
+        if key == "capital_currency":
+            if raw_val in ("USD", "HKD", "CNY"):
+                out[key] = raw_val
+            else:
+                errors.append({"field": key, "message": "本金币种仅支持 USD/HKD/CNY"})
+        elif key == "initial_capital":
             if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)) or not math.isfinite(float(raw_val)):
                 errors.append({"field": "initial_capital", "message": "initial_capital 必须为有效数值（100 ~ 100,000,000）"})
             elif float(raw_val) < 100.0 or float(raw_val) > 100_000_000.0:
@@ -973,6 +983,7 @@ def _invoke_worker_subprocess(
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
         try:
+            checkpoint()
             proc = subprocess.Popen(cmd, **popen_kwargs)
         except OSError as exc:
             return {"ok": False, "error": f"启动沙箱子进程失败：{exc}"}
@@ -980,7 +991,15 @@ def _invoke_worker_subprocess(
         with _ACTIVE_WORKERS_LOCK:
             _ACTIVE_WORKERS.add(proc)
         try:
-            stdout_txt, stderr_txt = proc.communicate(timeout=timeout_seconds)
+            deadline = time.monotonic() + timeout_seconds
+            while True:
+                checkpoint()
+                try:
+                    stdout_txt, stderr_txt = proc.communicate(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
         except subprocess.TimeoutExpired:
             try:
                 proc.kill()
@@ -992,6 +1011,9 @@ def _invoke_worker_subprocess(
                 pass
             return {"ok": False, "error": f"策略脚本执行超时（>{timeout_seconds:.0f}s），已被安全沙箱终止"}
         finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
             with _ACTIVE_WORKERS_LOCK:
                 _ACTIVE_WORKERS.discard(proc)
 
@@ -1076,9 +1098,9 @@ def run_causality_check(
     prepared_map: dict[str, PreparedSymbolData],
     macro_by_date: dict[str, dict[str, Any]],
     *,
-    full_weights: list[dict[str, float] | None] | None = None,
-    full_actions: list[dict[str, Any] | None] | None = None,
-    full_indicator_digest: dict[str, dict[str, list[float | None]]] | None = None,
+    baseline: dict | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
     exec_cfg: ExecutionConfig | None = None,
     amihud_by_sym: dict[str, list[float | None]] | None = None,
     adv20_by_sym: dict[str, list[float | None]] | None = None,
@@ -1087,175 +1109,99 @@ def run_causality_check(
     warmup_bars: int = 0,
     timeout_seconds: float = 15.0,
 ) -> dict[str, Any]:
-    """自动尾部截断零未来函数体检：截断 K 日之后全部未来 K 线重跑，断言 [0..K] 指令、成交与指标完全一致。"""
+    """在真实评价窗口内多点截断，另做一次保持长度不变的未来量价扰动。"""
+    dates = [d for d in dates if not end_date or d <= end_date]
+    start = next((i for i, d in enumerate(dates) if not start_date or d >= start_date), len(dates))
     n = len(dates)
-    if n < 30:
-        return {"checked": False, "passed": False, "reason": "样本少于 30 个交易日，无法执行因果体检"}
+    first = max(start, warmup_bars)
+    insufficient = {"checked": False, "passed": False, "reason": "扣除预热后不足 30 个交易日，无法验证"}
+    if n - first < 30:
+        return insufficient
 
-    min_cut = max(20, int(warmup_bars) + 25)
-    if min_cut >= n - 5:
+    # 每个标的交易日可能不同，按各自日期截断。独立切片防止扰动污染基准。
+    source = _serialize_prepared_for_worker(prepared_map, symbols, cutoff_date=dates[-1])
+
+    def case(last: int, perturb: int | None = None) -> dict:
+        frames = {}
+        for symbol, columns in source.items():
+            stop = sum(day <= dates[last] for day in columns["date"])
+            frames[symbol] = {name: values[:stop] for name, values in columns.items()}
+        if perturb is not None:
+            for rec in frames.values():
+                for idx, day in enumerate(rec["date"]):
+                    if day > dates[perturb]:
+                        for col in ("open", "high", "low", "close", "volume"):
+                            if col in rec and rec[col][idx] is not None:
+                                rec[col][idx] *= 1.27 if col != "volume" else 0.63
         return {
-            "checked": False,
-            "passed": False,
-            "reason": f"样本扣除预热期（{warmup_bars} 根）后不足，无法完成零未来函数截断校验",
-        }
-    cut_idx = max(min_cut, min(n - 10, int(n * 0.65)))
-    cut_date = dates[cut_idx]
-    cfg_dict = _exec_cfg_to_dict(exec_cfg or ExecutionConfig())
-
-    if (full_actions is None and full_weights is None) or full_indicator_digest is None:
-        full_payload = {
-            "code": code,
-            "dates": dates,
-            "symbols": symbols,
-            "frames": _serialize_prepared_for_worker(prepared_map, symbols),
-            "macro_by_date": macro_by_date,
-            "eval_start_idx": 0,
-            "eval_end_idx": n - 1,
-            "exec_cfg": cfg_dict,
-            "amihud_by_sym": amihud_by_sym,
-            "adv20_by_sym": adv20_by_sym,
-            "rf_daily_list": rf_daily_list,
-            "lot_sizes": lot_sizes,
-            "return_indicator_digest": True,
-        }
-        full_res = _invoke_worker_subprocess(full_payload, timeout_seconds=timeout_seconds)
-        if not full_res.get("ok"):
-            return {"checked": True, "passed": False, "cut_date": cut_date, "reason": full_res.get("error", "全量执行失败")}
-        full_actions = full_res.get("actions_by_day")
-        full_weights = full_res.get("weights_by_day")
-        full_indicator_digest = full_res.get("indicator_digest") or {}
-        if warmup_bars == 0 and int(full_res.get("warmup_bars") or 0) > 0:
-            warmup_bars = int(full_res["warmup_bars"])
-            cut_idx = max(max(20, warmup_bars + 25), cut_idx)
-            if cut_idx >= n - 5:
-                return {"checked": False, "passed": False, "reason": "有效样本扣除预热期后不足，无法完成因果体检"}
-            cut_date = dates[cut_idx]
-
-    cut_dates = dates[: cut_idx + 1]
-    cut_macro = {d: v for d, v in macro_by_date.items() if d <= cut_date}
-    cut_ami = {s: vals[: cut_idx + 1] for s, vals in (amihud_by_sym or {}).items()} if amihud_by_sym else None
-    cut_adv = {s: vals[: cut_idx + 1] for s, vals in (adv20_by_sym or {}).items()} if adv20_by_sym else None
-    cut_rf = rf_daily_list[: cut_idx + 1] if rf_daily_list else None
-    cut_payload = {
-        "code": code,
-        "dates": cut_dates,
-        "symbols": symbols,
-        "frames": _serialize_prepared_for_worker(prepared_map, symbols, cutoff_date=cut_date),
-        "macro_by_date": cut_macro,
-        "eval_start_idx": 0,
-        "eval_end_idx": len(cut_dates) - 1,
-        "exec_cfg": cfg_dict,
-        "amihud_by_sym": cut_ami,
-        "adv20_by_sym": cut_adv,
-        "rf_daily_list": cut_rf,
-        "lot_sizes": lot_sizes,
-        "return_indicator_digest": True,
-    }
-    cut_res = _invoke_worker_subprocess(cut_payload, timeout_seconds=timeout_seconds)
-    if not cut_res.get("ok"):
-        return {"checked": True, "passed": False, "cut_date": cut_date, "reason": f"截断重跑失败：{cut_res.get('error', '')}"}
-
-    cut_actions: list[dict[str, Any] | None] = cut_res.get("actions_by_day") or []
-    cut_ind: dict[str, dict[str, list[float | None]]] = cut_res.get("indicator_digest") or {}
-    first_diff: dict[str, Any] | None = None
-    max_diff = 0.0
-    any_nonzero_action = False
-    any_ind_checked = False
-
-    # 1) 校验 compute_indicators 输出在截断前逐日一致
-    for s in symbols:
-        f_cols = (full_indicator_digest or {}).get(s) or {}
-        c_cols = cut_ind.get(s) or {}
-        for cname, c_vals in c_cols.items():
-            f_vals = f_cols.get(cname) or []
-            lim = min(len(f_vals), len(c_vals))
-            for k in range(lim):
-                fa, fb = f_vals[k], c_vals[k]
-                if fa is None and fb is None:
-                    continue
-                any_ind_checked = True
-                if (fa is None) != (fb is None):
-                    max_diff = max(max_diff, 1.0)
-                    if first_diff is None:
-                        first_diff = {
-                            "date": prepared_map[s].dates[k] if k < len(prepared_map[s].dates) else cut_date,
-                            "symbol": f"{s}({cname})",
-                            "full_weight": fa if fa is not None else -1.0,
-                            "cut_weight": fb if fb is not None else -1.0,
-                            "diff": 1.0,
-                        }
-                    break
-                diff = abs(float(fa) - float(fb))
-                if diff > max_diff:
-                    max_diff = diff
-                if diff > 1e-9 and first_diff is None:
-                    first_diff = {
-                        "date": prepared_map[s].dates[k] if k < len(prepared_map[s].dates) else cut_date,
-                        "symbol": f"{s}({cname})",
-                        "full_weight": round(float(fa), 6),
-                        "cut_weight": round(float(fb), 6),
-                        "diff": round(diff, 6),
-                    }
-                    break
-
-    # 2) 校验每日输出指令（兼容 weights 与 orders 两种模式）
-    eff_full_actions: list[dict[str, Any] | None]
-    if full_actions is not None:
-        eff_full_actions = full_actions
-    else:
-        eff_full_actions = [
-            ({"kind": "weights", "weights": w} if w is not None else None)
-            for w in (full_weights or [])
-        ]
-
-    for t in range(len(cut_dates)):
-        af = eff_full_actions[t] if t < len(eff_full_actions) else None
-        ac = cut_actions[t] if t < len(cut_actions) else None
-        if af is not None:
-            if af.get("kind") == "orders" and af.get("orders"):
-                any_nonzero_action = True
-            elif af.get("kind") == "weights" and any(float(v) > 1e-9 for v in (af.get("weights") or {}).values()):
-                any_nonzero_action = True
-        if ac is not None:
-            if ac.get("kind") == "orders" and ac.get("orders"):
-                any_nonzero_action = True
-            elif ac.get("kind") == "weights" and any(float(v) > 1e-9 for v in (ac.get("weights") or {}).values()):
-                any_nonzero_action = True
-        same, d_val = _actions_equal(af, ac)
-        if d_val > max_diff:
-            max_diff = d_val
-        if not same and first_diff is None:
-            first_diff = {
-                "date": cut_dates[t],
-                "symbol": symbols[0],
-                "full_weight": round(sum((af or {}).get("weights", {}).values()), 6) if (af and af.get("kind") == "weights") else (len((af or {}).get("orders", [])) if af else 0.0),
-                "cut_weight": round(sum((ac or {}).get("weights", {}).values()), 6) if (ac and ac.get("kind") == "weights") else (len((ac or {}).get("orders", [])) if ac else 0.0),
-                "diff": round(d_val, 6),
-            }
-
-    if first_diff is None and (not any_nonzero_action) and (not any_ind_checked):
-        return {
-            "checked": False,
-            "passed": False,
-            "cut_date": cut_date,
-            "checked_days": len(cut_dates),
-            "reason": f"截断日 {cut_date} 前策略全程空仓且无自定义指标输出，无法确认是否存在未来函数",
+            "code": code, "dates": dates[:last + 1], "symbols": symbols, "frames": frames,
+            "macro_by_date": {d: v for d, v in macro_by_date.items() if d <= dates[last]},
+            "eval_start_idx": start, "eval_end_idx": last,
+            "exec_cfg": _exec_cfg_to_dict(exec_cfg or ExecutionConfig()),
+            "amihud_by_sym": amihud_by_sym, "adv20_by_sym": adv20_by_sym,
+            "rf_daily_list": rf_daily_list, "lot_sizes": lot_sizes, "return_indicator_digest": True,
         }
 
-    passed = first_diff is None
+    cuts = sorted({first + int((n - first) * f) for f in (0.65, 0.95)} | {n - 2})
+    cases = [case(k) for k in cuts] + [case(n - 1, cuts[0])]
+    if baseline is None:
+        cases.insert(0, case(n - 1))
+    response = _invoke_worker_subprocess({"checks": cases}, timeout_seconds=timeout_seconds)
+    if not response.get("ok"):
+        return {"checked": False, "passed": False, "reason": f"体检重跑失败：{response.get('error', '')}"}
+    checks = response["checks"]
+    full = baseline or checks.pop(0)
+    first = max(first, full["warmup_bars"])
+    if n - first < 30:
+        return insufficient
+    diffs = []
+    compared = False
+    objects = ["指令", "成交", "现金", "持仓"]
+    for run, cut in zip(checks, cuts + [cuts[0]], strict=True):
+        def mismatch(day, sym, item, a, b, diff=1.0):
+            diffs.append({"date": day, "symbol": sym, "object": item, "cut_date": dates[cut],
+                          "full_weight": a, "cut_weight": b, "diff": diff})
+
+        for sym in symbols:
+            left = full["indicator_digest"].get(sym, {})
+            right = run["indicator_digest"].get(sym, {})
+            for col in left.keys() | right.keys():
+                if "自定义指标" not in objects:
+                    objects.append("自定义指标")
+                for i, day in enumerate(prepared_map[sym].dates):
+                    if day > dates[cut]:
+                        break
+                    if day < dates[start]:
+                        continue
+                    a = left[col][i] if col in left else None
+                    b = right[col][i] if col in right else None
+                    if a is not None:
+                        compared = True
+                    if a != b and (a is None or b is None or abs(a - b) > 1e-9):
+                        mismatch(day, sym, col, a, b)
+                        break
+        for i, day in enumerate(dates[start:cut + 1]):
+            a, b = full["actions_by_day"][i], run["actions_by_day"][i]
+            same, diff = _actions_equal(a, b)
+            if a and (a.get("orders") or any((a.get("weights") or {}).values())):
+                compared = True
+            if not same:
+                mismatch(day, symbols[0], "指令", None, None, diff)
+            for field in ("last_fills", "cash", "positions"):
+                if full["ledger_days"][i][field] != run["ledger_days"][i][field]:
+                    mismatch(day, symbols[0], field, None, None)
+    first_diff = min(diffs, key=lambda d: d["date"], default=None)
+    checked = compared or bool(diffs)
     return {
-        "checked": True,
-        "passed": passed,
-        "cut_date": cut_date,
-        "checked_days": len(cut_dates),
-        "max_diff": round(max_diff, 12),
-        "first_diff": first_diff,
-        "reason": (
-            f"零未来函数体检通过（截断 {cut_date} 前 {len(cut_dates)} 个交易日指令、成交与指标完全一致）"
-            if passed
-            else f"检测到未来函数泄露：首次偏移发生于 {first_diff['date']} {first_diff['symbol']}（全量 {first_diff['full_weight']} vs 截断 {first_diff['cut_weight']}）"
-        ),
+        "checked": checked, "passed": checked and not diffs, "first_diff": first_diff,
+        "max_diff": max((d["diff"] for d in diffs), default=0),
+        "cut_date": first_diff["cut_date"] if diffs else dates[cuts[-1]],
+        "cut_dates": [dates[i] for i in cuts], "perturbed_after": dates[cuts[0]],
+        "checked_days": n - start - 1, "start_date": dates[start], "end_date": dates[-1],
+        "objects": objects, "limitations": "仅抽查所列截点与一次量价扰动，未覆盖所有日期及执行路径",
+        "reason": (f"检测到未来函数泄露：{first_diff['date']} {first_diff['symbol']} {first_diff['object']} 出现偏差"
+                   if diffs else f"多点截断与尾部扰动抽查通过（{'、'.join(objects)}）"
+                   if compared else "全程空仓且无有效自定义指标，无法验证"),
     }
 
 
@@ -1269,6 +1215,7 @@ def run_python_strategy(
     fred_bundle: dict | None = None,
     names_by_symbol: dict[str, str] | None = None,
     lot_sizes: dict[str, int] | None = None,
+    causality_only: bool = False,
     timeout_seconds: float = 15.0,
     progress_cb: Callable[[int, str, str], None] | None = None,
 ) -> dict[str, Any]:
@@ -1309,17 +1256,6 @@ def run_python_strategy(
     except (ScriptSecurityError, FileNotFoundError) as exc:
         return {"available": False, "reason": str(exc)}
 
-    if request.session_mode == "extended_24h":
-        return {
-            "available": False,
-            "reason": (
-                "当前免费免代理公开数据源（东方财富/腾讯）仅提供常规盘前复权日线，缺少历史 23h/盘前/盘后/夜盘分时 K 线；"
-                "系统严禁用日线或实时快照伪造盘外成交，请保持 regular_daily 常规盘日线模式。"
-            ),
-            "effective_config": effective_config,
-            "config_sources": config_sources,
-        }
-
     bm_frames = benchmark_frames or {}
     names = names_by_symbol or {}
 
@@ -1328,6 +1264,8 @@ def run_python_strategy(
     if not symbols:
         return {"available": False, "reason": "请在请求中指定 symbols 或在脚本中声明 UNIVERSE = [...]"}
 
+    if issue := execution_issue(symbols, request.session_mode, request.capital_currency):
+        return {**issue, "effective_config": effective_config, "config_sources": config_sources}
     spy_frame = bm_frames.get("SPY.US") if bm_frames.get("SPY.US") is not None else frames_by_symbol.get("SPY.US")
     prepared_map: dict[str, PreparedSymbolData] = {}
     missing_symbols: list[str] = []
@@ -1414,12 +1352,21 @@ def run_python_strategy(
     amihud_lists = _array_map_to_lists(amihud_all_map)
     adv20_lists = _array_map_to_lists(adv20_all_map)
 
+    if causality_only:
+        _emit(72, "因果体检", "按脚本配置比较多个截点的指标、指令和账本")
+        return run_causality_check(
+            code, all_dates, active_syms, prepared_map, macro_by_date,
+            start_date=eval_dates[0], end_date=eval_dates[-1], exec_cfg=exec_cfg,
+            amihud_by_sym=amihud_lists, adv20_by_sym=adv20_lists, rf_daily_list=rf_all_list,
+            lot_sizes=lot_sizes, timeout_seconds=timeout_seconds,
+        )
+
     _emit(68, "沙箱执行", f"隔离进程逐日撮合并执行策略脚本（{len(active_syms)} 只标的 · {len(eval_dates)} 天）")
     worker_payload = {
         "code": code,
         "dates": all_dates,
         "symbols": active_syms,
-        "frames": _serialize_prepared_for_worker(prepared_map, active_syms),
+        "frames": _serialize_prepared_for_worker(prepared_map, active_syms, eval_dates[-1]),
         "macro_by_date": macro_by_date,
         "eval_start_idx": eval_start_idx,
         "eval_end_idx": eval_end_idx,
@@ -1446,15 +1393,13 @@ def run_python_strategy(
     causality_res: dict[str, Any] = {"checked": False, "passed": True, "reason": "未开启自动因果体检"}
     if request.check_causality:
         _emit(80, "因果体检", "执行未来函数截断与扰动一致性校验")
-        reuse_full = eval_start_idx == 0 and eval_end_idx == len(all_dates) - 1
         causality_res = run_causality_check(
             code,
             all_dates,
             active_syms,
             prepared_map,
             macro_by_date,
-            full_actions=w_res.get("actions_by_day") if reuse_full else None,
-            full_indicator_digest=(w_res.get("indicator_digest") or {}) if reuse_full else None,
+            baseline=w_res, start_date=eval_dates[0], end_date=eval_dates[-1],
             exec_cfg=exec_cfg,
             amihud_by_sym=amihud_lists,
             adv20_by_sym=adv20_lists,
@@ -1603,6 +1548,7 @@ def run_python_strategy(
     return {
         "available": True,
         "version": BACKTEST_VERSION,
+        "capital_currency": effective_config["capital_currency"],
         "mode": "python_script",
         "name": display_name,
         "strategy_id": "python_script",
@@ -1702,6 +1648,7 @@ def run_python_horizon_matrix(
     custom_sell_stamp_bps: float | None = None,
     custom_per_share_fee: float | None = None,
     custom_fee: dict[str, float] | None = None,
+    capital_currency: str | None = None,
     session_mode: str | None = None,
     start_date: str | None = None,
     end_date: str | None = None,
@@ -1745,6 +1692,7 @@ def run_python_horizon_matrix(
         ("custom_sell_stamp_bps", custom_sell_stamp_bps),
         ("custom_per_share_fee", custom_per_share_fee),
         ("custom_fee", custom_fee),
+        ("capital_currency", capital_currency),
         ("session_mode", session_mode),
     ):
         if v is not None:
@@ -1753,20 +1701,14 @@ def run_python_horizon_matrix(
     merged_req, effective_config, config_sources = resolve_script_config_with_sources(
         probe_req, ast_info.get("declared_config") or {}
     )
-    if merged_req.session_mode == "extended_24h":
-        return {
-            "available": False,
-            "reason": "当前公开免费源缺少 23h/盘外分时历史 K 线，不支持跨时段多起点回测，请使用 regular_daily。",
-            "effective_config": effective_config,
-            "config_sources": config_sources,
-        }
-
     bm_frames = benchmark_frames or {}
     raw_syms = [normalize_symbol(s) for s in (symbols or ast_info["declared_universe"])]
     syms = list(dict.fromkeys(s for s in raw_syms if s))[:24]
     if not syms:
         return {"available": False, "reason": "请指定标的池或在脚本中声明 UNIVERSE"}
 
+    if issue := execution_issue(syms, merged_req.session_mode, merged_req.capital_currency):
+        return {**issue, "effective_config": effective_config, "config_sources": config_sources}
     spy_frame = bm_frames.get("SPY.US") if bm_frames.get("SPY.US") is not None else frames_by_symbol.get("SPY.US")
     prepared_map: dict[str, PreparedSymbolData] = {}
     for sym in syms:
@@ -1852,6 +1794,7 @@ def run_python_horizon_matrix(
         active_syms,
         prepared_map,
         macro_by_date,
+        start_date=start_date or all_dates[min(min_warmup_bars, n_all - 1)], end_date=end_date,
         exec_cfg=exec_cfg,
         amihud_by_sym=amihud_lists,
         adv20_by_sym=adv20_lists,
@@ -1911,7 +1854,7 @@ def run_python_horizon_matrix(
                 "code": code,
                 "dates": all_dates,
                 "symbols": active_syms,
-                "frames": _serialize_prepared_for_worker(prepared_map, active_syms),
+                "frames": _serialize_prepared_for_worker(prepared_map, active_syms, eff_end),
                 "macro_by_date": macro_by_date,
                 "windows": valid_win_pairs,
                 "exec_cfg": _exec_cfg_to_dict(exec_cfg),
@@ -2027,6 +1970,7 @@ def run_python_horizon_matrix(
     return {
         "available": bool(start_months),
         "version": BACKTEST_VERSION,
+        "capital_currency": effective_config["capital_currency"],
         "strategy_id": "python_script",
         "strategy_name": f"Python 策略（{script_label}）",
         "script_file": script_label,

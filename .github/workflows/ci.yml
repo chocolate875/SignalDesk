@@ -1,6 +1,7 @@
 name: SignalDesk CI
 
 on:
+  workflow_dispatch:
   pull_request:
     branches: [main, develop]
     types: [opened, reopened, synchronize, edited]
@@ -11,14 +12,20 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name }}-${{ github.base_ref == 'develop' && github.event.pull_request.number || github.event_name == 'push' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.base_ref == 'develop' }}
 
 jobs:
   commits:
     name: 提交规范
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      scope: ${{ steps.scope.outputs.scope }}
+      reason: ${{ steps.scope.outputs.reason }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -71,32 +78,122 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
         shell: bash
         run: |
-          if [[ "$BASE_SHA" == 0000000000000000000000000000000000000000 ]]; then
+          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
             BASE_SHA=8cd4ba0d9713ddca9751d92729b7ef8174488e46
             git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"
           fi
           python3 scripts/check_commits.py --range "$BASE_SHA..$HEAD_SHA"
+      - name: 选择验证范围
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import json, os, subprocess, urllib.request
+          from pathlib import Path
+
+          env = os.environ
+          event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+          pr = event.get("pull_request")
+          examples = {"docs/python-strategy-guide.md": "test_docs_python_strategy_guide",
+                      "docs/agent-workbench-api.md": "test_docs_agent_workbench_api"}
+          risk = set("""_script_worker app backtest broker_oauth calendar cleanup computation execution
+              factor_eval factors forecast history_sources indicators instruments lan macro markets models
+              notifications operators providers replay script_runner security service storage wave_trend workbench""".split())
+
+          critical = {f"signaldesk/{m}.py" for m in risk}
+
+          def select():
+              if env["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+                  return "full", "手动完整验证"
+              if pr:
+                  base, head = pr["base"]["sha"], pr["head"]["sha"]
+                  if event["action"] == "edited" and set(event["changes"]) <= {"title", "body"}:
+                      # 只复用最近一次同一 PR、同一基线和提交的成功结果。
+                      url = (f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/actions/workflows/"
+                             f"ci.yml/runs?event=pull_request&head_sha={head}")
+                      req = urllib.request.Request(url, headers={"Authorization": "Bearer " + env["GH_TOKEN"]})
+                      with urllib.request.urlopen(req, timeout=8) as response:
+                          for run in json.load(response)["workflow_runs"]:
+                              if run["id"] == int(env["GITHUB_RUN_ID"]):
+                                  continue
+                              if any(p["number"] == event["number"] and p["base"]["sha"] == base
+                                     and p["base"]["ref"] == pr["base"]["ref"] for p in run["pull_requests"]):
+                                  if run["conclusion"] == "success":
+                                      return "skip", "仅编辑标题或正文，同版本已通过"
+                                  return "full", "上次验证未通过"
+                      return "full", "无法确认上次验证"
+                  if pr["base"]["ref"] == "main":
+                      return "full", "发布 PR"
+                  base = subprocess.check_output(["git", "merge-base", base, head], text=True).strip()
+              else:
+                  base, head = event["before"], env["GITHUB_SHA"]
+              raw = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base, head])
+              paths = set(raw.decode().split("\0")) - {""}
+              if not paths:
+                  return "full", "无有效差异"
+              docs = {p for p in paths if p.endswith(".md") and ("/" not in p or p.startswith("docs/"))}
+              if paths == docs:
+                  changed = paths & examples.keys()
+                  if not changed:
+                      return "skip", "仅说明文档"
+                  return "examples", " or ".join(examples[p] for p in sorted(changed))
+              if paths & examples.keys():
+                  return "full", "示例与代码混合修改"
+              for p in paths - docs:
+                  if (p.startswith(".github/") or Path(p).name in {"pyproject.toml", "conftest.py", "package.json"}
+                          or p.endswith((".lock", "-lock.json")) or p in critical):
+                      return "full", "关键逻辑、CI、夹具或依赖变更"
+              return "fast", "日常代码"
+
+          try:
+              scope, reason = select()
+          except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
+              scope, reason = "full", f"无法确认差异或历史记录 ({type(exc).__name__})"
+          print(scope, reason)
+          with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print(f"scope={scope}", f"reason={reason}", sep="\n", file=out)
+
   project:
+    needs: commits
     name: 工程验证
     runs-on: windows-latest
     timeout-minutes: 20
     env:
+      BUILD: ${{ needs.commits.outputs.scope == 'fast' || needs.commits.outputs.scope == 'full' }}
       PYTHONUTF8: '1'
     steps:
+      - name: 验证范围
+        run: Write-Host "${{ needs.commits.outputs.scope }} · ${{ needs.commits.outputs.reason }}"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: needs.commits.outputs.scope != 'skip'
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        if: needs.commits.outputs.scope != 'skip'
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        if: env.BUILD == 'true'
         with:
           node-version: '24'
       - run: uv sync --frozen
+        if: needs.commits.outputs.scope != 'skip'
       - run: uv run --frozen ruff check signaldesk tests scripts/check_commits.py
+        if: env.BUILD == 'true'
       - name: 检查界面最小字号
+        if: env.BUILD == 'true'
         run: |
           uv run --frozen python -c "import pathlib,re; css=pathlib.Path('frontend/src/style.css').read_text(encoding='utf-8'); sizes=[float(x) for x in re.findall(r'font-size\s*:\s*([0-9.]+)px',css)]; print('最小字号', min(sizes)); assert min(sizes) >= 12"
       - run: npm ci --no-audit --no-fund
+        if: env.BUILD == 'true'
         working-directory: frontend
       - run: npm run build
+        if: env.BUILD == 'true'
         working-directory: frontend
-      - run: uv run --frozen pytest -q
+      - name: 运行所选测试
+        if: needs.commits.outputs.scope != 'skip'
+        run: |
+          switch ("${{ needs.commits.outputs.scope }}") {
+            "examples" { uv run --frozen pytest -q tests/test_stage7_execution_and_docs.py -k "${{ needs.commits.outputs.reason }}" }
+            "fast"     { uv run --frozen pytest -q -m "not slow" }
+            default    { uv run --frozen pytest -q }
+          }

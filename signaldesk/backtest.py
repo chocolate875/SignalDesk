@@ -20,11 +20,10 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from .computation import checkpoint
 from .execution import (
-    FEE_MODEL_LABELS,
-    SHARE_ROUNDING_LABELS,
-    SLIPPAGE_MODE_LABELS,
     ExecutionConfig,
+    execution_issue,
     simulate_target_weights,
 )
 from .factors import rolling_academic_panel
@@ -42,7 +41,7 @@ from .models import (
 )
 from .wave_trend import rolling_wave_trend_signals
 
-BACKTEST_VERSION = "bt-2.0.0"
+BACKTEST_VERSION = "bt-2.0.1"
 
 BACKTEST_DISCLAIMER = (
     "透明边界说明：受历史前复权日线窗口约束，有效样本通常约 3–4 年，并存在天然幸存者偏差；"
@@ -501,6 +500,7 @@ def run_single_asset_strategy(
     max_hold_days = int(_clamp_param("max_hold_days", 20.0, 3.0, 120.0))
 
     for t in range(eval_start, eval_end + 1):
+        checkpoint()
         # 1) 隔夜收益结算（t-1 收盘 -> t 开盘）
         if t == eval_start:
             nav_open = 1.0
@@ -1400,6 +1400,7 @@ def _simulate_portfolio_from_legs(
     all_trades: list[dict[str, Any]] = []
     open_positions: list[dict[str, Any]] = []
     for it in active_items:
+        checkpoint()
         all_trades.extend(leg_results[it.symbol]["trades"])
         if leg_results[it.symbol].get("open_position"):
             open_positions.append(leg_results[it.symbol]["open_position"])
@@ -1718,6 +1719,7 @@ def _run_cross_section_rotation_portfolio(
     cur_weights: dict[str, float] = {s: 0.0 for s in symbols}
 
     for t in range(n):
+        checkpoint()
         d_s = all_dates[t]
         m_row = (macro_by_date or {}).get(d_s) if overlays.macro_headwind_defense else None
         macro_mult = 1.0
@@ -1847,206 +1849,120 @@ def _run_portfolio_pass(
         if want_rep and res.get("replay"):
             replay_out = res["replay"]
 
-    use_real_exec = (
-        eff_cfg.fee_model != "fixed_bps"
-        or eff_cfg.share_rounding != "fractional"
-        or eff_cfg.slippage_mode != "none"
-        or eff_cfg.cash_interest
-    )
-    if use_real_exec:
-        active_items = [it for it in items if leg_results.get(it.symbol, {}).get("available")]
-        if not active_items:
-            return {"available": False, "reason": "所选标的均缺少足够历史数据"}, replay_out
-        symbols = [it.symbol for it in active_items]
-        timeline = sorted({d for it in active_items for d in leg_results[it.symbol]["dates"]})
-        n = len(timeline)
-        d_idx = {d: i for i, d in enumerate(timeline)}
+    active_items = [it for it in items if leg_results.get(it.symbol, {}).get("available")]
+    if not active_items:
+        return {"available": False, "reason": "所选标的均缺少足够历史数据"}, replay_out
+    symbols = [it.symbol for it in active_items]
+    timeline = sorted({d for it in active_items for d in leg_results[it.symbol]["dates"]})
+    n = len(timeline)
+    d_idx = {d: i for i, d in enumerate(timeline)}
 
-        if weight_mode == "custom":
-            raw_w = np.array([max(0.0, float(it.weight)) for it in active_items], dtype=float)
-            s_w = float(raw_w.sum())
-            base_w = raw_w / s_w if s_w > 1.0 else (raw_w if s_w > 0 else np.full(len(active_items), 1.0 / len(active_items)))
-        else:
-            base_w = np.full(len(active_items), 1.0 / len(active_items), dtype=float)
+    if weight_mode == "custom":
+        raw_w = np.array([max(0.0, float(it.weight)) for it in active_items], dtype=float)
+        s_w = float(raw_w.sum())
+        base_w = raw_w / s_w if s_w > 1.0 else (raw_w if s_w > 0 else np.full(len(active_items), 1.0 / len(active_items)))
+    else:
+        base_w = np.full(len(active_items), 1.0 / len(active_items), dtype=float)
 
-        open_map: dict[str, np.ndarray] = {}
-        close_map: dict[str, np.ndarray] = {}
-        valid_map: dict[str, np.ndarray] = {}
-        pos_map: dict[str, np.ndarray] = {}
-        vol60_map: dict[str, np.ndarray] = {}
-        for j, it in enumerate(active_items):
-            s = it.symbol
-            prep = prepared_map[s]
-            leg = leg_results[s]
-            o_arr = np.full(n, np.nan, dtype=float)
-            c_arr = np.full(n, np.nan, dtype=float)
-            v_arr = np.zeros(n, dtype=bool)
-            p_arr = np.full(n, np.nan, dtype=float)
-            v60_arr = np.full(n, np.nan, dtype=float)
-            p_o = prep.frame["open"].to_numpy(dtype=float)
-            p_c = prep.frame["close"].to_numpy(dtype=float)
-            log_r = np.diff(np.log(np.maximum(p_c, 1e-12)), prepend=np.nan)
-            p_v60 = pd.Series(log_r).rolling(60, min_periods=30).std(ddof=1).to_numpy(dtype=float) * math.sqrt(252.0) * 100.0
-            for idx_p, d_s in enumerate(prep.dates):
-                k = d_idx.get(d_s)
-                if k is not None:
-                    o_arr[k] = p_o[idx_p]
-                    c_arr[k] = p_c[idx_p]
-                    v_arr[k] = True
-                    v60_arr[k] = p_v60[idx_p]
-            leg_pos = leg["positions"]
-            for idx_l, d_s in enumerate(leg["dates"]):
-                k = d_idx.get(d_s)
-                if k is not None:
-                    nxt = idx_l + 1 if idx_l + 1 < len(leg_pos) else idx_l
-                    p_arr[k] = float(leg_pos[nxt])
-            # 跨市场节假日保护：休市日沿用最近有效交易日持仓意图（上市前为 0.0），绝不置零引发虚假清仓
-            last_p = 0.0
-            for k in range(n):
-                if np.isfinite(p_arr[k]):
-                    last_p = float(p_arr[k])
-                else:
-                    p_arr[k] = last_p
-            open_map[s] = o_arr
-            close_map[s] = c_arr
-            valid_map[s] = v_arr
-            pos_map[s] = p_arr
-            vol60_map[s] = v60_arr
-
-        rebal_set = _rebalance_dates(timeline, rebalance)
-        target_weights_by_day: list[dict[str, float] | None] = []
-        prev_pos_sig: tuple[float, ...] | None = None
-        for t in range(n):
-            cur_pos_sig = tuple(round(float(pos_map[s][t]), 6) for s in symbols)
-            need_rebal = (t == 0) or (cur_pos_sig != prev_pos_sig) or (t in rebal_set)
-            prev_pos_sig = cur_pos_sig
-            if not need_rebal:
-                target_weights_by_day.append(None)
-                continue
-            if weight_mode == "inv_vol":
-                vols = np.array([vol60_map[s][t] for s in symbols], dtype=float)
-                inv_v = np.where(np.isfinite(vols) & (vols > 0.5), 1.0 / vols, 0.0)
-                w_vec = (inv_v / float(inv_v.sum())) if float(inv_v.sum()) > 0 else base_w
+    open_map: dict[str, np.ndarray] = {}
+    close_map: dict[str, np.ndarray] = {}
+    valid_map: dict[str, np.ndarray] = {}
+    pos_map: dict[str, np.ndarray] = {}
+    vol60_map: dict[str, np.ndarray] = {}
+    for j, it in enumerate(active_items):
+        s = it.symbol
+        prep = prepared_map[s]
+        leg = leg_results[s]
+        o_arr = np.full(n, np.nan, dtype=float)
+        c_arr = np.full(n, np.nan, dtype=float)
+        v_arr = np.zeros(n, dtype=bool)
+        p_arr = np.full(n, np.nan, dtype=float)
+        v60_arr = np.full(n, np.nan, dtype=float)
+        p_o = prep.frame["open"].to_numpy(dtype=float)
+        p_c = prep.frame["close"].to_numpy(dtype=float)
+        log_r = np.diff(np.log(np.maximum(p_c, 1e-12)), prepend=np.nan)
+        p_v60 = pd.Series(log_r).rolling(60, min_periods=30).std(ddof=1).to_numpy(dtype=float) * math.sqrt(252.0) * 100.0
+        for idx_p, d_s in enumerate(prep.dates):
+            k = d_idx.get(d_s)
+            if k is not None:
+                o_arr[k] = p_o[idx_p]
+                c_arr[k] = p_c[idx_p]
+                v_arr[k] = True
+                v60_arr[k] = p_v60[idx_p]
+        leg_pos = leg["positions"]
+        for idx_l, d_s in enumerate(leg["dates"]):
+            k = d_idx.get(d_s)
+            if k is not None:
+                nxt = idx_l + 1 if idx_l + 1 < len(leg_pos) else idx_l
+                p_arr[k] = float(leg_pos[nxt])
+        # 跨市场节假日保护：休市日沿用最近有效交易日持仓意图（上市前为 0.0），绝不置零引发虚假清仓
+        last_p = 0.0
+        for k in range(n):
+            if np.isfinite(p_arr[k]):
+                last_p = float(p_arr[k])
             else:
-                w_vec = base_w
-            target_weights_by_day.append(
-                {symbols[j]: float(w_vec[j] * pos_map[symbols[j]][t]) for j in range(len(symbols))}
-            )
-        amihud_map, adv20_map = _build_amihud_adv_maps(timeline, symbols, prepared_map)
-        rf_arr = np.array([float((rf_daily_map or {}).get(d, 0.0)) for d in timeline], dtype=float)
-        sim = simulate_target_weights(
-            timeline,
-            symbols,
-            open_map,
-            close_map,
-            valid_map,
-            target_weights_by_day,
-            eff_cfg,
-            amihud_map=amihud_map,
-            adv20_map=adv20_map,
-            rf_daily_series=rf_arr if (eff_cfg.use_dtb3_rf or eff_cfg.cash_interest) else None,
-            lot_sizes=lot_sizes,
-        )
-        return _convert_sim_to_port(sim, symbols), replay_out
+                p_arr[k] = last_p
+        open_map[s] = o_arr
+        close_map[s] = c_arr
+        valid_map[s] = v_arr
+        pos_map[s] = p_arr
+        vol60_map[s] = v60_arr
 
-    port = _simulate_portfolio_from_legs(
-        items,
-        leg_results,
-        prepared_map,
-        weight_mode=weight_mode,
-        rebalance=rebalance,
-        cost_bps=cost_bps,
+    rebal_set = _rebalance_dates(timeline, rebalance)
+    target_weights_by_day: list[dict[str, float] | None] = []
+    prev_pos_sig: tuple[float, ...] | None = None
+    for t in range(n):
+        checkpoint()
+        cur_pos_sig = tuple(round(float(pos_map[s][t]), 6) for s in symbols)
+        need_rebal = (t == 0) or (cur_pos_sig != prev_pos_sig) or (t in rebal_set)
+        prev_pos_sig = cur_pos_sig
+        if not need_rebal:
+            target_weights_by_day.append(None)
+            continue
+        if weight_mode == "inv_vol":
+            vols = np.array([vol60_map[s][t] for s in symbols], dtype=float)
+            inv_v = np.where(np.isfinite(vols) & (vols > 0.5), 1.0 / vols, 0.0)
+            w_vec = (inv_v / float(inv_v.sum())) if float(inv_v.sum()) > 0 else base_w
+        else:
+            w_vec = base_w
+        target_weights_by_day.append(
+            {symbols[j]: float(w_vec[j] * pos_map[symbols[j]][t]) for j in range(len(symbols))}
+        )
+    amihud_map, adv20_map = _build_amihud_adv_maps(timeline, symbols, prepared_map)
+    rf_arr = np.array([float((rf_daily_map or {}).get(d, 0.0)) for d in timeline], dtype=float)
+    sim = simulate_target_weights(
+        timeline,
+        symbols,
+        open_map,
+        close_map,
+        valid_map,
+        target_weights_by_day,
+        eff_cfg,
+        amihud_map=amihud_map,
+        adv20_map=adv20_map,
+        rf_daily_series=rf_arr if (eff_cfg.use_dtb3_rf or eff_cfg.cash_interest) else None,
+        lot_sizes=lot_sizes,
     )
-    if port.get("available"):
-        # 经典固定 bps 快速路径同步生成轻量真实资金摘要与每日仓位堆叠，保证前后端结构一致
-        nav_arr: np.ndarray = port["nav"]
-        init_cap = max(100.0, float(eff_cfg.initial_capital))
-        final_cap = float(nav_arr[-1]) * init_cap if len(nav_arr) else init_cap
-        cd_pct = (1.0 - float(np.prod(np.clip(1.0 - port["cost_drag"], 0.0, 1.0)))) * 100.0 if len(port["cost_drag"]) else 0.0
-        est_fee = init_cap * cd_pct / 100.0
-        tl = port["dates"]
-        active_syms = [it.symbol for it in items if leg_results.get(it.symbol, {}).get("available")]
-        m_cnt = len(active_syms)
-        eq_share = (1.0 - port["cash_reserve_pct"] / 100.0) / max(1, m_cnt)
-        pos_lookup = {
-            s: dict(zip(leg_results[s]["dates"], leg_results[s]["positions"]))
-            for s in active_syms
-        }
-        close_lookup = {
-            s: dict(zip(prepared_map[s].dates, prepared_map[s].frame["close"].to_numpy(dtype=float)))
-            for s in active_syms
-        }
-        wh: list[dict[str, Any]] = []
-        step_wh = max(1, len(tl) // 260)
-        for idx_t in range(0, len(tl), step_wh):
-            d_s = tl[idx_t]
-            eq_now = float(nav_arr[idx_t]) * init_cap if idx_t < len(nav_arr) else init_cap
-            w_row: dict[str, float] = {}
-            sh_row: dict[str, float] = {}
-            tot_w = 0.0
-            for s in active_syms:
-                pv = float(pos_lookup[s].get(d_s, 0.0))
-                w_pct = round(pv * eq_share * 100.0, 2)
-                if w_pct > 0.0:
-                    w_row[s] = w_pct
-                    tot_w += w_pct
-                    px = float(close_lookup[s].get(d_s, 0.0))
-                    if px > 0.0:
-                        sh_row[s] = round((eq_now * (w_pct / 100.0)) / px, 4)
-            cash_pct_now = round(max(0.0, 100.0 - tot_w), 2)
-            wh.append(
-                {
-                    "date": d_s,
-                    "cash_pct": cash_pct_now,
-                    "cash": round(eq_now * cash_pct_now / 100.0, 2),
-                    "weights": w_row,
-                    "shares": sh_row,
-                }
-            )
-        if tl and (not wh or wh[-1]["date"] != tl[-1]):
-            d_s = tl[-1]
-            eq_now = float(nav_arr[-1]) * init_cap if len(nav_arr) else init_cap
-            w_row = {s: round(float(pos_lookup[s].get(d_s, 0.0)) * eq_share * 100.0, 2) for s in active_syms}
-            w_row = {k: v for k, v in w_row.items() if v > 0.0}
-            sh_row = {}
-            for s, wp in w_row.items():
-                px = float(close_lookup[s].get(d_s, 0.0))
-                if px > 0.0:
-                    sh_row[s] = round((eq_now * (wp / 100.0)) / px, 4)
-            cash_pct_now = round(max(0.0, 100.0 - sum(w_row.values())), 2)
-            wh.append(
-                {
-                    "date": d_s,
-                    "cash_pct": cash_pct_now,
-                    "cash": round(eq_now * cash_pct_now / 100.0, 2),
-                    "weights": w_row,
-                    "shares": sh_row,
-                }
-            )
-        port["weights_history"] = wh
-        port["capital_summary"] = {
-            "initial_capital": round(init_cap, 2),
-            "final_capital": round(final_cap, 2),
-            "net_profit": round(final_cap - init_cap, 2),
-            "ending_cash": round(final_cap * (1.0 - float(port["exposure"][-1])), 2) if len(port["exposure"]) else round(final_cap, 2),
-            "ending_cash_pct": round((1.0 - float(port["exposure"][-1])) * 100.0, 2) if len(port["exposure"]) else 100.0,
-            "commission_total": round(est_fee, 2),
-            "slippage_total": 0.0,
-            "total_cost": round(est_fee, 2),
-            "cost_pct_of_initial": round(cd_pct, 2),
-            "cash_interest_total": 0.0,
-            "fee_model": eff_cfg.fee_model,
-            "fee_model_label": FEE_MODEL_LABELS.get(eff_cfg.fee_model, eff_cfg.fee_model),
-            "share_rounding": eff_cfg.share_rounding,
-            "share_rounding_label": SHARE_ROUNDING_LABELS.get(eff_cfg.share_rounding, eff_cfg.share_rounding),
-            "slippage_mode": eff_cfg.slippage_mode,
-            "slippage_mode_label": SLIPPAGE_MODE_LABELS.get(eff_cfg.slippage_mode, eff_cfg.slippage_mode),
-            "use_dtb3_rf": eff_cfg.use_dtb3_rf,
-            "cash_interest": eff_cfg.cash_interest,
-            "leverage_clamped_days": 0,
-            "unfilled_lot_events": 0,
-        }
-    return port, replay_out
+    return _convert_sim_to_port(sim, symbols), replay_out
+
+
+def _execution_config(request: BacktestRequest | HorizonMatrixRequest) -> ExecutionConfig:
+    return ExecutionConfig(
+        initial_capital=request.initial_capital,
+        fee_model=request.fee_model,
+        cost_bps=request.cost_bps,
+        share_rounding=request.share_rounding,
+        slippage_mode=request.slippage_mode,
+        slippage_bps=request.slippage_bps,
+        use_dtb3_rf=request.use_dtb3_rf,
+        cash_interest=request.cash_interest,
+        qty_step=request.qty_step,
+        custom_commission_bps=request.custom_commission_bps,
+        custom_min_fee=request.custom_min_fee,
+        custom_sell_stamp_bps=request.custom_sell_stamp_bps,
+        custom_per_share_fee=request.custom_per_share_fee,
+        custom_fee=request.custom_fee if request.fee_model == "custom" else None,
+    )
 
 
 def run_backtest(
@@ -2075,6 +1991,8 @@ def run_backtest(
     if not norm_items:
         return {"available": False, "reason": "请至少选择 1 只标的后再运行回测"}
 
+    if issue := execution_issue(seen, request.session_mode, request.capital_currency):
+        return issue
     ov = request.overlays
     need_academic = any(
         (
@@ -2100,6 +2018,7 @@ def run_backtest(
     prepared_map: dict[str, PreparedSymbolData] = {}
     missing_symbols: list[str] = []
     for it in norm_items:
+        checkpoint()
         f = frames_by_symbol.get(it.symbol)
         if f is None:
             f = bm_frames.get(it.symbol)
@@ -2144,31 +2063,7 @@ def run_backtest(
     available_start_date = min(p.dates[0] for p in prepared_map.values() if p.dates)
     available_end_date = max(p.dates[-1] for p in prepared_map.values() if p.dates)
 
-    if request.session_mode == "extended_24h":
-        return {
-            "available": False,
-            "reason": (
-                "当前免费免代理公开数据源（东方财富/腾讯）仅提供常规盘前复权日线，缺少历史 23h/盘前/盘后/夜盘分时 K 线；"
-                "系统严禁用日线或实时快照伪造盘外成交，请使用 regular_daily 常规盘日线模式。"
-            ),
-        }
-
-    exec_cfg = ExecutionConfig(
-        initial_capital=request.initial_capital,
-        fee_model=request.fee_model,
-        cost_bps=request.cost_bps,
-        share_rounding=request.share_rounding,
-        slippage_mode=request.slippage_mode,
-        slippage_bps=request.slippage_bps,
-        use_dtb3_rf=request.use_dtb3_rf,
-        cash_interest=request.cash_interest,
-        qty_step=request.qty_step,
-        custom_commission_bps=request.custom_commission_bps,
-        custom_min_fee=request.custom_min_fee,
-        custom_sell_stamp_bps=request.custom_sell_stamp_bps,
-        custom_per_share_fee=request.custom_per_share_fee,
-        custom_fee=request.custom_fee if request.fee_model == "custom" else None,
-    )
+    exec_cfg = _execution_config(request)
     all_union_dates = sorted({d for prep in prepared_map.values() for d in prep.dates})
     rf_daily_map = (
         dtb3_daily_rate_map(fred_bundle, all_union_dates)
@@ -2375,6 +2270,7 @@ def run_backtest(
             start_date=dates[0],
             end_date=dates[-1],
             replay_symbol=None,
+            exec_cfg=exec_cfg, rf_daily_map=rf_daily_map, lot_sizes=lot_sizes,
         )
         if base_port.get("available"):
             b_nav = base_port["nav"]
@@ -2398,6 +2294,7 @@ def run_backtest(
                     start_date=dates[0],
                     end_date=dates[-1],
                     replay_symbol=None,
+                    exec_cfg=exec_cfg, rf_daily_map=rf_daily_map, lot_sizes=lot_sizes,
                 )
                 if not s_port.get("available"):
                     continue
@@ -2457,6 +2354,7 @@ def run_backtest(
                 start_date=dates[0],
                 end_date=dates[-1],
                 replay_symbol=None,
+                exec_cfg=exec_cfg, rf_daily_map=rf_daily_map, lot_sizes=lot_sizes,
             )
             if r_port.get("available"):
                 rm = _compute_period_metrics(r_port["nav"], bench_nav)
@@ -2506,6 +2404,7 @@ def run_backtest(
     data_notes: list[str] = []
     # 1) 未复权拆股断点提醒
     for sym, prep in prepared_map.items():
+        checkpoint()
         gaps = detect_unadjusted_split_gaps(prep.frame, market=market_for(sym))
         if gaps:
             data_notes.append(
@@ -2524,7 +2423,7 @@ def run_backtest(
                 f"宏观数据在 {unavail_days}/{len(dates)} 个交易日缺失，缺失日不视为风险解除"
             )
     # 4) 稀疏成交样本量提示
-    avg_exposure_pct = round(max(0.0, 100.0 - float(port["cash_reserve_pct"])), 1)
+    avg_exposure_pct = round(float(np.mean(port["exposure"])) * 100, 1)
     sparse_signal = bool(
         request.strategy_id != "buy_and_hold"
         and (trade_stats["trade_count"] <= 3 or avg_exposure_pct < 10.0)
@@ -2544,6 +2443,7 @@ def run_backtest(
     return {
         "available": True,
         "version": BACKTEST_VERSION,
+        "capital_currency": request.capital_currency,
         "name": request.name or default_display_name,
         "strategy_id": request.strategy_id,
         "strategy_name": strat_meta.get("name", request.strategy_id),
@@ -2613,17 +2513,22 @@ def compare_backtests(
     *,
     benchmark_frames: dict[str, pd.DataFrame] | None = None,
     fred_bundle: dict | None = None,
+    lot_sizes: dict[str, int] | None = None,
     names_by_symbol: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """多方案/多组合同屏对比（净值曲线对齐同一起点 + 核心成绩单横向 PK）。"""
+    if len({req.capital_currency for req in runs}) > 1:
+        return {"available": False, "reason": "缺少历史汇率，请按本金币种分别对比。"}
     results: list[dict[str, Any]] = []
     for idx, req in enumerate(runs):
+        if issue := execution_issue([it.symbol for it in req.items], req.session_mode, req.capital_currency):
+            return issue
         res = run_backtest(
             req.model_copy(update={"compute_marginal_overlays": False, "compute_robustness": False}),
             frames_by_symbol,
             benchmark_frames=benchmark_frames,
             fred_bundle=fred_bundle,
-            names_by_symbol=names_by_symbol,
+            names_by_symbol=names_by_symbol, lot_sizes=lot_sizes,
         )
         if res.get("available"):
             results.append({"index": idx, "label": req.name or res["name"], **res})
@@ -2822,6 +2727,7 @@ def run_horizon_matrix(
     benchmark_frames: dict[str, pd.DataFrame] | None = None,
     fred_bundle: dict | None = None,
     names_by_symbol: dict[str, str] | None = None,
+    lot_sizes: dict[str, int] | None = None,
     prepared_override: dict[str, PreparedSymbolData] | None = None,
 ) -> dict[str, Any]:
     """多起点、多时间尺度回测矩阵引擎（严格单格独立从现金起算、同标的同区间同成本基准对照）。
@@ -2851,6 +2757,9 @@ def run_horizon_matrix(
     if not symbols:
         return {"available": False, "reason": "请至少选择 1 只标的进行多起点回测"}
 
+    if issue := execution_issue(symbols, request.session_mode, request.capital_currency):
+        return issue
+    exec_cfg = _execution_config(request)
     item_sids = {it.strategy_id for it in items_by_sym.values() if it.strategy_id}
     all_sids = {request.strategy_id, *item_sids}
     need_academic = any(
@@ -2894,6 +2803,10 @@ def run_horizon_matrix(
     if not prepared_map:
         return {"available": False, "reason": "所选标的均缺少足够的历史前复权日线"}
 
+    rf_daily_map = (
+        dtb3_daily_rate_map(fred_bundle, sorted({d for p in prepared_map.values() for d in p.dates}))
+        if request.use_dtb3_rf or request.cash_interest else {}
+    )
     macro_by_date: dict[str, dict[str, Any]] | None = None
     if ov.macro_headwind_defense:
         all_dates = sorted({d for p in prepared_map.values() for d in p.dates})
@@ -2982,27 +2895,21 @@ def run_horizon_matrix(
                 }
                 continue
 
-            # 2) 单格完全独立模拟（与 run_single_asset_strategy 逐日等价）
+            # 窗口之间仅复用因果特征，策略与对照分别从现金开始。
             sym_item = items_by_sym.get(sym)
-            sym_strat_id = (sym_item.strategy_id if (sym_item and sym_item.strategy_id) else request.strategy_id)
-            res_s = run_single_asset_strategy(
-                prep,
-                sym_strat_id,
-                cost_bps=request.cost_bps,
-                params=request.strategy_params,
-                overlays=ov,
-                macro_by_date=macro_by_date,
-                start_date=s_d,
-                end_date=e_d,
-                include_replay=False,
+            sym_strat_id = (sym_item.strategy_id if sym_item else None) or request.strategy_id
+            common = dict(
+                items=[StrategyPortfolioItem(symbol=sym, weight=1.0)], prepared_map={sym: prep},
+                weight_mode="equal", rebalance=request.rebalance, cost_bps=request.cost_bps,
+                start_date=s_d, end_date=e_d, exec_cfg=exec_cfg, rf_daily_map=rf_daily_map, lot_sizes=lot_sizes,
             )
-            res_b = run_single_asset_strategy(
-                prep,
-                "buy_and_hold",
-                cost_bps=request.cost_bps,
-                start_date=s_d,
-                end_date=e_d,
-                include_replay=False,
+            res_s, _ = _run_portfolio_pass(
+                default_strategy=sym_strat_id, strategy_params=request.strategy_params,
+                overlays=ov, macro_by_date=macro_by_date, **common,
+            )
+            res_b, _ = _run_portfolio_pass(
+                default_strategy="buy_and_hold", strategy_params={}, overlays=BacktestOverlayOptions(),
+                macro_by_date=None, **common,
             )
             if not res_s.get("available") or not res_b.get("available"):
                 cells_by_sym[sym][start_m] = {
@@ -3025,9 +2932,9 @@ def run_horizon_matrix(
                     "closed_trades": 0,
                 }
                 continue
-            eq = np.asarray(res_s["equity"], dtype=float)
-            hold = np.asarray(res_b["equity"], dtype=float)
-            pos_arr = np.asarray(res_s["positions"], dtype=float)
+            eq = np.asarray(res_s["nav"], dtype=float)
+            hold = np.asarray(res_b["nav"], dtype=float)
+            pos_arr = np.asarray(res_s["exposure"], dtype=float)
             strat_ret = float((eq[-1] - 1.0) * 100.0)
             hold_ret = float((hold[-1] - 1.0) * 100.0)
             strat_dd = float(np.min(eq / np.maximum.accumulate(eq) - 1.0) * 100.0)
@@ -3057,6 +2964,12 @@ def run_horizon_matrix(
                 "dd_improvement_pp": round(dd_imp_pp, 2),
                 "avg_exposure_pct": round(avg_exp, 1),
                 "closed_trades": closed_cnt,
+                "fill_count": len(res_s["fill_trades"]),
+                "total_cost": res_s["capital_summary"]["total_cost"],
+                "ending_cash": res_s["capital_summary"]["ending_cash"],
+                "hold_fill_count": len(res_b["fill_trades"]),
+                "hold_total_cost": res_b["capital_summary"]["total_cost"],
+                "hold_ending_cash": res_b["capital_summary"]["ending_cash"],
             }
 
     start_months = sorted(all_months_set)
@@ -3086,6 +2999,7 @@ def run_horizon_matrix(
         row_dual = 0
         row_comp = 0
         for m_col in start_months:
+            checkpoint()
             cell = sym_cells_map.get(m_col)
             if cell is None:
                 cell = {
@@ -3158,6 +3072,7 @@ def run_horizon_matrix(
         p_exp: list[float] = []
 
         for m_col in start_months:
+            checkpoint()
             win_pairs = [
                 (cells_by_sym[s][m_col]["start_date"], cells_by_sym[s][m_col]["end_date"], cells_by_sym[s][m_col]["trading_days"])
                 for s in symbols
@@ -3219,6 +3134,7 @@ def run_horizon_matrix(
                 custom_sell_stamp_bps=request.custom_sell_stamp_bps,
                 custom_per_share_fee=request.custom_per_share_fee,
                 custom_fee=request.custom_fee,
+                capital_currency=request.capital_currency,
                 session_mode=request.session_mode,
             )
             res_p = run_backtest(
@@ -3226,7 +3142,7 @@ def run_horizon_matrix(
                 frames_by_symbol,
                 benchmark_frames=benchmark_frames,
                 fred_bundle=fred_bundle,
-                names_by_symbol=names,
+                names_by_symbol=names, lot_sizes=lot_sizes,
             )
             p_met = res_p.get("metrics") or {}
             p_bh = res_p.get("buy_hold_metrics") or {}
@@ -3341,6 +3257,7 @@ def run_horizon_matrix(
     return {
         "available": True,
         "version": BACKTEST_VERSION,
+        "capital_currency": request.capital_currency,
         "strategy_id": request.strategy_id,
         "strategy_name": strat_meta.get("name", request.strategy_id),
         "strategy_params": request.strategy_params,

@@ -1073,6 +1073,7 @@ export type HorizonMatrixRequestPayload = {
   min_warmup_bars?: number;
   script_file?: string | null;
   script_code?: string | null;
+  capital_currency?: "USD" | "HKD" | "CNY";
   initial_capital?: number;
   fee_model?: FeeModelId;
   share_rounding?: ShareRoundingMode;
@@ -1188,6 +1189,7 @@ export type BacktestRequestPayload = {
   include_replay_symbol?: string | null;
   compute_marginal_overlays?: boolean;
   compute_robustness?: boolean;
+  capital_currency?: "USD" | "HKD" | "CNY";
   initial_capital?: number;
   fee_model?: FeeModelId;
   share_rounding?: ShareRoundingMode;
@@ -1236,13 +1238,18 @@ export type CausalityCheckResult = {
   checked: boolean;
   passed: boolean;
   cut_date?: string | null;
+  cut_dates?: string[];
+  perturbed_after?: string;
+  limitations?: string;
+  objects?: string[];
   checked_days?: number;
   max_diff?: number;
   first_diff?: {
     date: string;
     symbol: string;
-    full_weight: number;
-    cut_weight: number;
+    object?: string;
+    full_weight: number | null;
+    cut_weight: number | null;
     diff: number;
   } | null;
   reason?: string;
@@ -1451,6 +1458,15 @@ export type BacktestResult = {
     sharpe: number | null;
   }[];
   trades: BacktestTrade[];
+  fill_trades?: {
+    date: string;
+    symbol: string;
+    side: "BUY" | "SELL";
+    shares: number;
+    price: number;
+    fee: number;
+    reason: string;
+  }[];
   open_positions: {
     symbol: string;
     entry_date: string;
@@ -1634,6 +1650,7 @@ export type ScriptConfigError = {
 };
 
 export type ScriptDeclaredConfig = {
+  capital_currency?: "USD" | "HKD" | "CNY";
   initial_capital?: number;
   fee_model?: FeeModelId;
   cost_bps?: number;
@@ -1701,6 +1718,7 @@ export type ExperimentRecord = {
   end_date: string | null;
   trading_days: number;
   capital_config: {
+    capital_currency?: "USD" | "HKD" | "CNY";
     initial_capital?: number;
     fee_model?: string;
     cost_bps?: number;
@@ -1752,6 +1770,8 @@ export type WorkbenchActionKind =
   | "compare_experiments";
 
 export type WorkbenchActionRecord = {
+  updated?: string[];
+  target_view?: "builtin" | "scripts";
   id: string;
   revision: number;
   timestamp: string;
@@ -1765,6 +1785,11 @@ export type WorkbenchActionRecord = {
 };
 
 export type WorkbenchMeta = {
+  instance?: string;
+  snapshot?: BacktestWorkbenchState;
+  syncId?: number;
+  pending?: { request_id: string; actor: string; action: string; target_view: "builtin" | "scripts" } | null;
+  failure?: { request_id: string; actor: string; summary: string } | null;
   revision: number;
   updated_at: string | null;
   last_actor: string;
@@ -1778,6 +1803,14 @@ export type WorkbenchMeta = {
 };
 
 export type WorkbenchConfig = {
+  resolved_code?: string | null;
+  declared_config?: ScriptDeclaredConfig;
+  script_symbols?: string[];
+  overrides?: string[];
+  custom_fee?: Record<string, number>;
+  qty_step?: number;
+  include_portfolio_row?: boolean;
+  compute_marginal_overlays?: boolean;
   portfolio_id: string | null;
   name: string;
   strategy_id: StrategyId;
@@ -1787,6 +1820,7 @@ export type WorkbenchConfig = {
   weight_mode: WeightMode;
   rebalance: RebalanceFreq;
   cost_bps: number;
+  capital_currency?: "USD" | "HKD" | "CNY";
   initial_capital?: number;
   fee_model?: FeeModelId;
   share_rounding?: ShareRoundingMode;
@@ -1808,6 +1842,7 @@ export type WorkbenchConfig = {
 };
 
 export type BacktestWorkbenchState = {
+  result_revisions?: Record<string, number>;
   revision: number;
   updated_at: string | null;
   last_actor: string;

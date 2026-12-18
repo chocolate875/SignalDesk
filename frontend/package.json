@@ -1,6 +1,6 @@
 {
   "name": "signaldesk-dashboard",
-  "version": "1.7.1",
+  "version": "1.7.5",
   "private": true,
   "type": "module",
   "scripts": {

@@ -1,6 +1,6 @@
 [project]
 name = "signaldesk"
-version = "1.7.1"
+version = "1.7.5"
 description = "Local-first US equity long-horizon review workbench with causal academic factors, macro regime, and official multi-agent (ACP / Codex) review"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -28,6 +28,7 @@ packages = ["signaldesk"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["slow: 长历史、多窗口、全策略或完整示例回归"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 

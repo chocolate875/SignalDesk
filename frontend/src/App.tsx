@@ -33,9 +33,10 @@ import { MacroRegimeModal, MacroRegimeTrigger } from "./MacroRegimePanel";
 import { ScriptLab } from "./ScriptLab";
 import SettingsPanel from "./Settings";
 import StockInspector, { type InspectorTab } from "./StockInspector";
-import { StrategyLab } from "./StrategyLab";
+import { StrategyLab, WORKBENCH_ACTION_LABELS } from "./StrategyLab";
 import { TaskDock } from "./TaskDock";
 import { type ComputeJobTarget, useComputeJobs } from "./useComputeJobs";
+import { useWorkbenchSync } from "./useWorkbenchSync";
 import WatchlistRail from "./WatchlistRail";
 import {
   api,
@@ -660,7 +661,7 @@ export default function App() {
     subView: "builtin" | "scripts";
     stageTab?: string;
   } | null>(null);
-  const computeJobs = useComputeJobs(api, !lanView);
+  const computeJobs = useComputeJobs(api, !!data && !lanView);
   const runningBuiltinJob = computeJobs.runningJobs.find(
     (j) => (j.target?.subView ?? "builtin") === "builtin",
   );
@@ -687,7 +688,7 @@ export default function App() {
   const lastLiveEvalAtRef = useRef<number>(0);
   const selectedRef = useRef<string>(selected);
   const viewReportedAtRef = useRef<Record<string, number>>({});
-  const lastWorkbenchRevRef = useRef<number | null>(null);
+
   const cacheWarnedOverLimitRef = useRef(false);
 
   useEffect(() => {
@@ -838,28 +839,15 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toast]);
 
-  // 本机 Agent 操控「策略与回测」工作台时，收到 WebSocket 版本号递增后自动切换并提醒
-  useEffect(() => {
-    if (lanView) return;
-    const meta = data?.workbench_meta;
-    if (!meta) return;
-    const rev = Number(meta.revision ?? 0);
-    if (lastWorkbenchRevRef.current === null) {
-      lastWorkbenchRevRef.current = rev;
-      return;
-    }
-    if (rev <= lastWorkbenchRevRef.current) return;
-    lastWorkbenchRevRef.current = rev;
-    if (meta.navigate_requested) {
-      switchWorkspaceView(
-        "backtest",
-        meta.target_view === "scripts" ? "scripts" : "builtin",
-      );
-    }
-    if (meta.last_summary) {
-      notify(`${meta.last_actor || "Agent"}：${meta.last_summary}`);
-    }
-  }, [data?.workbench_meta, notify, switchWorkspaceView]);
+  const agentMeta = lanView ? undefined : data?.workbench_meta ?? undefined;
+  const notifyOutsideWorkbench = useCallback((message: string) => {
+    if (workspaceView !== "backtest") notify(message);
+  }, [workspaceView, notify]);
+  const sync = useWorkbenchSync(agentMeta, computeJobs, switchWorkspaceView, notifyOutsideWorkbench);
+  const lastAction = agentMeta?.recent_actions.at(-1);
+  const agentError = agentMeta?.failure ?? (lastAction?.status === "error" ? lastAction : null);
+  const [dismissedError, setDismissedError] = useState("");
+  const errorId = agentMeta?.failure?.request_id ?? lastAction?.id ?? "";
 
   // 回测日线与持久化仿真缓存超过 512 MB 时，向本机用户发起一次去重清理提醒
   useEffect(() => {
@@ -2026,7 +2014,32 @@ export default function App() {
               : "workspace-hidden"
           }`}
           aria-label="策略与回测独立工作台"
+          onInputCapture={sync.protect}
+          onClickCapture={event => {
+            if ((agentMeta?.pending || sync.busy) && (event.target as Element).closest("button")) sync.protect();
+          }}
         >
+          {agentError && !agentMeta?.pending && dismissedError !== errorId && (
+            <div className="bt-agent-live-bar is-error" role="alert">
+              <div className="bt-agent-live-main">
+                <span>{agentError.actor} · {agentError.summary}</span>
+                <button type="button" className="bt-agent-toggle-btn" onClick={() => setDismissedError(errorId)}>
+                  关闭提示
+                </button>
+              </div>
+            </div>
+          )}
+          {(agentMeta?.pending || sync.deferred) && (
+            <div className="bt-agent-live-bar" role="status">
+              <div className="bt-agent-live-main">
+                {agentMeta?.pending
+                  ? <span>{agentMeta.pending.actor} 正在执行 {WORKBENCH_ACTION_LABELS[agentMeta.pending.action] ?? agentMeta.pending.action}</span>
+                  : <><span>{agentMeta?.last_actor} · 已保留本地编辑，最新操作尚未同步</span>
+                      <button type="button" className="bt-agent-toggle-btn" disabled={sync.busy}
+                        onClick={sync.resume}>应用最新操作并继续同步</button></>}
+              </div>
+            </div>
+          )}
           <div
             className="bt-mobile-subview-bar"
             data-active={backtestSubView}
@@ -2071,7 +2084,7 @@ export default function App() {
                   stocks={data?.stocks ?? []}
                   watchlistGroups={data?.watchlist_groups ?? []}
                   selectedSymbol={selected}
-                  workbenchMeta={data?.workbench_meta ?? null}
+                  workbenchMeta={sync.panels.builtin ?? agentMeta ?? null}
                   theme={resolvedTheme}
                   reverse={reverse}
                   isMobile={isMobile}
@@ -2105,7 +2118,7 @@ export default function App() {
                   theme={resolvedTheme}
                   reverse={reverse}
                   isMobile={isMobile}
-                  workbenchMeta={data?.workbench_meta ?? null}
+                  workbenchMeta={sync.panels.scripts ?? null}
                   computeJobs={computeJobs}
                   notify={notify}
                   jumpSignal={

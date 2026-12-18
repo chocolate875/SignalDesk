@@ -333,6 +333,7 @@ export default function WeightStackChart({
               <strong>真实资金与成本明细</strong>
             </span>
             <div className="bt-capital-tags">
+              <span className="bt-meta-pill">本金与费用 · {capitalSummary.base_currency ?? "旧口径"}</span>
               <span className="bt-meta-pill">{capitalSummary.fee_model_label}</span>
               <span className="bt-meta-pill">{capitalSummary.share_rounding_label}</span>
               {capitalSummary.slippage_mode !== "none" && (

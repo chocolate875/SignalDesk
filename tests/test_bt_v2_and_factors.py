@@ -194,7 +194,7 @@ def test_extended_factor_audit_with_traditional_and_sector_attribution():
 # ---------------------------------------------------------------------------
 # 4. bt-2.0.0 AST 安全拦截 + 子进程沙箱隔离 + 自动未来函数体检（精准抓出泄露）
 # ---------------------------------------------------------------------------
-def test_python_sandbox_security_isolation_and_causality_gate(tmp_path, monkeypatch):
+def test_python_sandbox_security_isolation(tmp_path, monkeypatch):
     # 1) AST 安全与文件名防穿越校验
     for bad_name in ("../evil.py", "a/b.py", "bad name.py", ".hidden.py"):
         with pytest.raises(ScriptSecurityError):
@@ -227,6 +227,10 @@ def test_python_sandbox_security_isolation_and_causality_gate(tmp_path, monkeypa
     assert "LOCALAPPDATA" not in worker_env
     assert "APPDATA" not in worker_env
 
+
+
+@pytest.mark.slow
+def test_python_sandbox_causality_gate(tmp_path, monkeypatch):
     # 2) 子进程环境隔离（绝不泄露券商密钥环境变量）+ 合法因果策略通过体检
     monkeypatch.setenv("LONGPORT_APP_SECRET", "SUPER_SECRET_DO_NOT_LEAK")
     rules = RuleSettings()
@@ -311,7 +315,8 @@ def on_bar(ctx):
 # ---------------------------------------------------------------------------
 # 5. API 端到端测试：本地脚本 CRUD、实验账本 PK、因子体检、Agent 动作与 LAN 403 门禁
 # ---------------------------------------------------------------------------
-def test_bt_v2_api_scripts_experiments_factor_audit_agent_and_lan_403(tmp_path):
+@pytest.mark.slow
+def test_bt_v2_api_scripts_experiments_and_jobs(tmp_path):
     app = create_app(directory=tmp_path, background=False)
     with TestClient(app) as client:
         assert client.get("/api/bootstrap").status_code == 200
@@ -331,16 +336,13 @@ def test_bt_v2_api_scripts_experiments_factor_audit_agent_and_lan_403(tmp_path):
         assert rd.status_code == 200
         assert "def on_bar" in rd.json()["code"]
 
-        # 2) 独立未来函数体检接口 + Agent 工作台动作：list_scripts / check_causality / run_python_script / run_factor_audit / compare_experiments
+        # 2) 独立因果检查、文件策略与内联策略对照（动作全集见 test_agent_all_documented_actions）
         ca_http = client.post(
             "/api/backtest/check-causality",
             json={"script_file": "agent_alpha.py", "symbols": ["NVDA.US", "AAPL.US"]},
         )
         assert ca_http.status_code == 200
         assert ca_http.json()["passed"] is True
-
-        a_ls = client.post("/api/backtest/workbench/action", json={"action": "list_scripts", "actor": "Antigravity"})
-        assert a_ls.status_code == 200 and a_ls.json()["ok"] is True
 
         a_run1 = client.post(
             "/api/backtest/workbench/action",
@@ -386,13 +388,6 @@ def test_bt_v2_api_scripts_experiments_factor_audit_agent_and_lan_403(tmp_path):
         assert a_cmp.status_code == 200
         assert a_cmp.json()["ok"] is True
         assert a_cmp.json()["workbench_meta"]["active_tab"] == "compare"
-
-        # 因子体检工作台动作
-        a_fa = client.post("/api/backtest/workbench/action", json={"action": "run_factor_audit", "actor": "Agent"})
-        assert a_fa.status_code == 200
-        assert a_fa.json()["ok"] is True
-        assert a_fa.json()["workbench_meta"]["active_tab"] == "factors"
-        assert "mom_12_1" in a_fa.json()["result"]["factor_ic"]
 
         # Python 策略直接跑多起点矩阵
         hm_py = client.post(
@@ -505,22 +500,6 @@ def test_bt_v2_api_scripts_experiments_factor_audit_agent_and_lan_403(tmp_path):
         assert client.delete("/api/backtest/scripts/agent_alpha.py").status_code == 200
         assert client.delete(f"/api/backtest/experiments/{exp1_id}").status_code == 200
 
-    # 3) LAN 严格 403 门禁覆盖全部新增端点
-    app_lan = create_app(directory=tmp_path, background=False, lan=True)
-    host = "http://192.168.1.88:8765"
-    headers = {"Origin": host}
-    with TestClient(app_lan, client=("192.168.1.88", 50000), base_url=host) as lan_client:
-        assert lan_client.get("/api/backtest/scripts").status_code == 403
-        assert lan_client.post("/api/backtest/scripts", json={"filename": "a.py", "code": "def on_bar(c): return {}"}, headers=headers).status_code == 403
-        assert lan_client.post("/api/backtest/run-python", json={"script_code": "def on_bar(c): return {}"}, headers=headers).status_code == 403
-        assert lan_client.post("/api/backtest/run-python/start", json={"script_code": "def on_bar(c): return {}"}, headers=headers).status_code == 403
-        assert lan_client.get("/api/backtest/run-python/jobs").status_code == 403
-        assert lan_client.post("/api/backtest/jobs/start", json={"kind": "factor_audit", "payload": {}}, headers=headers).status_code == 403
-        assert lan_client.get("/api/backtest/jobs").status_code == 403
-        assert lan_client.post("/api/backtest/check-causality", json={"script_code": "def on_bar(c): return {}"}, headers=headers).status_code == 403
-        assert lan_client.post("/api/backtest/factor-audit", json={}, headers=headers).status_code == 403
-        assert lan_client.get("/api/backtest/experiments").status_code == 403
-        assert lan_client.post("/api/backtest/experiments/compare", json={"experiment_ids": ["a", "b"]}, headers=headers).status_code == 403
 
 
 def test_script_declared_config_echo_and_override(tmp_path):

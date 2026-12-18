@@ -9,6 +9,7 @@ export type NumericCommitResult = {
 export type NumericFieldController = {
   commit: () => NumericCommitResult;
   reset: () => void;
+  focus: () => void;
 };
 
 export class NumericFieldRegistry {
@@ -29,7 +30,10 @@ export class NumericFieldRegistry {
     for (const [id, ctrl] of this.fields.entries()) {
       const res = ctrl.commit();
       if (!res.ok) {
-        if (firstError === null) firstError = res.error || "存在无效的数值输入";
+        if (firstError === null) {
+          firstError = res.error || "存在无效的数值输入";
+          ctrl.focus();
+        }
       } else if (res.value !== null) {
         values[id] = res.value;
       }
@@ -89,6 +93,7 @@ export function BufferedNumberInput({
 }: BufferedNumberInputProps) {
   const [draft, setDraft] = useState<string>(() => formatNumericValue(value, precision));
   const [error, setError] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const focusedRef = useRef(false);
   const draftRef = useRef(draft);
   draftRef.current = draft;
@@ -175,12 +180,14 @@ export function BufferedNumberInput({
     return registry.register(fieldId, {
       commit: validateAndCommit,
       reset: resetToLastValid,
+      focus: () => inputRef.current?.focus(),
     });
   }, [fieldId, registry, resetToLastValid, validateAndCommit]);
 
   return (
     <div className="buf-num-wrap">
       <input
+        ref={inputRef}
         type="text"
         inputMode={integer ? "numeric" : "decimal"}
         disabled={disabled}

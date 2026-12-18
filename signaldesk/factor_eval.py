@@ -23,6 +23,7 @@ from ta.trend import MACD
 
 from . import operators as op
 from .calendar import NY
+from .computation import checkpoint
 from .demo import DEMO_NAMES, make_bars
 from .factors import _contiguous_regular_tail
 from .indicators import RULE_VERSION
@@ -249,6 +250,7 @@ def evaluate_factor_panel(
     n_factors = len(_FACTOR_KEYS)
 
     for sym, raw_bars in sorted(bars_by_symbol.items()):
+        checkpoint()
         # This SPY-based cross section uses one market closing time and USD turnover.
         if not sym.endswith(".US"):
             continue
@@ -444,6 +446,7 @@ def evaluate_factor_panel(
     # 基准样本池板块分布
     sec_counts: dict[str, int] = {}
     for sym in included_symbols:
+        checkpoint()
         code = symbol_sectors[sym]["code"]
         sec_counts[code] = sec_counts.get(code, 0) + 1
     total_inc = max(1, n_syms)
@@ -696,6 +699,7 @@ def evaluate_factor_panel(
 
     top_collinear: list[dict[str, Any]] = []
     for i in range(n_factors):
+        checkpoint()
         for j in range(i + 1, n_factors):
             if corr_cnt[i, j] > 0:
                 avg_r = float(corr_sum[i, j] / corr_cnt[i, j])

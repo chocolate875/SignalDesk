@@ -26,6 +26,7 @@ import {
 import { BacktestChart } from "./BacktestChart";
 import { BufferedNumberInput, NumericFieldRegistry } from "./BufferedNumberInput";
 import FactorAuditView from "./FactorAuditView";
+import { ExecutionFills } from "./ExecutionFills";
 import { HorizonMatrixView } from "./HorizonMatrixView";
 import { SignalReplayChart } from "./SignalReplayChart";
 import WeightStackChart from "./WeightStackChart";
@@ -35,7 +36,6 @@ import type {
   BacktestOverlayOptions,
   BacktestRequestPayload,
   BacktestResult,
-  BacktestWorkbenchState,
   BenchmarkId,
   FactorAuditResult,
   FeeModelId,
@@ -80,7 +80,7 @@ type Props = {
   onOpenAgentSettings?: () => void;
 };
 
-const WORKBENCH_ACTION_LABELS: Record<string, string> = {
+export const WORKBENCH_ACTION_LABELS: Record<string, string> = {
   configure: "参数配置",
   run_backtest: "单次回测",
   run_horizons: "多起点回测",
@@ -158,6 +158,16 @@ function fmtClockTime(iso: string): string {
 
 type DatePresetId = "6m" | "1y" | "2y" | "3y" | "ytd" | "all" | "custom";
 type StrategyFilterId = "all" | "trend" | "levels" | "classic";
+function backtestSignature(p: BacktestRequestPayload) {
+  return JSON.stringify([
+    p.strategy_id, p.items.map(it => [it.symbol, it.weight, it.strategy_id, it.effective_start_date, it.effective_end_date]),
+    p.weight_mode, p.rebalance, p.benchmark, p.cost_bps, p.start_date, p.end_date,
+    p.strategy_params, p.overlays, !!p.compute_robustness, p.capital_currency ?? "USD",
+    p.initial_capital, p.fee_model, p.share_rounding, p.slippage_mode, p.slippage_bps, p.use_dtb3_rf, p.cash_interest,
+    Object.entries(p).filter(([k]) => k.startsWith("custom_") || k === "qty_step" || k === "session_mode").sort(),
+  ]);
+}
+
 type StageTabId = WorkbenchTabId;
 
 type UniverseCandidate = {
@@ -362,11 +372,17 @@ export function StrategyLab({
   const [rebalance, setRebalance] = useState<RebalanceFreq>("none");
   const [benchmark, setBenchmark] = useState<BenchmarkId>("SPY.US");
   const [costBps, setCostBps] = useState<number>(10);
+  const [capitalCurrency, setCapitalCurrency] = useState<"USD" | "HKD" | "CNY">("USD");
   const [initialCapital, setInitialCapital] = useState<number>(5000);
   const [feeModel, setFeeModel] = useState<FeeModelId>("longbridge");
   const [shareRounding, setShareRounding] = useState<ShareRoundingMode>("lot");
   const [slippageMode, setSlippageMode] = useState<SlippageMode>("none");
   const [slippageBps, setSlippageBps] = useState<number>(0);
+  const [computeMarginal, setComputeMarginal] = useState(true);
+  const [executionExtras, setExecutionExtras] = useState<Record<string, unknown>>({});
+  const [matrixWarmup, setMatrixWarmup] = useState(252);
+  const [portfolioRow, setPortfolioRow] = useState<boolean | undefined>();
+  const stageRef = useRef<HTMLElement>(null);
   const numRegistryRef = useRef<NumericFieldRegistry>(new NumericFieldRegistry());
   const [useDtb3Rf, setUseDtb3Rf] = useState<boolean>(false);
   const [cashInterest, setCashInterest] = useState<boolean>(false);
@@ -406,6 +422,14 @@ export function StrategyLab({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [result, setResult] = useState<BacktestResult | null>(null);
+  useEffect(() => {
+    const invalidate = () => {
+      setResult((prev) => prev && { ...prev, cached_hit: false });
+      setSavedHorizonState((prev) => prev && { ...prev, matrix: { ...prev.matrix, cached: false } });
+    };
+    window.addEventListener("signaldesk-cache-cleared", invalidate);
+    return () => window.removeEventListener("signaldesk-cache-cleared", invalidate);
+  }, []);
   const [replaySymbol, setReplaySymbol] = useState<string>("");
 
   // 右侧分析主视图分页（TradingView Strategy Tester 风格）
@@ -602,6 +626,7 @@ export function StrategyLab({
             activeStrategy?.name ??
             (targetItems.length === 1 ? `${targetItems[0].symbol} 回测` : `模拟组合（${targetItems.length}只）`));
       return {
+        ...executionExtras,
         name: resolvedName,
         strategy_id: strategyId,
         items: targetItems.map((it) => ({
@@ -620,8 +645,9 @@ export function StrategyLab({
         strategy_params: strategyParams,
         overlays,
         include_replay_symbol: targetReplay,
-        compute_marginal_overlays: true,
+        compute_marginal_overlays: computeMarginal,
         compute_robustness: computeRobustness,
+        capital_currency: capitalCurrency,
         initial_capital: initialCapital,
         fee_model: feeModel,
         share_rounding: shareRounding,
@@ -632,6 +658,8 @@ export function StrategyLab({
       };
     },
     [
+      computeMarginal,
+      executionExtras,
       activePortfolio,
       activeStrategy,
       benchmark,
@@ -641,6 +669,7 @@ export function StrategyLab({
       costBps,
       endDate,
       feeModel,
+      capitalCurrency,
       initialCapital,
       items,
       overlays,
@@ -658,42 +687,25 @@ export function StrategyLab({
     ],
   );
 
-  const serializeConfigSig = useCallback(
-    (overrideDates?: { start: string; end: string }) =>
-      JSON.stringify({
-        strategyId,
-        items: items.map((it) => ({
-          symbol: it.symbol,
-          weight: it.weight,
-          strategy_id: perStockStrategy ? it.strategy_id : null,
-        })),
-        weightMode,
-        rebalance,
-        benchmark,
-        costBps,
-        startDate: overrideDates ? overrideDates.start : startDate,
-        endDate: overrideDates ? overrideDates.end : endDate,
-        strategyParams,
-        overlays,
-        computeRobustness,
-      }),
-    [
-      benchmark,
-      computeRobustness,
-      costBps,
-      endDate,
-      items,
-      overlays,
-      perStockStrategy,
-      rebalance,
-      startDate,
-      strategyId,
-      strategyParams,
-      weightMode,
-    ],
-  );
+  const currentConfigSig = useMemo(() => backtestSignature(buildPayload()), [buildPayload]);
+  const submitSnapshot = useCallback((base: BacktestRequestPayload, useSaved = false) => {
+    const { ok, values, firstError } = numRegistryRef.current.commitAll();
+    if (!ok) {
+      setError(firstError || "请先修正无效的数值输入");
+      return null;
+    }
+    if (useSaved) return base;
+    return {
+      ...base,
+      initial_capital: values.initial_capital ?? base.initial_capital,
+      cost_bps: values.cost_bps ?? base.cost_bps,
+      slippage_bps: values.slippage_bps ?? base.slippage_bps,
+      items: base.items.map(it => ({
+        ...it, weight: values[`weight_${it.symbol}`] == null ? it.weight : values[`weight_${it.symbol}`] / 100,
+      })),
+    };
+  }, []);
 
-  const currentConfigSig = useMemo(() => serializeConfigSig(), [serializeConfigSig]);
   const configDirty = Boolean(result && lastRunSig && lastRunSig !== currentConfigSig);
 
   // 响应右下角任务浮层「查看」跳转至指定子页签
@@ -712,24 +724,9 @@ export function StrategyLab({
   }, [jumpSignal?.seq, jumpSignal?.stageTab]);
 
   const executeBacktest = useCallback(
-    async (customPayload?: BacktestRequestPayload, sigOverride?: string) => {
-      let payload: BacktestRequestPayload;
-      if (customPayload) {
-        payload = customPayload;
-      } else {
-        const commitRes = numRegistryRef.current.commitAll();
-        if (!commitRes.ok) {
-          setError(commitRes.firstError || "请先修正无效的数值输入");
-          return;
-        }
-        const basePayload = buildPayload();
-        payload = {
-          ...basePayload,
-          ...(commitRes.values.initial_capital != null ? { initial_capital: commitRes.values.initial_capital } : {}),
-          ...(commitRes.values.cost_bps != null ? { cost_bps: commitRes.values.cost_bps } : {}),
-          ...(commitRes.values.slippage_bps != null ? { slippage_bps: commitRes.values.slippage_bps } : {}),
-        };
-      }
+    async (customPayload?: BacktestRequestPayload, useSaved = false) => {
+      const payload = submitSnapshot(customPayload ?? buildPayload(), useSaved);
+      if (!payload) return;
       if (!payload.items.length) {
         setError("请至少选择 1 只标的后再运行回测");
         return;
@@ -739,7 +736,7 @@ export function StrategyLab({
         return;
       }
       const myReqId = ++reqIdRef.current;
-      const runSig = sigOverride ?? currentConfigSig;
+      const runSig = backtestSignature(payload);
       setRunning(true);
       setError("");
       setNotice("");
@@ -754,9 +751,7 @@ export function StrategyLab({
         if (res.replay?.symbol) {
           setReplaySymbol(res.replay.symbol);
         }
-        if (stageTab === "compare") {
-          setStageTab("curve");
-        }
+
       };
 
       if (computeJobs) {
@@ -771,11 +766,13 @@ export function StrategyLab({
           payload: payload as unknown as Record<string, unknown>,
           target: { subView: "builtin", stageTab: "curve" },
           onDone: (res) => {
-            if (myReqId === reqIdRef.current) setRunning(false);
+            if (myReqId !== reqIdRef.current) return;
+            setRunning(false);
             applyResult(res);
           },
           onError: (reason) => {
-            if (myReqId === reqIdRef.current) setRunning(false);
+            if (myReqId !== reqIdRef.current) return;
+            setRunning(false);
             setError(reason || "回测请求失败，请重试");
           },
         });
@@ -802,111 +799,100 @@ export function StrategyLab({
         }
       }
     },
-    [api, buildPayload, computeJobs, currentConfigSig, stageTab],
+    [api, buildPayload, computeJobs, submitSnapshot, stageTab],
   );
 
   // 监听本机 Agent 通过 /api/backtest/workbench/action 推送的状态变更，实时同步到页面
-  const syncFromWorkbench = useCallback(async () => {
-    try {
-      const state = await api<BacktestWorkbenchState>("/backtest/workbench", {
-        timeoutMs: 15000,
-      });
-      if (!state || state.revision < lastAppliedWorkbenchRevRef.current) return;
-      lastAppliedWorkbenchRevRef.current = state.revision;
-      const cfg = state.config;
-      const hydratedItems =
-        Array.isArray(cfg.items) && cfg.items.length > 0 ? cfg.items : items;
-      const hasPerStock = hydratedItems.some((it) => Boolean(it.strategy_id));
-      const nextStart = cfg.start_date ?? "";
-      const nextEnd = cfg.end_date ?? "";
-      const nextOverlays: BacktestOverlayOptions = {
-        ...DEFAULT_OVERLAYS,
-        ...(cfg.overlays ?? {}),
-      };
-      const nextParams = { ...(cfg.strategy_params ?? {}) };
-
-      setItems(hydratedItems);
-      setPerStockStrategy(hasPerStock);
-      setStrategyId(cfg.strategy_id);
-      setStrategyParams(nextParams);
-      setOverlays(nextOverlays);
-      setWeightMode(cfg.weight_mode);
-      setRebalance(cfg.rebalance);
-      setCostBps(cfg.cost_bps);
-      if (cfg.initial_capital != null) setInitialCapital(cfg.initial_capital);
-      if (cfg.fee_model) setFeeModel(cfg.fee_model);
-      if (cfg.share_rounding) setShareRounding(cfg.share_rounding);
-      if (cfg.slippage_mode) setSlippageMode(cfg.slippage_mode);
-      if (cfg.slippage_bps != null) setSlippageBps(cfg.slippage_bps);
-      if (cfg.use_dtb3_rf != null) setUseDtb3Rf(Boolean(cfg.use_dtb3_rf));
-      if (cfg.cash_interest != null) setCashInterest(Boolean(cfg.cash_interest));
-      if (state.last_factor_audit) {
-        setExternalFactorSync({ revision: state.revision, result: state.last_factor_audit });
-      }
-      setBenchmark(cfg.benchmark);
-      setStartDate(nextStart);
-      setEndDate(nextEnd);
-      setDatePreset(nextStart || nextEnd ? "custom" : "all");
-      setComputeRobustness(Boolean(cfg.compute_robustness));
-      setActivePortfolioId(cfg.portfolio_id ?? null);
-      setReplaySymbol(cfg.include_replay_symbol ?? hydratedItems[0]?.symbol ?? "");
-      if (Array.isArray(state.portfolios)) {
-        setPortfolios(state.portfolios);
-      }
-      setAgentActions(Array.isArray(state.actions) ? state.actions : []);
-      setPkRuns(Array.isArray(state.compare_runs) ? state.compare_runs : []);
-      if (state.target_view !== "scripts") {
-        setCompareResult(state.last_compare ?? null);
-      }
-      const builtinRes =
-        state.last_builtin_backtest ??
-        (state.last_backtest && state.last_backtest.mode !== "python_script" ? state.last_backtest : null);
-      if (builtinRes) {
-        setResult(builtinRes);
-        setLastRunSig(
-          JSON.stringify({
-            strategyId: cfg.strategy_id,
-            items: hydratedItems.map((it) => ({
-              symbol: it.symbol,
-              weight: it.weight,
-              strategy_id: hasPerStock ? it.strategy_id : null,
-            })),
-            weightMode: cfg.weight_mode,
-            rebalance: cfg.rebalance,
-            benchmark: cfg.benchmark,
-            costBps: cfg.cost_bps,
-            startDate: nextStart,
-            endDate: nextEnd,
-            strategyParams: nextParams,
-            overlays: nextOverlays,
-            computeRobustness: Boolean(cfg.compute_robustness),
-          }),
-        );
-      }
-      if (state.last_horizons) {
-        setExternalHorizonSync({
-          revision: state.revision,
-          matrix: state.last_horizons,
-          months: cfg.horizon_months ?? state.last_horizons.horizon_months ?? 12,
-          mode: cfg.horizon_window_mode ?? state.last_horizons.window_mode ?? "rolling",
-        });
-      }
-      if (cfg.active_tab && cfg.active_tab !== "experiments") {
-        setStageTab(cfg.active_tab);
-      }
-      setError("");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "同步 Agent 工作台状态失败");
-    }
-  }, [api, items]);
-
   useEffect(() => {
-    const rev = Number(workbenchMeta?.revision ?? 0);
-    if (rev <= 0 || rev <= lastAppliedWorkbenchRevRef.current) return;
-    if (workbenchMeta?.target_view === "scripts") return;
+    const state = workbenchMeta?.snapshot;
+    const syncId = workbenchMeta?.syncId ?? 0;
+    if (!state || syncId <= lastAppliedWorkbenchRevRef.current) return;
+    lastAppliedWorkbenchRevRef.current = syncId;
     initialAutoRan.current = true;
-    void syncFromWorkbench();
-  }, [syncFromWorkbench, workbenchMeta?.revision, workbenchMeta?.target_view]);
+    ++reqIdRef.current;
+    setRunning(false);
+    if (state.navigate_requested && stageRef.current) stageRef.current.scrollTop = 0;
+    const changed = state.actions.at(-1)?.updated;
+    const cfg = state.config;
+    const hydratedItems =
+      Array.isArray(cfg.items) && cfg.items.length > 0 ? cfg.items : items;
+    const hasPerStock = hydratedItems.some((it) => Boolean(it.strategy_id));
+    const nextStart = cfg.start_date ?? "";
+    const nextEnd = cfg.end_date ?? "";
+    const nextOverlays: BacktestOverlayOptions = {
+      ...DEFAULT_OVERLAYS,
+      ...(cfg.overlays ?? {}),
+    };
+    const nextParams = { ...(cfg.strategy_params ?? {}) };
+
+    setItems(hydratedItems);
+    setPerStockStrategy(hasPerStock);
+    setStrategyId(cfg.strategy_id);
+    setStrategyParams(nextParams);
+    setOverlays(nextOverlays);
+    setWeightMode(cfg.weight_mode);
+    setRebalance(cfg.rebalance);
+    setCostBps(cfg.cost_bps);
+    setExecutionExtras(Object.fromEntries(Object.entries(cfg).filter(([k]) =>
+      k === "qty_step" || k.startsWith("custom_") || k === "session_mode")));
+    setMatrixWarmup(cfg.min_warmup_bars ?? 252);
+    setComputeMarginal(cfg.compute_marginal_overlays ?? true);
+    setPortfolioRow(cfg.include_portfolio_row);
+    setCapitalCurrency(cfg.capital_currency ?? "USD");
+    if (cfg.initial_capital != null) setInitialCapital(cfg.initial_capital);
+    if (cfg.fee_model) setFeeModel(cfg.fee_model);
+    if (cfg.share_rounding) setShareRounding(cfg.share_rounding);
+    if (cfg.slippage_mode) setSlippageMode(cfg.slippage_mode);
+    if (cfg.slippage_bps != null) setSlippageBps(cfg.slippage_bps);
+    if (cfg.use_dtb3_rf != null) setUseDtb3Rf(Boolean(cfg.use_dtb3_rf));
+    if (cfg.cash_interest != null) setCashInterest(Boolean(cfg.cash_interest));
+    if (state.last_factor_audit && (!changed || changed.includes("factors"))) {
+      setExternalFactorSync({ revision: syncId, result: state.last_factor_audit });
+    }
+    setBenchmark(cfg.benchmark);
+    setStartDate(nextStart);
+    setEndDate(nextEnd);
+    setDatePreset(nextStart || nextEnd ? "custom" : "all");
+    setComputeRobustness(Boolean(cfg.compute_robustness));
+    setActivePortfolioId(cfg.portfolio_id ?? null);
+    setReplaySymbol(cfg.include_replay_symbol ?? hydratedItems[0]?.symbol ?? "");
+    if (Array.isArray(state.portfolios)) {
+      setPortfolios(state.portfolios);
+    }
+    setAgentActions(Array.isArray(state.actions) ? state.actions : []);
+    setPkRuns(Array.isArray(state.compare_runs) ? state.compare_runs : []);
+    if (!changed || changed.includes("compare")) {
+      setCompareResult(state.last_compare ?? null);
+    }
+    const invalidated = state.result_revisions && !state.result_revisions.backtest;
+    if (invalidated) {
+      setResult(null);
+      setLastRunSig("");
+    }
+    if (state.result_revisions && !state.result_revisions.horizons) {
+      setSavedHorizonState(null);
+      setExternalHorizonSync({ revision: 0, matrix: null, months: cfg.horizon_months, mode: cfg.horizon_window_mode });
+    }
+    const builtinRes =
+      state.last_builtin_backtest ??
+      (state.last_backtest && state.last_backtest.mode !== "python_script" ? state.last_backtest : null);
+    if (builtinRes && (!changed || changed.includes("backtest"))) {
+      setResult(builtinRes);
+      setLastRunSig(backtestSignature({ ...cfg, items: hydratedItems, overlays: nextOverlays }));
+    }
+    if (state.last_horizons && (!changed || changed.includes("horizons"))) {
+      setExternalHorizonSync({
+        revision: syncId,
+        matrix: state.last_horizons,
+        months: cfg.horizon_months ?? state.last_horizons.horizon_months ?? 12,
+        mode: cfg.horizon_window_mode ?? state.last_horizons.window_mode ?? "rolling",
+      });
+    }
+    if ((state.navigate_requested || !state.revision) && cfg.active_tab && cfg.active_tab !== "experiments") {
+      setStageTab(invalidated && ["report", "replay"].includes(cfg.active_tab) ? "curve" : cfg.active_tab);
+    }
+    setError("");
+  }, [workbenchMeta]);
 
   const handleClearAgentLog = useCallback(async () => {
     try {
@@ -920,14 +906,18 @@ export function StrategyLab({
 
   // 首次进入策略页自动以默认策略 + 当前标的跑一次，避免空白屏
   useEffect(() => {
-    if (!catalog || initialAutoRan.current || !items.length) return;
+    if (!catalog || initialAutoRan.current || !items.length || computeJobs?.restoring) return;
+    if (computeJobs?.jobs.some(j => j.recovered && j.target?.subView === "builtin")) {
+      initialAutoRan.current = true;
+      return;
+    }
     if ((workbenchMeta?.revision ?? 0) > 0) {
       initialAutoRan.current = true;
       return;
     }
     initialAutoRan.current = true;
     void executeBacktest();
-  }, [catalog, executeBacktest, items.length, workbenchMeta?.revision]);
+  }, [catalog, executeBacktest, items.length, workbenchMeta?.revision, computeJobs]);
 
   // 仅当策略回测页处于激活状态时响应 Ctrl+Enter / Cmd+Enter 快捷运行内置回测
   useEffect(() => {
@@ -982,6 +972,7 @@ export function StrategyLab({
 
   const handlePersistBuiltinHorizon = useCallback(
     (mat: HorizonMatrixResult, sig: string, hm: number, wm: HorizonWindowMode) => {
+      setExternalHorizonSync(prev => prev.matrix === mat ? { ...prev, revision: 0, matrix: null } : prev);
       setSavedHorizonState({ matrix: mat, sig, horizonMonths: hm, windowMode: wm });
     },
     [],
@@ -1017,8 +1008,7 @@ export function StrategyLab({
     // 已有结果时，点击快捷时间档位即刻平滑重算
     if (result && items.length && !running) {
       const payload = buildPayload({ start_date: start || null, end_date: end || null });
-      const sig = serializeConfigSig({ start, end });
-      void executeBacktest(payload, sig);
+      void executeBacktest(payload);
     }
   };
 
@@ -1141,6 +1131,8 @@ export function StrategyLab({
 
   const handleSavePortfolio = async () => {
     if (!saveName.trim() || !items.length) return;
+    const snapshot = submitSnapshot(buildPayload());
+    if (!snapshot) return;
     setSavingPortfolio(true);
     setError("");
     try {
@@ -1153,13 +1145,7 @@ export function StrategyLab({
         rebalance,
         start_date: startDate || null,
         end_date: endDate || null,
-        items: items.map((it) => ({
-          symbol: it.symbol,
-          weight: it.weight,
-          strategy_id: perStockStrategy ? it.strategy_id : null,
-          effective_start_date: it.effective_start_date ?? null,
-          effective_end_date: it.effective_end_date ?? null,
-        })),
+        items: snapshot.items,
       };
       const res = await api<{ portfolio: StrategyPortfolio; portfolios: StrategyPortfolio[] }>(
         activePortfolioId
@@ -1216,8 +1202,8 @@ export function StrategyLab({
   };
 
   const handleAddToCompare = async () => {
-    const payload = buildPayload();
-    if (!payload.items.length) return;
+    const payload = submitSnapshot(buildPayload());
+    if (!payload?.items.length) return;
     const symTag =
       payload.items.length === 1
         ? payload.items[0].symbol.replace(".US", "")
@@ -1236,6 +1222,7 @@ export function StrategyLab({
       notify?.("已加入 PK 队列（再加 1 套即可对比）");
     }
     if (nextList.length >= 2) {
+      setStageTab("compare");
       setComparing(true);
       const cmpPayload = { runs: nextList.map((r) => r.payload) };
       if (computeJobs) {
@@ -1247,7 +1234,6 @@ export function StrategyLab({
           onDone: (cmp) => {
             setComparing(false);
             setCompareResult(cmp);
-            if (cmp.available) setStageTab("compare");
           },
           onError: (reason) => {
             setComparing(false);
@@ -1264,7 +1250,6 @@ export function StrategyLab({
           timeoutMs: 45000,
         });
         setCompareResult(cmp);
-        if (cmp.available) setStageTab("compare");
       } catch (err) {
         setError(err instanceof Error ? err.message : "多方案对比失败");
       } finally {
@@ -1324,7 +1309,19 @@ export function StrategyLab({
   };
 
   const handleLoadPkRun = (run: { label: string; payload: BacktestRequestPayload }) => {
+    if (!submitSnapshot(buildPayload())) return;
     const pl = run.payload;
+    setExecutionExtras(Object.fromEntries(Object.entries(pl).filter(([k]) =>
+      k === "qty_step" || k.startsWith("custom_") || k === "session_mode")));
+    setComputeMarginal(pl.compute_marginal_overlays ?? true);
+    setInitialCapital(pl.initial_capital ?? 5000);
+    setCapitalCurrency(pl.capital_currency ?? "USD");
+    setFeeModel(pl.fee_model ?? "longbridge");
+    setShareRounding(pl.share_rounding ?? "lot");
+    setSlippageMode(pl.slippage_mode ?? "none");
+    setSlippageBps(pl.slippage_bps ?? 0);
+    setUseDtb3Rf(!!pl.use_dtb3_rf);
+    setCashInterest(!!pl.cash_interest);
     const nextItems = (pl.items ?? []).map((it) => ({ ...it }));
     const hasPerStock = nextItems.some((it) => Boolean(it.strategy_id));
     const nextStart = pl.start_date ?? "";
@@ -1354,24 +1351,7 @@ export function StrategyLab({
     setStageTab("curve");
     setNotice(`已载入 PK 方案「${run.label}」`);
 
-    const sig = JSON.stringify({
-      strategyId: pl.strategy_id,
-      items: nextItems.map((it) => ({
-        symbol: it.symbol,
-        weight: it.weight,
-        strategy_id: hasPerStock ? it.strategy_id : null,
-      })),
-      weightMode: pl.weight_mode,
-      rebalance: pl.rebalance,
-      benchmark: pl.benchmark,
-      costBps: pl.cost_bps,
-      startDate: nextStart,
-      endDate: nextEnd,
-      strategyParams: nextParams,
-      overlays: nextOverlays,
-      computeRobustness: Boolean(pl.compute_robustness),
-    });
-    void executeBacktest(pl, sig);
+    void executeBacktest(pl, true);
   };
 
   const handleSwitchReplaySymbol = (sym: string) => {
@@ -1406,7 +1386,7 @@ export function StrategyLab({
         <div className="bt-cmd-left">
           <div className="bt-cmd-brand">
             <h1>策略与回测</h1>
-            <span className="bt-version-pill">{catalog?.version ?? "bt-2.0.0"}</span>
+            <span className="bt-version-pill">{catalog?.version ?? "bt-2.0.1"}</span>
             {onOpenAgentSettings && (
               <button
                 type="button"
@@ -1871,7 +1851,7 @@ export function StrategyLab({
                         <BufferedNumberInput
                           fieldId={`weight_${it.symbol}`}
                           registry={numRegistryRef.current}
-                          value={Math.round(it.weight * 100)}
+                          value={it.weight * 100}
                           min={1}
                           max={100}
                           precision={1}
@@ -2113,7 +2093,15 @@ export function StrategyLab({
                   </select>
                 </label>
                 <label className="bt-field">
-                  <span>初始资金量 (USD)</span>
+                  <span>本金币种</span>
+                  <select value={capitalCurrency} onChange={(e) => setCapitalCurrency(e.target.value as typeof capitalCurrency)}>
+                    <option value="USD">USD 美元</option>
+                    <option value="HKD">HKD 港元</option>
+                    <option value="CNY">CNY 人民币</option>
+                  </select>
+                </label>
+                <label className="bt-field">
+                  <span>初始资金量 ({capitalCurrency})</span>
                   <BufferedNumberInput
                     fieldId="initial_capital"
                     registry={numRegistryRef.current}
@@ -2134,6 +2122,7 @@ export function StrategyLab({
                     <option value="longbridge">长桥香港官方标准费率（默认）</option>
                     <option value="longbridge_promo">长桥香港免佣档（0佣金+平台费+规费）</option>
                     <option value="fixed_bps">固定单边 bps</option>
+                    {feeModel === "custom" && <option value="custom">自定义费率（Agent 配置）</option>}
                     <option value="us_tiered">美股通用阶梯（旧版）</option>
                     <option value="hk_tiered">港股通用阶梯（旧版）</option>
                     <option value="cn_a_share">A股通用费率（最低¥5）</option>
@@ -2341,7 +2330,7 @@ export function StrategyLab({
         </aside>
 
         {/* 右侧主成绩单与多页签分析画布（TradingView Strategy Tester 风格） */}
-        <section className="bt-main-stage" aria-label="回测成绩单与复盘图表">
+        <section ref={stageRef} className="bt-main-stage" aria-label="回测成绩单与复盘图表">
           {agentActions.length > 0 && (() => {
             const latest = agentActions[agentActions.length - 1];
             const actionLabel = WORKBENCH_ACTION_LABELS[latest.action] ?? latest.action;
@@ -2413,21 +2402,8 @@ export function StrategyLab({
             );
           })()}
 
-          {!(
-            result ||
-            externalHorizonSync.matrix ||
-            compareResult ||
-            stageTab === "horizons" ||
-            stageTab === "compare"
-          ) ? (
-            <div className="bt-empty-stage">
-              <TrendingUp size={32} aria-hidden="true" />
-              <h2>{running ? "正在回测…" : "选择标的与策略，开始历史回测"}</h2>
-              <p>点击右上角「运行回测」或按 <code>Ctrl+Enter</code>。</p>
-            </div>
-          ) : (
-            <>
-              {/* 顶部主视角分页：统一归属下方内容，消除「单次成绩单」与「多方案 PK / 多起点」口径错位 */}
+          <>
+            {/* 顶部主视角分页：统一归属下方内容，消除「单次成绩单」与「多方案 PK / 多起点」口径错位 */}
               <div className="bt-stage-tabs" role="tablist" aria-label="回测结果分析分页">
                 <button
                   type="button"
@@ -2516,6 +2492,13 @@ export function StrategyLab({
               </div>
 
               {/* 单次方案专属抬头、配方速览条与 4 张核心成绩单（仅在单次视角显示） */}
+              {!result && ["curve", "replay", "report"].includes(stageTab) && (
+                <div className="bt-empty-stage">
+                  <TrendingUp size={32} aria-hidden="true" />
+                  <h2>{running ? "正在回测…" : "选择标的与策略，开始历史回测"}</h2>
+                  <p>点击右上角「运行回测」或按 <code>Ctrl+Enter</code>。</p>
+                </div>
+              )}
               {result && (stageTab === "curve" || stageTab === "replay" || stageTab === "report") && (() => {
                 const availItems = result.items.filter((it) => it.available);
                 const uniqueStrats = new Set(availItems.map((it) => it.strategy_id));
@@ -2534,7 +2517,9 @@ export function StrategyLab({
                         <span className="bt-meta-pill tabular">
                           {result.start_date} ~ {result.end_date}（{result.trading_days} 个交易日）
                         </span>
-                        <span className="bt-meta-pill">单边费率 {result.cost_bps} bps</span>
+                        <span className="bt-meta-pill">{result.capital_summary?.fee_model === "fixed_bps"
+                          ? `单边费率 ${result.cost_bps} bps`
+                          : result.capital_summary?.fee_model_label ?? "费率见资金明细"}</span>
                         <span className="bt-meta-pill">
                           {WEIGHT_MODE_LABELS[result.weight_mode] ?? result.weight_mode} ·{" "}
                           {REBALANCE_LABELS[result.rebalance] ?? result.rebalance}
@@ -2687,9 +2672,9 @@ export function StrategyLab({
 
                       <article
                         className="bt-kpi-card"
-                        title={`胜率：盈利笔数占比；盈亏比：平均每笔盈利 ÷ 平均每笔亏损（>1.5 较佳）；手续费按单边 ${result.cost_bps} bps 估算`}
+                        title="胜率与盈亏比仅统计已平仓交易。逐笔买卖见下方模拟成交明细。"
                       >
-                        <div className="bt-kpi-label">买卖统计</div>
+                        <div className="bt-kpi-label">已平仓交易</div>
                         <div className="bt-kpi-value tabular">
                           {result.headline.trade_count}
                           <small> 笔</small>
@@ -2793,6 +2778,7 @@ export function StrategyLab({
                     reverse={reverse}
                     isMobile={isMobile}
                   />
+                  <ExecutionFills result={result} />
                 </>
               )}
 
@@ -2965,6 +2951,13 @@ export function StrategyLab({
               {stageTab === "horizons" && (
                 <HorizonMatrixView
                   api={api}
+                  executionSignature={JSON.stringify(executionExtras)}
+                  minWarmupBars={matrixWarmup}
+                  prepareExecution={() => {
+                    const p = submitSnapshot(buildPayload());
+                    if (!p) return null;
+                    return { ...executionExtras, items: p.items, initial_capital: p.initial_capital, cost_bps: p.cost_bps, slippage_bps: p.slippage_bps };
+                  }}
                   symbols={items.map((it) => it.symbol)}
                   items={items.map((it) => ({
                     ...it,
@@ -2972,7 +2965,7 @@ export function StrategyLab({
                   }))}
                   weightMode={weightMode}
                   rebalance={rebalance}
-                  includePortfolioRow={items.length >= 2}
+                  includePortfolioRow={portfolioRow ?? items.length >= 2}
                   strategyId={strategyId}
                   strategyName={
                     activeStrategy ? shortStrategyTitle(activeStrategy) : strategyId
@@ -2980,6 +2973,7 @@ export function StrategyLab({
                   strategyParams={strategyParams}
                   overlays={overlays}
                   defaultCostBps={costBps}
+                  capitalCurrency={capitalCurrency}
                   initialCapital={initialCapital}
                   feeModel={feeModel}
                   shareRounding={shareRounding}
@@ -3333,7 +3327,7 @@ export function StrategyLab({
                         className={proTab === "trades" ? "active" : ""}
                         onClick={() => setProTab("trades")}
                       >
-                        成交明细 ({result.trades.length})
+                        已平仓明细 ({result.trades.length})
                       </button>
                     </div>
                   </div>
@@ -3625,8 +3619,7 @@ export function StrategyLab({
 
               {/* 底部常驻透明边界声明 */}
               {result?.disclaimer && <footer className="bt-disclaimer">{result.disclaimer}</footer>}
-            </>
-          )}
+          </>
         </section>
       </div>
     </div>

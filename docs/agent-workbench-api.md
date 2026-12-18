@@ -1,8 +1,23 @@
-# 本机 Agent 脱敏接口与策略工作台使用指南（`agent-api-1.0.0` / `v1.7.0`）
+# 本机 Agent 脱敏接口与策略工作台使用指南（`agent-api-1.1.0` / `v1.7.4`）
 
 本文档面向本机运行的外部 AI Agent（如 Antigravity、Codex、Claude Code 或自定义 Python 脚本），说明如何通过 `127.0.0.1` 独立脱敏会话读取实盘行情/指标/宏观数据、编写并验证 Python 策略脚本，以及实时操控 SignalDesk「策略与回测」工作台并同步展示到浏览器。
 
 ---
+
+## v1.7.4 开发版的回测约束
+
+- 通过工作台发起单次或矩阵回测时，`capital_currency` 默认 `USD`。港股和沪深 A 股分别指定 `HKD` 和 `CNY`。混币、币种错配或 `session_mode="extended_24h"` 会返回 `available=false` 和原因。仅支持常规盘日线。
+- 同一计算最多执行一次，重复订阅共享结果。后台最多受理 32 个活跃任务，最多并行计算 4 项，脚本和独立因果检查共用 2 个沙箱槽位。任务列表按 `offset`、`limit` 分页返回最近 25 条完成历史，每页附上全部运行任务。取消时先显示“取消中”，最后一位订阅者退出后回收工作进程。
+- 在具有脚本运行权限的入口，`save_experiment=true` 命中缓存时仍能归档。同一计算、脚本文件、发起人和假设重复提交会复用实验 ID。直接调用脚本运行接口时可用不同的 `experiment_key` 显式另存。
+- 因果检查使用评价窗口内的多个截点与尾部量价扰动。请同时读取 `checked`、`passed`、`first_diff` 与 `limitations`，样本不足时无法验证。
+
+### 工作台同步与冲突处理
+
+1. 用独立客户端获取 Agent Cookie，再读 `GET /api/backtest/workbench/schema`。13 个动作各自列出 `fields`、`required` 和目标页。双页动作在脚本页使用 `script_fields`。完整枚举与范围见 `request`，初始值见 `execution_defaults` 和 `matrix_defaults`。基点为万分之一，`qty_step` 单位为股，嵌套费率的单位和上限见 `custom_fee_fields`。
+2. 内置和脚本页各有一份配置。未指定脚本来源的 `run_horizons` 默认使用内置页。续跑上一份脚本时传 `target_view="scripts"`。重新传入 `script_file` 或 `script_code` 会重置脚本覆盖，两者只能选一个。只改基点可单传 `cost_bps`，恢复跟随可在脚本页传 `cost_bps=null`。运行结果中的 `effective_config` 与 `config_sources` 分别记录生效值与来源。
+3. 读取 `GET /api/backtest/workbench` 的 `revision`，可在下一次提交时传 `expected_revision`。每次新操作选择独立的 `request_id`，最多 80 个字母、数字、下划线或连字符。原样重试复用同一结果。编号冲突、版本已变化或并发超过 16 个返回 HTTP 409。字段校验失败返回 422，动作不适用的字段返回 400，均检查 `detail`。HTTP 200 仍应检查 `ok`、`stale` 和 `result.reason`。
+4. 运行期间浏览器从 WebSocket 的 `workbench_meta.pending` 获取来源和目标。完成时，仅最新且版本仍匹配的操作可更新当前配置。过期结果标记 `stale=true`，按 `GET /api/backtest/workbench?request_id=...` 查原响应。最近 20 次完成的操作保留在服务进程内，移出或重启后返回 404。该机制不撤销已写入的实验。
+5. `navigate_to_backtest=false` 允许更新目标页，保留当前导航。用户编辑期间，页面提供“应用最新操作并继续同步”。局域网看板不接收工作台信息。浏览器后台任务的恢复参数只对本机管理会话开放。
 
 ## 1. 鉴权与最小权限安全边界
 
@@ -39,7 +54,7 @@
 | `POST /api/backtest/scripts/cached-lookup` | 零网络、零沙箱探测当前脚本与参数是否命中本地历史持久化仿真缓存 |
 | `GET / POST / DELETE /api/backtest/scripts/{filename}` | 读取、保存（`POST /api/backtest/scripts`）或删除本地 `.py` 脚本 |
 | `POST /api/backtest/run-python` | 在三层隔离沙箱运行本地 `.py` 或内联脚本（未传字段自动按「脚本 `CONFIG` > 系统默认 `$5,000 / longbridge / lot`」解析） |
-| `POST /api/backtest/check-causality` | 对 Python 脚本执行尾部截断零未来函数体检 |
+| `POST /api/backtest/check-causality` | 对 Python 脚本执行多点截断与尾部扰动体检 |
 | `POST /api/backtest/horizons` | 运行内置策略或 Python 脚本的多起点多周期矩阵 |
 | `POST /api/backtest/factor-audit` | 执行 16 项因子横截面 RankIC 与分板块集中度（HHI）归因 |
 | `GET / DELETE /api/backtest/experiments` & `POST /api/backtest/experiments/compare` | 查询/删除实验账本或拉起 2–4 轮实验同屏 PK |
@@ -106,7 +121,7 @@ with httpx.Client(base_url="http://127.0.0.1:8765", timeout=90, trust_env=False)
     # 1. 保存本地策略文件（写入 strategies/demo_mom.py）
     c.post("/api/backtest/scripts", json={"filename": "demo_mom.py", "code": CODE}).raise_for_status()
 
-    # 2. 先做尾部截断零未来函数体检
+    # 2. 先做多点截断与尾部扰动体检
     chk = c.post(
         "/api/backtest/workbench/action",
         json={
@@ -137,7 +152,26 @@ with httpx.Client(base_url="http://127.0.0.1:8765", timeout=90, trust_env=False)
     print("累计实验数:", len(exps["experiments"]))
 ```
 
-### 3.3 `curl` 最小验证命令
+### 3.3 幂等配置与版本检查
+
+```python agent-api-example:workbench_revision
+from uuid import uuid4
+import httpx
+
+with httpx.Client(base_url="http://127.0.0.1:8765", trust_env=False) as c:
+    c.get("/api/agent/bootstrap").raise_for_status()
+    path = "/api/backtest/workbench"
+    rev = c.get(path).json()["revision"]
+    body = dict(action="configure", actor="Demo", expected_revision=rev, request_id=uuid4().hex,
+                symbols=["NVDA.US"], initial_capital=5000, fee_model="fixed_bps",
+                cost_bps=25, navigate_to_backtest=False)
+    first = c.post(path + "/action", json=body)
+    first.raise_for_status()
+    assert first.json()["ok"] and not first.json()["stale"]
+    assert c.post(path + "/action", json=body).json()["revision"] == rev + 1
+```
+
+### 3.4 `curl` 最小验证命令
 
 ```bash
 # 1. 申请独立脱敏 agent 会话 Cookie（--noproxy 避免本机代理干扰 127.0.0.1）
@@ -164,7 +198,7 @@ curl -s --noproxy 127.0.0.1 -b sd_agent.cookie "http://127.0.0.1:8765/api/backte
 | `load_portfolio` | 按 `portfolio_id` 加载模拟策略组合 | 左侧立即载入标的与分股策略 |
 | `list_scripts` | 列出本地 `strategies/*.py` 与内置模板 | 返回脚本清单并更新顶部状态条 |
 | `run_python_script` | 在三层隔离子进程运行 `script_file` / `script_code`（含逐日成交反馈、自动因果体检与实验入账） | 切至脚本回测页，刷新收益/资金/权重/批次与自定义曲线 |
-| `check_causality` | 对脚本执行尾部截断零未来函数体检 | 返回 `passed` / 首次偏移日期与标的 |
+| `check_causality` | 对脚本执行多点截断与尾部扰动体检 | 返回 `passed` / 首次偏移日期与标的 |
 | `run_factor_audit` | 运行 16 因子横截面 RankIC 与分板块集中度（HHI）体检 | 自动切至「因子体检（`factors`）」页签 |
 | `compare_experiments` | 传入 `experiment_ids`（2–4 条）同屏 PK 对比 | 切至「实验 PK（`compare`）」并画图 |
 

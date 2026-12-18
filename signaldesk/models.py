@@ -294,7 +294,21 @@ class BacktestOverlayOptions(StrictModel):
         )
 
 
-class BacktestRequest(StrictModel):
+class ExecutionRequest(StrictModel):
+    @field_validator("custom_fee", mode="before", check_fields=False)
+    @classmethod
+    def _validate_fee(cls, value):
+        if value is None:
+            return None
+        from .execution import validate_custom_fee
+
+        cleaned, errors = validate_custom_fee(value)
+        if errors:
+            raise ValueError(errors[0]["message"])
+        return cleaned
+
+
+class BacktestRequest(ExecutionRequest):
     portfolio_id: str | None = None
     name: str = Field(default="", max_length=60)
     strategy_id: StrategyId = "wave_pullback"
@@ -323,6 +337,7 @@ class BacktestRequest(StrictModel):
     custom_sell_stamp_bps: float = Field(default=0.0, ge=0.0, le=200.0)
     custom_per_share_fee: float = Field(default=0.0, ge=0.0, le=5.0)
     custom_fee: dict[str, float] | None = None
+    capital_currency: Literal["USD", "HKD", "CNY"] = "USD"
     session_mode: SessionMode = "regular_daily"
 
     @model_validator(mode="after")
@@ -338,7 +353,7 @@ class BacktestCompareRequest(StrictModel):
     runs: list[BacktestRequest] = Field(min_length=2, max_length=4)
 
 
-class HorizonMatrixRequest(StrictModel):
+class HorizonMatrixRequest(ExecutionRequest):
     """多起点、多时间尺度回测矩阵请求（一次固定一套策略和一组参数，切换期限绝不重选参）。"""
 
     portfolio_id: str | None = None
@@ -371,6 +386,7 @@ class HorizonMatrixRequest(StrictModel):
     custom_sell_stamp_bps: float = Field(default=0.0, ge=0.0, le=200.0)
     custom_per_share_fee: float = Field(default=0.0, ge=0.0, le=5.0)
     custom_fee: dict[str, float] | None = None
+    capital_currency: Literal["USD", "HKD", "CNY"] = "USD"
     session_mode: SessionMode = "regular_daily"
 
     @model_validator(mode="after")
@@ -400,7 +416,7 @@ class PythonScriptSaveRequest(StrictModel):
     overwrite: bool = True
 
 
-class PythonStrategyRunRequest(StrictModel):
+class PythonStrategyRunRequest(ExecutionRequest):
     """bt-2.0.0 自由 Python 策略脚本运行请求（支持本地 .py 文件或内联代码，严格子进程沙箱 + 自动因果体检）。"""
 
     script_file: str | None = Field(default=None, max_length=80)
@@ -426,8 +442,10 @@ class PythonStrategyRunRequest(StrictModel):
     custom_sell_stamp_bps: float = Field(default=0.0, ge=0.0, le=200.0)
     custom_per_share_fee: float = Field(default=0.0, ge=0.0, le=5.0)
     custom_fee: dict[str, float] | None = None
+    capital_currency: Literal["USD", "HKD", "CNY"] = "USD"
     session_mode: SessionMode = "regular_daily"
     check_causality: bool = True
+    experiment_key: str = Field(default="", max_length=100)
     save_experiment: bool = True
     include_replay_symbol: str | None = None
 
@@ -482,10 +500,15 @@ WorkbenchActionKind = Literal[
 ]
 
 
-class BacktestWorkbenchActionRequest(StrictModel):
+class BacktestWorkbenchActionRequest(ExecutionRequest):
     """本机 Agent 操控「策略与回测」工作台的统一动作请求（严格本机可用，LAN 403，实时同步至前端界面）。"""
 
     action: WorkbenchActionKind
+    request_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,80}$")
+    expected_revision: int | None = Field(default=None, ge=0)
+    target_view: Literal["builtin", "scripts"] | None = None
+    include_portfolio_row: bool | None = None
+    compute_marginal_overlays: bool | None = None
     actor: str = Field(default="Agent", min_length=1, max_length=40)
     note: str = Field(default="", max_length=240)
     navigate_to_backtest: bool = True
@@ -525,6 +548,7 @@ class BacktestWorkbenchActionRequest(StrictModel):
     custom_sell_stamp_bps: float | None = Field(default=None, ge=0.0, le=200.0)
     custom_per_share_fee: float | None = Field(default=None, ge=0.0, le=5.0)
     custom_fee: dict[str, float] | None = None
+    capital_currency: Literal["USD", "HKD", "CNY"] | None = None
     session_mode: SessionMode | None = None
     script_file: str | None = Field(default=None, max_length=80)
     script_code: str | None = Field(default=None, max_length=60_000)

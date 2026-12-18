@@ -7,15 +7,14 @@ from datetime import datetime, time, timezone
 from unittest.mock import patch
 
 import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 
 from signaldesk.app import create_app
 from signaldesk.backtest import (
     STRATEGY_CATALOG,
-    prepare_symbol_data,
     run_backtest,
     run_horizon_matrix,
-    run_single_asset_strategy,
 )
 from signaldesk.calendar import NY
 from signaldesk.demo import make_bars, make_benchmark_bars
@@ -102,6 +101,7 @@ def test_wave_trend_confirmed_only_voting_matches_rolling():
 # ---------------------------------------------------------------------------
 # 4. 宏观看板 vs 滚动口径一致性 + 缺数不视为风险解除
 # ---------------------------------------------------------------------------
+@pytest.mark.slow
 def test_macro_dashboard_vs_rolling_parity_and_missing_data_honesty():
     rules = RuleSettings()
     fred = demo_fred_bundle(NOW)
@@ -207,6 +207,7 @@ def test_high_52w_full_252_warmup_and_spy_self_residual_note():
 # ---------------------------------------------------------------------------
 # 5. 多起点多周期回测引擎：零前视、单格等价、滚动/不重叠、未入场与数据不足口径
 # ---------------------------------------------------------------------------
+@pytest.mark.slow
 def test_horizon_matrix_equivalence_zero_lookahead_and_missing_states():
     rules = RuleSettings()
     aapl_bars = make_bars("AAPL.US", "day", NOW)
@@ -233,34 +234,25 @@ def test_horizon_matrix_equivalence_zero_lookahead_and_missing_states():
     assert summary["comparable_count"] + summary["missing_count"] == summary["total_cells"]
     assert "滚动" in res_roll["overlapping_warning"]
 
-    # 逐格对齐单次 run_single_asset_strategy
-    aapl_prep = prepare_symbol_data("AAPL.US", frames["AAPL.US"], need_wave=True, need_levels=False, need_academic=False)
-    assert aapl_prep is not None
     first_cell = next(c for c in res_roll["rows"][0]["cells"] if c["status"] != "missing")
-    rs = run_single_asset_strategy(
-        aapl_prep,
-        "wave_pullback",
-        cost_bps=10.0,
-        start_date=first_cell["start_date"],
-        end_date=first_cell["end_date"],
-    )
-    rb = run_single_asset_strategy(
-        aapl_prep,
-        "buy_and_hold",
-        cost_bps=10.0,
-        start_date=first_cell["start_date"],
-        end_date=first_cell["end_date"],
-    )
-    assert abs(round((rs["equity"][-1] - 1.0) * 100.0, 2) - first_cell["strategy_return_pct"]) <= 1e-9
-    assert abs(round((rb["equity"][-1] - 1.0) * 100.0, 2) - first_cell["hold_return_pct"]) <= 1e-9
+    single = run_backtest(BacktestRequest(
+        items=[StrategyPortfolioItem(symbol="AAPL.US", weight=1.0)],
+        strategy_id=req_roll.strategy_id, rebalance=req_roll.rebalance,
+        start_date=first_cell["start_date"], end_date=first_cell["end_date"],
+    ), frames)
+    assert single["headline"]["total_return_pct"] == first_cell["strategy_return_pct"]
+    assert single["headline"]["buy_hold_total_return_pct"] == first_cell["hold_return_pct"]
+    assert single["headline"]["max_drawdown_pct"] == first_cell["strategy_max_dd_pct"]
+    assert len(single["fill_trades"]) == first_cell["fill_count"]
+    assert single["capital_summary"]["total_cost"] == first_cell["total_cost"]
+    assert single["capital_summary"]["ending_cash"] == first_cell["ending_cash"]
 
-    # 不重叠窗口数严格少于滚动窗口
     res_disj = run_horizon_matrix(req_roll.model_copy(update={"window_mode": "disjoint"}), frames)
     assert res_disj["available"] is True
     assert res_disj["summary"]["month_count"] < res_roll["summary"]["month_count"]
 
     # 零未来泄露检验：篡改首窗结束日之后的全部未来行情，首窗结果必须完全不变
-    cut_idx = aapl_prep.dates.index(first_cell["end_date"]) + 1
+    cut_idx = [str(bar["timestamp"])[:10] for bar in aapl_bars].index(first_cell["end_date"]) + 1
     mut_aapl = enrich(_perturb_bars(aapl_bars, cut_idx, "spike"), "day", NOW, rules, US)
     res_mut = run_horizon_matrix(req_roll, {"AAPL.US": mut_aapl, "MSFT.US": frames["MSFT.US"]})
     mut_first = next(
@@ -291,7 +283,7 @@ def test_horizon_matrix_equivalence_zero_lookahead_and_missing_states():
         strategy_id="wave_pullback",
         horizon_months=6,
         window_mode="disjoint",
-        start_date=aapl_prep.dates[10],
+        start_date=str(aapl_bars[10]["timestamp"])[:10],
         min_warmup_bars=252,
     )
     res_early = run_horizon_matrix(early_req, frames)
@@ -305,7 +297,8 @@ def test_horizon_matrix_equivalence_zero_lookahead_and_missing_states():
 # ---------------------------------------------------------------------------
 # 6. API 端到端测试：多起点矩阵缓存、分股组合命名、历史 SQLite 兼容、LAN 403 门禁
 # ---------------------------------------------------------------------------
-def test_api_horizon_matrix_legacy_compat_and_lan_403(tmp_path):
+@pytest.mark.slow
+def test_api_horizon_matrix_legacy_compat(tmp_path):
     app = create_app(directory=tmp_path, background=False)
 
     with TestClient(app) as client:
@@ -416,24 +409,16 @@ def test_api_horizon_matrix_legacy_compat_and_lan_403(tmp_path):
         assert loaded_legacy["default_strategy_id"] == "wave_pullback"
         assert loaded_legacy["items"][0]["strategy_id"] is None
 
-    # 5) 局域网只读客户端访问多起点接口必须返回 403
-    app_lan = create_app(directory=tmp_path, background=False, lan=True)
-    with TestClient(app_lan, client=("192.168.1.88", 50000), base_url="http://192.168.1.88:8765") as lan_client:
-        r2 = lan_client.post("/api/backtest/horizons", json={"symbols": ["NVDA.US"]})
-        assert r2.status_code == 403
-
 
 # ---------------------------------------------------------------------------
 # 9. 本机 Agent 策略工作台操控接口、页面联动状态与 LAN 403 门禁
 # ---------------------------------------------------------------------------
-def test_workbench_agent_control_api_sync_and_lan_403(tmp_path):
-    app = create_app(directory=tmp_path, background=False)
+def test_workbench_schema_initial_state_and_lan_403(tmp_path):
+    app = create_app(directory=tmp_path, background=False, lan=True)
 
     with TestClient(app) as client:
         assert client.get("/api/bootstrap").status_code == 200
-        before_portfolio = app.state.monitor.store.get("portfolio:demo")
 
-        # 1) 能力描述与初始状态
         schema_resp = client.get("/api/backtest/workbench/schema")
         assert schema_resp.status_code == 200
         schema = schema_resp.json()
@@ -448,133 +433,26 @@ def test_workbench_agent_control_api_sync_and_lan_403(tmp_path):
         assert init_state["revision"] == 0
         assert init_state["actions"] == []
 
-        # 2) 配置参数
-        r_cfg = client.post(
-            "/api/backtest/workbench/action",
-            json={
-                "action": "configure",
-                "actor": "Antigravity",
-                "note": "准备多股组合参数",
-                "symbols": ["NVDA.US", "MSFT.US"],
-                "strategy_id": "wave_pullback",
-            },
-        )
-        assert r_cfg.status_code == 200
-        assert r_cfg.json()["ok"] is True
-        assert r_cfg.json()["revision"] == 1
+        # 使用同一应用测试已配对和未配对的 LAN 权限，避免重复启动。
+        host = "http://192.168.1.88:8765"
+        headers = {"Origin": host}
+        pair_code = client.post("/api/lan/pair-code").json()["pair"]["code"]
 
-        # 3) 执行单次回测并检查 /api/dashboard 携带轻量 workbench_meta
-        r_bt = client.post(
-            "/api/backtest/workbench/action",
-            json={
-                "action": "run_backtest",
-                "actor": "Codex",
-                "note": "回测 NVDA 波浪回踩",
-                "symbols": ["NVDA.US"],
-                "strategy_id": "wave_pullback",
-                "active_tab": "replay",
-            },
-        )
-        assert r_bt.status_code == 200
-        bt_payload = r_bt.json()
-        assert bt_payload["ok"] is True
-        assert bt_payload["result"]["available"] is True
-        assert bt_payload["workbench_meta"]["last_actor"] == "Codex"
-        assert bt_payload["workbench_meta"]["active_tab"] == "replay"
-        assert bt_payload["workbench_meta"]["navigate_requested"] is True
-
-        dash = client.get("/api/dashboard").json()
-        assert dash["workbench_meta"]["revision"] == bt_payload["revision"]
-        assert dash["workbench_meta"]["last_action"] == "run_backtest"
-
-        # 4) 执行多起点回测矩阵（自动切至 horizons 页签）
-        r_hm = client.post(
-            "/api/backtest/workbench/action",
-            json={
-                "action": "run_horizons",
-                "actor": "Antigravity",
-                "symbols": ["NVDA.US", "AAPL.US"],
-                "strategy_id": "wave_pullback",
-                "horizon_months": 12,
-                "horizon_window_mode": "rolling",
-            },
-        )
-        assert r_hm.status_code == 200
-        hm_payload = r_hm.json()
-        assert hm_payload["ok"] is True
-        assert hm_payload["result"]["available"] is True
-        assert hm_payload["workbench_meta"]["active_tab"] == "horizons"
-
-        # 5) 多方案 PK（连续加入 2 套自动对比并切到 compare）+ 清空 PK
-        r_pk1 = client.post(
-            "/api/backtest/workbench/action",
-            json={"action": "add_to_compare", "name": "波浪回踩", "symbols": ["NVDA.US"], "strategy_id": "wave_pullback"},
-        )
-        assert r_pk1.status_code == 200
-        assert r_pk1.json()["ok"] is True
-
-        r_pk2 = client.post(
-            "/api/backtest/workbench/action",
-            json={
-                "action": "add_to_compare",
-                "name": "均线趋势",
-                "symbols": ["NVDA.US"],
-                "strategy_id": "ma200_trend",
-            },
-        )
-        assert r_pk2.status_code == 200
-        assert r_pk2.json()["ok"] is True
-        assert r_pk2.json()["result"]["available"] is True
-        assert r_pk2.json()["workbench_meta"]["active_tab"] == "compare"
-
-        # 6) 切换视图 + 保存/加载模拟组合（零污染实盘/演示自选）+ 清空日志
-        r_save = client.post(
-            "/api/backtest/workbench/action",
-            json={"action": "save_portfolio", "name": "Agent 验证组合"},
-        )
-        assert r_save.status_code == 200
-        saved_id = r_save.json()["result"]["portfolio"]["id"]
-        assert saved_id
-
-        r_load = client.post(
-            "/api/backtest/workbench/action",
-            json={"action": "load_portfolio", "portfolio_id": saved_id},
-        )
-        assert r_load.status_code == 200
-        assert r_load.json()["ok"] is True
-
-        r_tab = client.post(
-            "/api/backtest/workbench/action",
-            json={"action": "switch_tab", "active_tab": "report"},
-        )
-        assert r_tab.status_code == 200
-        assert r_tab.json()["workbench_meta"]["active_tab"] == "report"
-
-        r_clear_pk = client.post(
-            "/api/backtest/workbench/action",
-            json={"action": "clear_compare"},
-        )
-        assert r_clear_pk.status_code == 200
-
-        wb_full = client.get("/api/backtest/workbench").json()
-        assert wb_full["last_backtest"]["available"] is True
-        assert wb_full["last_horizons"]["available"] is True
-        assert len(wb_full["actions"]) >= 8
-        assert app.state.monitor.store.get("portfolio:demo") == before_portfolio
-
-        r_clr = client.post("/api/backtest/workbench/clear-log")
-        assert r_clr.status_code == 200
-        assert client.get("/api/backtest/workbench").json()["actions"] == []
-
-    # 7) LAN 严格门禁：4 个工作台端点全部 403，且 _for_lan 剥离 workbench_meta
-    app_lan = create_app(directory=tmp_path, background=False, lan=True)
-    host = "http://192.168.1.88:8765"
-    headers = {"Origin": host}
-    with TestClient(app_lan) as local_client:
-        assert local_client.get("/api/bootstrap").status_code == 200
-        pair_code = local_client.post("/api/lan/pair-code").json()["pair"]["code"]
-
-        lan_client = TestClient(app_lan, client=("192.168.1.88", 50000), base_url=host)
+        lan_client = TestClient(app, client=("192.168.1.88", 50000), base_url=host)
+        assert lan_client.post("/api/backtest/horizons", json={"symbols": ["NVDA.US"]}).status_code == 403
+        for path in ("scripts", "run-python/jobs", "jobs", "experiments"):
+            assert lan_client.get(f"/api/backtest/{path}").status_code == 403, path
+        script = {"script_code": "def on_bar(c): return {}"}
+        for path, body in {
+            "scripts": {"filename": "a.py", "code": script["script_code"]},
+            "run-python": script,
+            "run-python/start": script,
+            "jobs/start": {"kind": "factor_audit", "payload": {}},
+            "check-causality": script,
+            "factor-audit": {},
+            "experiments/compare": {"experiment_ids": ["a", "b"]},
+        }.items():
+            assert lan_client.post(f"/api/backtest/{path}", json=body, headers=headers).status_code == 403, path
         assert lan_client.get("/api/backtest/workbench").status_code == 403
         assert lan_client.get("/api/backtest/workbench/schema").status_code == 403
         assert (

@@ -1,6 +1,14 @@
 # SignalDesk
 
-当前正式发布版本为 **v1.7.1**（2026-12-17），在首个正式大版本 `v1.0.0` 基础上合并交付阶段 1–7 与阶段 7.6 补丁，包含美股、港股和沪深 A 股看板、本地缓存、局域网只读访问、策略与回测工作台及本机 Agent 脱敏接口。
+**当前正式版 [v1.7.5](https://github.com/chocolate875/SignalDesk/releases/tag/v1.7.5)** · 2026-12-18 · [查看自 v1.7.1 以来的全部改动](https://github.com/chocolate875/SignalDesk/compare/v1.7.1...v1.7.5)
+
+### 本次更新
+
+- **回测结果更容易核对。** 内置单次回测、多起点矩阵和买入持有基准共用逐日账本。内置与脚本回测都能在收益页展开逐笔模拟成交。美股、港股、沪深 A 股分别按 USD、HKD、CNY 回测。
+- **并发回测与缓存。** 相同请求共享一次计算，取消一个任务不会中断其他订阅者。清理缓存后，旧任务不能把结果写回。容量提醒按实际存储的 JSON 字节数判断。
+- **Agent 工作台。** 按请求编号跟踪操作，保护本地草稿，避免过期结果覆盖新配置。脚本因果检查复用已转换的指标数据，各组扰动样本保持独立。
+
+[回测与缓存口径](docs/signals.md#回测一致性与缓存) · [Agent 联动验收](docs/verification.md#v174-工作台联动) · [性能与测试记录](docs/verification.md#v175-测试精简与基础性能优化)
 
 [版本号规范与路线图](TODO.md#版本号规范)按整数阶段排列。阶段 8（`v1.8.0`）规划选股工作台。正式发布以 `main` 上的 Git 标签为准。
 
@@ -22,7 +30,7 @@
 *策略与回测：10 套内置策略、多起点矩阵与多方案 PK，以及累计收益与最大回撤对照。*
 
 ![脚本回测：Python 自定义分批建仓脚本](docs/screenshots/script-lab.png)
-*脚本回测：本地 `.py` 策略三层隔离沙箱运行、零未来函数体检与逐日分批成交反馈。*
+*脚本回测：本地 `.py` 策略三层隔离沙箱运行、因果抽查与逐日分批成交反馈。*
 
 ---
 
@@ -31,7 +39,7 @@
 - **多市场看盘与多端适配**：美股 / 港股 / 沪深 A 股只读看盘（支持浅色 / 深色 / 跟随系统与红绿涨跌切换），顶栏一键切换 **`[ 看盘与指标 | 策略与回测 ]`**，移动端自动切换底部导航与抽屉弹层；前复权 K 线内置 126 日筹码分布、中级波浪通道、共振突破/防守位与「收盘确认 ↔ 最新行情试算」双口径切换，右栏 7 大研判模块支持自定义显隐与拖拽排序。
 - **因果指标与多维研判（`fusion-2.0.0`）**：融合趋势/动量/平滑量价、残差动量、FIP、Yang-Zhang 波动率、`MAX5`、Amihud 等严格因果学术因子；支持正股 vs ETF/杠杆基金智能分流、亏损公司（`PE <= 0`）分层估值风控与动态风险预算（完整公式见 [docs/signals.md](docs/signals.md)）。
 - **宏观水位、板块热力与黑天鹅防御（`macro-1.2.0`）**：免 Key 接入 16 条 FRED 序列（含 `VIX/VIX3M` 与 `DTB3`）、11 大 GICS 板块热力轮动、跨资产冲击定性与组合同源风险诊断，叠加盘外动态（`ext-1.0.0`）与单日巨震冷静期护栏。
-- **独立「策略与回测」工作台与自由 Python 引擎（`bt-2.0.0`）**：分为「策略回测」与「脚本回测」双独立子工作台，默认统一采用 **\$5,000 初始资金、长桥香港官方费率（`longbridge` / `longbridge_promo`）与整股/整手取整（`lot`，默认不买碎股）**；内置 10 套策略、7 项增强层、多起点矩阵、多方案 PK 与 **16 因子分板块集中度体检**；支持直接编写本地 `.py` 策略（`strategies/`），提供「根据脚本」逐字段配置、自定义费率、逐日成交反馈分批建仓/退出（`orders` + `ctx.tranches`）、三层隔离沙箱、自动零未来函数体检、实验账本与编辑器内置离线[开发手册](docs/python-strategy-guide.md)。
+- **独立「策略与回测」工作台与自由 Python 引擎（`bt-2.0.1`）**：分为「策略回测」与「脚本回测」双独立子工作台，默认统一采用 **\$5,000 初始资金、长桥香港官方费率（`longbridge` / `longbridge_promo`）与整股/整手取整（`lot`，默认不买碎股）**；内置 10 套策略、7 项增强层、多起点矩阵、多方案 PK 与 **16 因子分板块集中度体检**；支持直接编写本地 `.py` 策略（`strategies/`），提供「根据脚本」逐字段配置、自定义费率、逐日成交反馈分批建仓/退出（`orders` + `ctx.tranches`）、三层隔离沙箱、多点截断与量价扰动抽查、实验账本与编辑器内置离线[开发手册](docs/python-strategy-guide.md)。
 - **长桥额度治理与免代理多源历史底座（`hist-1.0.0`）**：T0–T3 四级历史预算与跨月冷标的冻结，内置东方财富主 + 腾讯热备免代理前复权源分流宏观 ETF、港/A 股与全部回测临时标的（`backtest-live-fwd-v3` 彻底零长桥消耗），严守单标不跨源混拼与收盘因果门禁。
 - **本机 Agent 脱敏接口与可选扩展**：提供独立 `GET /api/agent/bootstrap` 脱敏作用域（在「设置 → Agent 接口」一键启停），允许本机外部 Agent 读取实盘行情/指标/宏观与操控全部回测工作台，同时彻底屏蔽资金量/持仓隐私并拦截设置/自选/下单写操作（详见 [docs/agent-workbench-api.md](docs/agent-workbench-api.md)）；另可选开启局域网只读配对与 QQ 官方机器人通知。
 
@@ -49,16 +57,17 @@ SignalDesk/
 │   ├── launcher.py          # Windows 单实例启停与健康探测守护器
 │   ├── app.py               # FastAPI 路由、WebSocket 即时推送、本机 Agent 脱敏作用域与策略工作台接口
 │   ├── lan.py               # 局域网私有网卡热启停监听、一次性短码配对与 30 天设备记忆
+│   ├── computation.py       # 计算并发上限、相同请求合并与取消信号
 │   ├── service.py           # 核心监控服务 Monitor、缓存协同与实时试算引擎
 │   ├── models.py            # StrictModel 数据契约与配置模型
 │   ├── security.py          # DPAPI/Fernet 加密凭据库与 safe_snapshot 脱敏白名单
 │   ├── storage.py           # SQLite WAL 持久化存储
 │   ├── providers.py         # LongPort 只读行情/持仓/自选接口与双网关测速回退
 │   ├── history_sources.py   # hist-1.0.0 长桥四级额度治理与东方财富/腾讯免代理前复权历史源（回测强制零长桥）
-│   ├── execution.py         # bt-2.0.0 逐日成交反馈账本（PortfolioLedger）、长桥官方费率、自定义费率、整手/精确碎股与 Amihud 滑点
-│   ├── backtest.py          # bt-2.0.0 零未来函数策略回测（10 套内置策略含横截面轮动）、多起点矩阵、7 项增强层与多组合 PK
-│   ├── script_runner.py     # bt-2.0.0 本地 .py 策略脚本管理、「根据脚本」配置解析、AST 白名单、因果体检与多起点调度
-│   ├── _script_worker.py    # bt-2.0.0 隔离短生命周期子进程沙箱（sys.addaudithook + 逐日反馈 BarContext）
+│   ├── execution.py         # bt-2.0.1 逐日成交反馈账本（PortfolioLedger）、长桥官方费率、自定义费率、整手/精确碎股与 Amihud 滑点
+│   ├── backtest.py          # bt-2.0.1 零未来函数策略回测（10 套内置策略含横截面轮动）、多起点矩阵、7 项增强层与多组合 PK
+│   ├── script_runner.py     # bt-2.0.1 本地 .py 策略脚本管理、「根据脚本」配置解析、AST 白名单、因果体检与多起点调度
+│   ├── _script_worker.py    # bt-2.0.1 隔离短生命周期子进程沙箱（sys.addaudithook + 逐日反馈 BarContext）
 │   ├── indicators.py        # fusion-2.0.0 技术指标与三维平滑结构评分
 │   ├── factors.py           # 严格因果学术因子引擎（残差动量 / FIP / Yang-Zhang / MAX5 等）
 │   ├── factor_eval.py       # 16 因子纯 NumPy 矩阵化因果体检与分板块 RankIC / HHI 集中度归因（CLI: signaldesk-eval）
@@ -80,7 +89,7 @@ SignalDesk/
 │   └── setup.ps1            # 一键初始化 uv 锁定环境并构建前端静态资源
 ├── docs/
 │   ├── screenshots/           # README 界面预览截图（看盘 / 策略回测 / 脚本回测）
-│   ├── python-strategy-guide.md # bt-2.0.0 Python 策略开发手册（含 6 套可运行示例，编辑器内可离线查阅）
+│   ├── python-strategy-guide.md # bt-2.0.1 Python 策略开发手册（含 6 套可运行示例，编辑器内可离线查阅）
 │   ├── agent-workbench-api.md # agent-api-1.0.0 本机 Agent 脱敏接口与策略工作台操控指南
 │   ├── signals.md           # 算子、fusion-2.0.0 公式、学术因子、宏观与回测口径字典
 │   ├── research.md          # 量化文献调研与本机 75 股 / 9,307 截面因果回放实证报告
@@ -180,9 +189,12 @@ uv sync --frozen
 npm --prefix frontend ci
 npm --prefix frontend run build
 
-# 运行代码静态检查与全量单元测试
-uv run ruff check signaldesk tests
-uv run pytest -q
+# 静态检查与日常快速回归
+uv run --frozen ruff check signaldesk tests scripts/check_commits.py
+uv run --frozen pytest -q -m "not slow"
+
+# 发布或高风险改动直接运行全量，包含快速集
+uv run --frozen pytest -q
 
 # 启动无界面本机开发/实盘服务
 uv run signaldesk --headless --port 8765

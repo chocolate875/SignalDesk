@@ -64,6 +64,7 @@ def _assert_series_equal_prefix(s1: pd.Series, s2: pd.Series, cut: int, label: s
         assert bool(np.all(both_nan | same_val)), f"{label} 在截断点 {cut} 之前发生数值偏移"
 
 
+@pytest.mark.slow
 def test_rolling_wave_and_levels_prefix_invariance_and_endpoint_consistency():
     """破坏性零未来函数测试：rolling_wave_trend_signals 与 rolling_price_levels。"""
     rules = RuleSettings()
@@ -122,6 +123,7 @@ def test_rolling_wave_and_levels_prefix_invariance_and_endpoint_consistency():
                 _assert_series_equal_prefix(full_levels[col], m_levels[col], cut, f"levels.{col}({mode})")
 
 
+@pytest.mark.slow
 def test_rolling_academic_panel_consistency_and_prefix_invariance():
     """rolling_academic_panel 末行与 compute_academic_factors 一致且零未来泄露。"""
     rules = RuleSettings()
@@ -163,6 +165,7 @@ def test_rolling_academic_panel_consistency_and_prefix_invariance():
         _assert_series_equal_prefix(panel[col], m_panel[col], cut, f"academic.{col}")
 
 
+@pytest.mark.slow
 def test_rolling_macro_regime_release_time_and_prefix_invariance():
     """rolling_macro_regime 严格按发布时刻截断且尾部篡改零泄露。"""
     rules = RuleSettings()
@@ -236,6 +239,7 @@ def _prefix_invariance_bundles():
 
 
 @pytest.mark.parametrize("strategy_id", [item["id"] for item in STRATEGY_CATALOG])
+@pytest.mark.slow
 def test_all_strategies_prefix_invariance_zero_lookahead(strategy_id: str, _prefix_invariance_bundles):
     """最高红线门禁：全部 6+1+2 套策略 + 全开 7 项学术宏观增强，尾部删除/暴涨10x/暴跌90% 100% 比特一致。"""
     prep_full, macro_map, perturbed = _prefix_invariance_bundles
@@ -298,8 +302,9 @@ def test_buy_and_hold_accounting_identity_and_overnight_gap_stop():
     )
     bt_cash = run_backtest(req_cash, {"MSFT.US": frame})
     assert bt_cash["available"] is True
-    assert bt_cash["cash_reserve_pct"] == 40.0
     expected_port = 0.40 + 0.60 * expected_nav
+    assert bt_cash["weights_history"][-1]["cash"] == 2000
+    assert bt_cash["cash_reserve_pct"] == round(40.0 / expected_port, 1)
     assert math.isclose(bt_cash["equity_curve"][-1]["strategy"], round(expected_port, 4), abs_tol=1e-4)
 
     # 3) 隔夜暴跌跳空穿年线止损：必须按真实 T+1 开盘价成交，绝不能按收盘价或均线价成交
@@ -327,6 +332,7 @@ def test_buy_and_hold_accounting_identity_and_overnight_gap_stop():
     assert first_exit["exit_price"] == 98.0  # 严格按 T+1 真实低开价 98.0 成交，诚实承担跳空损耗
 
 
+@pytest.mark.slow
 def test_portfolio_rebalance_inv_vol_prefix_invariance_and_compare():
     """多股组合（波动率倒数配权 + 月度再平衡）零未来函数校验与多方案同屏 PK 对比。"""
     rules = RuleSettings()
@@ -395,6 +401,7 @@ def test_portfolio_rebalance_inv_vol_prefix_invariance_and_compare():
     assert len(cmp["series"]) == 2
 
 
+@pytest.mark.slow
 def test_backtest_api_portfolios_isolation_cache_clear_and_lan_boundary(tmp_path):
     """验证回测 API、模拟组合与实盘隔离、缓存清理不碰实盘、LAN 403 与标准化 AI 复核契约。"""
     app = create_app(tmp_path, background=False, lan=True)
@@ -534,11 +541,7 @@ def test_audit_regressions_spy_gap_cross_market_rebal_cost_scale_and_sortino():
         cost_bps=10.0,
     )
     bt_xm = run_backtest(req_xm, {"NVDA.US": frame_us, "00700.HK": frame_hk})
-    assert bt_xm["available"] is True
-    # 期末两市场权重都应健康维持在 35%~65% 附近，绝不会被单边休市清零
-    w_map = {it["symbol"]: it["weight_pct"] for it in bt_xm["items"]}
-    assert 30.0 <= (w_map["NVDA.US"] or 0.0) <= 70.0
-    assert 30.0 <= (w_map["00700.HK"] or 0.0) <= 70.0
+    assert not bt_xm["available"] and "跨币种" in bt_xm["reason"]
 
     # 3) 部分仓位持仓期间隔夜跳空不得每日虚增换手；cost_drag_pct 不得被净值倍数放大
     prep = prepare_symbol_data("NVDA.US", frame_us, spy_frame=spy_frame, need_academic=True)

@@ -50,7 +50,7 @@ class QQOfficial:
 
     def __init__(self, vault: Vault, settings: QQSettings, client: httpx.AsyncClient | None = None):
         self.vault, self.settings = vault, settings
-        self.client = client or httpx.AsyncClient(timeout=12, trust_env=False)
+        self.client = client
         self.access_token = ""
         self.expires_at = 0.0
         self._lock = asyncio.Lock()
@@ -86,6 +86,9 @@ class QQOfficial:
         async with self._lock:
             if not force and self.access_token and time.monotonic() < self.expires_at - 50:
                 return self.access_token
+            # 仅首次投递加载证书。复用令牌锁，避免并发重复初始化或阻塞看板。
+            if self.client is None:
+                self.client = await asyncio.to_thread(httpx.AsyncClient, timeout=12, trust_env=False)
             credentials = self.vault.load("qq")
             response = await self.client.post(
                 f"{self.API}/app/getAppAccessToken",
@@ -282,4 +285,5 @@ class NotificationDispatcher:
             await asyncio.sleep(1)
 
     async def close(self):
-        await self.qq.client.aclose()
+        if self.qq.client is not None:
+            await self.qq.client.aclose()

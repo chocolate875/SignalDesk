@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime
 
 import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 
 from signaldesk.app import create_app
@@ -290,6 +291,7 @@ def test_api_macro_bootstrap_privacy_and_no_rating_interference(tmp_path):
         assert rating_after == rating_before
 
 
+@pytest.mark.slow
 def test_sector_heatmap_breadth_narrow_leadership_and_style_rotation(tmp_path):
     from signaldesk.macro import MACRO_SECTOR_ETFS
 
@@ -368,6 +370,7 @@ def test_sector_heatmap_breadth_narrow_leadership_and_style_rotation(tmp_path):
         assert "style" in agent_macro["sectors"]
 
 
+@pytest.mark.slow
 def test_vix_term_structure_inversion_and_cross_asset_shock_regimes(tmp_path):
     from signaldesk.macro import MACRO_RULE_VERSION, compute_cross_asset_shock
 
