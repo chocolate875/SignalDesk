@@ -9632,7 +9632,11 @@ html.theme-switching *::after {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 5px;
+}
+
+.bt-result-title .bt-meta-pill {
+  padding-inline: 6px;
 }
 
 .bt-result-title h2 {

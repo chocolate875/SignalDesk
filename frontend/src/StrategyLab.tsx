@@ -30,6 +30,7 @@ import { ExecutionFills } from "./ExecutionFills";
 import { HorizonMatrixView } from "./HorizonMatrixView";
 import { SignalReplayChart } from "./SignalReplayChart";
 import WeightStackChart from "./WeightStackChart";
+import { SHORT_FEE_LABELS } from "./types";
 import type {
   BacktestCatalog,
   BacktestCompareResult,
@@ -118,6 +119,9 @@ const REBALANCE_LABELS: Record<RebalanceFreq, string> = {
   monthly: "月度再平衡",
   quarterly: "季度再平衡",
 };
+
+const SHORT_WEIGHT_LABELS: Record<WeightMode, string> = { equal: "等权", custom: "自定权重", inv_vol: "波动率倒数" };
+const SHORT_REBALANCE_LABELS: Record<RebalanceFreq, string> = { none: "不再平衡", monthly: "月调仓", quarterly: "季调仓" };
 
 const STRATEGY_SHORT_NAMES: Record<string, string> = {
   wave_pullback: "波浪回踩",
@@ -283,6 +287,10 @@ function normalizeTickerInput(raw: string): string {
     return s.startsWith("6") || s.startsWith("9") ? `${s}.SH` : `${s}.SZ`;
   }
   return `${s}.US`;
+}
+
+function compactDate(iso: string) {
+  return iso.slice(2).replaceAll("-", ".");
 }
 
 function parseIsoDate(iso: string): Date | null {
@@ -2507,6 +2515,12 @@ export function StrategyLab({
                   isMixedStrat && (!result.name || result.name === result.strategy_name)
                     ? activePortfolio?.name || `分股策略组合（${availItems.length}只）`
                     : result.name;
+                const capital = result.capital_summary;
+                const weightLabel = WEIGHT_MODE_LABELS[result.weight_mode] ?? result.weight_mode;
+                const rebalanceLabel = REBALANCE_LABELS[result.rebalance] ?? result.rebalance;
+                const feeLabel = capital?.fee_model === "fixed_bps"
+                  ? `单边 ${result.cost_bps} bps`
+                  : SHORT_FEE_LABELS[capital?.fee_model ?? ""] ?? capital?.fee_model_label ?? "费率见明细";
                 const visibleItems = recipeExpanded ? availItems : availItems.slice(0, 5);
                 const hiddenCount = Math.max(0, availItems.length - visibleItems.length);
                 return (
@@ -2514,22 +2528,23 @@ export function StrategyLab({
                     <header className="bt-result-header">
                       <div className="bt-result-title">
                         <h2>{displayTitle}</h2>
-                        <span className="bt-meta-pill tabular">
-                          {result.start_date} ~ {result.end_date}（{result.trading_days} 个交易日）
+                        <span
+                          className="bt-meta-pill tabular"
+                          title={`${result.start_date} 至 ${result.end_date}，共 ${result.trading_days} 个交易日`}
+                        >
+                          {compactDate(result.start_date)}–{compactDate(result.end_date)} · {result.trading_days}日
                         </span>
-                        <span className="bt-meta-pill">{result.capital_summary?.fee_model === "fixed_bps"
-                          ? `单边费率 ${result.cost_bps} bps`
-                          : result.capital_summary?.fee_model_label ?? "费率见资金明细"}</span>
-                        <span className="bt-meta-pill">
-                          {WEIGHT_MODE_LABELS[result.weight_mode] ?? result.weight_mode} ·{" "}
-                          {REBALANCE_LABELS[result.rebalance] ?? result.rebalance}
+                        <span className="bt-meta-pill" title={capital?.fee_model_label}>{feeLabel}</span>
+                        <span className="bt-meta-pill" title={`${weightLabel} · ${rebalanceLabel}`}>
+                          {SHORT_WEIGHT_LABELS[result.weight_mode] ?? weightLabel} ·{" "}
+                          {SHORT_REBALANCE_LABELS[result.rebalance] ?? rebalanceLabel}
                         </span>
                         {result.cash_reserve_pct > 0 && (
-                          <span className="bt-meta-pill">现金留存 {result.cash_reserve_pct}%</span>
+                          <span className="bt-meta-pill">现金 {result.cash_reserve_pct}%</span>
                         )}
                         {result.cached_hit && (
                           <span className="bt-meta-pill tone-cache" title="相同策略、参数、时间区间与行情，已直接读取缓存免重复计算">
-                            相同仿真直读 · 免重算
+                            免重算
                           </span>
                         )}
                         {result.overlays_enabled.map((ovName) => (
