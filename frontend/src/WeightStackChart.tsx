@@ -23,6 +23,13 @@ const PALETTE = [
   "#475569",
 ];
 
+const HOLDING_COLORS = [
+  ...PALETTE,
+  "#dc2626", "#0d9488", "#9333ea", "#65a30d",
+  "#ea580c", "#0284c7", "#be185d", "#a16207",
+  "#4f46e5", "#16a34a", "#c2410c", "#0e7490",
+];
+
 function fmtMoney(v: number | null | undefined): string {
   if (v == null || !Number.isFinite(v)) return "—";
   return v.toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 2 });
@@ -49,6 +56,29 @@ export default function WeightStackChart({
   const [stackMode, setStackMode] = useState<"weights" | "shares">("weights");
 
   const hasWeights = Boolean(weightsHistory && weightsHistory.length >= 2);
+  const holdings = useMemo(() => {
+    // 使用整段历史，保留已清仓、后来换入以及权重舍入为零的持仓。
+    const totals = new Map<string, number>();
+    for (const point of weightsHistory ?? []) {
+      for (const [symbol, weight] of Object.entries(point.weights ?? {})) {
+        totals.set(symbol, (totals.get(symbol) ?? 0) + weight);
+      }
+      for (const [symbol, shares] of Object.entries(point.shares ?? {})) {
+        if (shares > 0 && !totals.has(symbol)) totals.set(symbol, 0);
+      }
+    }
+    return Array.from(totals)
+      .sort((a, b) => b[1] - a[1])
+      .map(([symbol], index) => ({
+        symbol,
+        name: symbol.replace(/\.US$/, ""),
+        color: HOLDING_COLORS[index] ?? `hsl(${(index * 137.5) % 360}, 65%, 45%)`,
+      }));
+  }, [weightsHistory]);
+  const [selected, setSelected] = useState<Record<string, boolean>>({});
+  useEffect(() => {
+    setSelected((previous) => Object.keys(previous).length ? {} : previous);
+  }, [weightsHistory]);
   const hasSharesData = useMemo(
     () =>
       Boolean(
@@ -59,6 +89,8 @@ export default function WeightStackChart({
     [weightsHistory],
   );
   const effectiveStackMode = hasSharesData ? stackMode : "weights";
+  const cashColor = theme === "dark" ? "#64748b" : "#94a3b8";
+  const legend = effectiveStackMode === "shares" ? holdings : [...holdings, { name: "现金", color: cashColor }];
   const plotKeys = useMemo(
     () => Object.keys(plotSeries ?? {}).filter((k) => (plotSeries?.[k]?.length ?? 0) >= 2),
     [plotSeries],
@@ -78,81 +110,40 @@ export default function WeightStackChart({
 
     const dates = weightsHistory.map((p) => p.date);
     const pointByDate = new Map(weightsHistory.map((p) => [p.date, p]));
-    // 按总权重占比排序，保留前 7 只标的 + 其余归入「其他标的」+ 现金
-    const totals = new Map<string, number>();
-    for (const p of weightsHistory) {
-      for (const [sym, w] of Object.entries(p.weights || {})) {
-        totals.set(sym, (totals.get(sym) ?? 0) + w);
-      }
-      for (const [sym, sh] of Object.entries(p.shares || {})) {
-        if (!totals.has(sym) && sh > 0) totals.set(sym, 0.001);
-      }
+    const shares = effectiveStackMode === "shares";
+    const series: echarts.SeriesOption[] = holdings.map(({ symbol, name, color }) => ({
+      name,
+      type: "line",
+      ...(shares ? { step: "end" as const } : { stack: "alloc", areaStyle: { opacity: 0.72 } }),
+      lineStyle: { width: shares ? 2 : 1 },
+      symbol: "none",
+      emphasis: { focus: "series" },
+      itemStyle: { color },
+      data: weightsHistory.map((p) => (shares ? p.shares : p.weights)?.[symbol] ?? 0),
+    }));
+    if (!shares) {
+      series.push({
+        name: "现金",
+        type: "line",
+        stack: "alloc",
+        areaStyle: { opacity: dark ? 0.25 : 0.35 },
+        lineStyle: { width: 1, type: "dashed" },
+        symbol: "none",
+        itemStyle: { color: cashColor },
+        data: weightsHistory.map((p) => p.cash_pct ?? 0),
+      });
     }
-    const sortedSyms = Array.from(totals.entries())
-      .sort((a, b) => b[1] - a[1])
-      .map(([s]) => s);
-    const topSyms = sortedSyms.slice(0, 7);
-    const otherSyms = sortedSyms.slice(7);
-
-    const series: echarts.SeriesOption[] =
-      effectiveStackMode === "shares"
-        ? topSyms.map((sym, idx) => ({
-            name: sym.replace(/\.US$/, ""),
-            type: "line",
-            step: "end",
-            lineStyle: { width: 2 },
-            symbol: "none",
-            emphasis: { focus: "series" },
-            itemStyle: { color: PALETTE[idx % PALETTE.length] },
-            data: weightsHistory.map((p) => Number((p.shares?.[sym] ?? 0).toFixed(4))),
-          }))
-        : [
-            ...topSyms.map<echarts.SeriesOption>((sym, idx) => ({
-              name: sym.replace(/\.US$/, ""),
-              type: "line",
-              stack: "alloc",
-              areaStyle: { opacity: 0.72 },
-              lineStyle: { width: 1 },
-              symbol: "none",
-              emphasis: { focus: "series" },
-              itemStyle: { color: PALETTE[idx % PALETTE.length] },
-              data: weightsHistory.map((p) => Number((p.weights?.[sym] ?? 0).toFixed(2))),
-            })),
-            ...(otherSyms.length > 0
-              ? [
-                  {
-                    name: "其他标的",
-                    type: "line",
-                    stack: "alloc",
-                    areaStyle: { opacity: 0.6 },
-                    lineStyle: { width: 1 },
-                    symbol: "none",
-                    itemStyle: { color: "#64748b" },
-                    data: weightsHistory.map((p) =>
-                      Number(otherSyms.reduce((s, sym) => s + (p.weights?.[sym] ?? 0), 0).toFixed(2)),
-                    ),
-                  } as echarts.SeriesOption,
-                ]
-              : []),
-            {
-              name: "现金",
-              type: "line",
-              stack: "alloc",
-              areaStyle: { opacity: dark ? 0.25 : 0.35 },
-              lineStyle: { width: 1, type: "dashed" },
-              symbol: "none",
-              itemStyle: { color: dark ? "#475569" : "#cbd5e1" },
-              data: weightsHistory.map((p) => Number((p.cash_pct ?? 0).toFixed(2))),
-            },
-          ];
-
-    const symByLabel = new Map(topSyms.map((s) => [s.replace(/\.US$/, ""), s]));
+    const symByLabel = new Map(holdings.map(({ name, symbol }) => [name, symbol]));
 
     chart.setOption(
       {
         animation: false,
         tooltip: {
           trigger: "axis",
+          confine: true,
+          // 只有明细需要滚动时才让浮层接收指针，避免遮住相邻日期的悬停事件。
+          enterable: holdings.length > (isMobile ? 10 : 20),
+          extraCssText: "max-height: 258px; overflow: auto; line-height: 18px;",
           backgroundColor: dark ? "#111720" : "#ffffff",
           borderColor: dark ? "#33455c" : "#e5e7eb",
           textStyle: { color: textCol, fontSize: 12 },
@@ -167,7 +158,7 @@ export default function WeightStackChart({
               if (name === "现金") {
                 const cashAmt = pt?.cash != null ? ` (${fmtMoney(pt.cash)})` : "";
                 lines.push(
-                  `<div style="font-variant-numeric:tabular-nums">${item.marker}${name}：<b>${Number(item.value).toFixed(1)}%</b>${cashAmt}</div>`,
+                  `<div style="font-variant-numeric:tabular-nums">${item.marker}${name}：<b>${Number(item.value).toFixed(2)}%</b>${cashAmt}</div>`,
                 );
                 continue;
               }
@@ -175,37 +166,32 @@ export default function WeightStackChart({
               const wVal = fullSym ? pt?.weights?.[fullSym] : undefined;
               const shVal = fullSym ? pt?.shares?.[fullSym] : undefined;
               if (effectiveStackMode === "shares") {
-                const wTxt = wVal != null && wVal > 0 ? `（占比 ${wVal.toFixed(1)}%）` : "";
+                const wTxt = wVal != null && wVal > 0 ? `（占比 ${wVal.toFixed(2)}%）` : "";
                 lines.push(
                   `<div style="font-variant-numeric:tabular-nums">${item.marker}${name}：<b>${fmtShares(item.value)} 股</b>${wTxt}</div>`,
                 );
               } else {
                 const shTxt = shVal != null && shVal > 0 ? `（${fmtShares(shVal)} 股）` : "";
                 lines.push(
-                  `<div style="font-variant-numeric:tabular-nums">${item.marker}${name}：<b>${Number(item.value).toFixed(1)}%</b>${shTxt}</div>`,
+                  `<div style="font-variant-numeric:tabular-nums">${item.marker}${name}：<b>${Number(item.value).toFixed(2)}%</b>${shTxt}</div>`,
                 );
               }
             }
             if (effectiveStackMode === "shares" && pt) {
               const cashAmt = pt.cash != null ? `${fmtMoney(pt.cash)} · ` : "";
               lines.push(
-                `<div style="margin-top:4px;color:${subCol};font-variant-numeric:tabular-nums">现金：${cashAmt}${Number(pt.cash_pct ?? 0).toFixed(1)}%</div>`,
+                `<div style="margin-top:4px;color:${subCol};font-variant-numeric:tabular-nums">现金：${cashAmt}${Number(pt.cash_pct ?? 0).toFixed(2)}%</div>`,
               );
             }
-            return lines.join("");
+            const columns = !isMobile && list.length > 10 ? 2 : 1;
+            return lines[0] + `<div style="column-count:${columns};column-gap:16px">${lines.slice(1).join("")}</div>`;
           },
         },
-        legend: {
-          top: 0,
-          left: 0,
-          textStyle: { color: textCol, fontSize: 12 },
-          itemWidth: 10,
-          itemHeight: 8,
-        },
+        legend: { show: false, selected },
         grid: {
           left: isMobile ? 10 : 14,
-          right: 14,
-          top: isMobile ? 44 : 32,
+          right: 42,
+          top: 12,
           bottom: 12,
           containLabel: true,
         },
@@ -235,11 +221,18 @@ export default function WeightStackChart({
       },
       true,
     );
+  }, [cashColor, effectiveStackMode, hasWeights, holdings, isMobile, selected, theme, weightsHistory]);
 
-    const onResize = () => chart.resize();
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, [effectiveStackMode, hasWeights, isMobile, theme, weightsHistory]);
+  useEffect(() => {
+    if (!hasWeights || !stackRef.current) return;
+    const observer = new ResizeObserver(() => stackInst.current?.resize());
+    observer.observe(stackRef.current);
+    return () => {
+      observer.disconnect();
+      stackInst.current?.dispose();
+      stackInst.current = null;
+    };
+  }, [hasWeights]);
 
   useEffect(() => {
     if (!hasPlot || !plotRef.current || !plotSeries) return;
@@ -306,8 +299,6 @@ export default function WeightStackChart({
 
   useEffect(() => {
     return () => {
-      stackInst.current?.dispose();
-      stackInst.current = null;
       plotInst.current?.dispose();
       plotInst.current = null;
     };
@@ -417,7 +408,20 @@ export default function WeightStackChart({
               <span className="bt-sub-hint">纯多头零杠杆约束（总仓位 + 现金 = 100%）</span>
             )}
           </div>
-          <div ref={stackRef} className="bt-echart-sub" />
+          <div className="bt-holdings-legend" role="group" aria-label="切换持仓曲线">
+            {legend.map(({ name, color }) => (
+              <button
+                key={name}
+                type="button"
+                aria-pressed={selected[name] !== false}
+                onClick={() => setSelected((prev) => ({ ...prev, [name]: prev[name] === false }))}
+              >
+                <span style={{ backgroundColor: color }} aria-hidden="true" />
+                {name}
+              </button>
+            ))}
+          </div>
+          <div ref={stackRef} className="bt-echart-sub bt-holdings-chart" />
         </section>
       )}
 

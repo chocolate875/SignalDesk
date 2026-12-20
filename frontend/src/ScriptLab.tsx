@@ -20,7 +20,7 @@ import {
 import { BacktestChart } from "./BacktestChart";
 import { BufferedNumberInput, NumericFieldRegistry } from "./BufferedNumberInput";
 import ExperimentLedgerView from "./ExperimentLedgerView";
-import { ExecutionFills } from "./ExecutionFills";
+import { ExecutionDetails, ExecutionFills } from "./ExecutionFills";
 import { HorizonMatrixView } from "./HorizonMatrixView";
 import PythonScriptPanel, { type ScriptLoadedEvent } from "./PythonScriptPanel";
 import WeightStackChart from "./WeightStackChart";
@@ -1986,12 +1986,7 @@ export function ScriptLab({
                   <ExecutionFills result={result} />
 
                   {tranchesList.length > 0 && (
-                    <details className="bt-chart-card sl-tranche-card">
-                      <summary className="bt-card-bar">
-                        <div className="bt-card-title">
-                          <h3>分批建仓与退出明细（{tranchesList.length} 笔批次）</h3>
-                        </div>
-                      </summary>
+                    <ExecutionDetails title={`分批建仓与退出明细（${tranchesList.length} 笔批次）`}>
                       <div className="fa-table-wrap">
                         <table className="bt-table tabular">
                           <thead>
@@ -2024,7 +2019,7 @@ export function ScriptLab({
                           </tbody>
                         </table>
                       </div>
-                    </details>
+                    </ExecutionDetails>
                   )}
                 </>
               )}

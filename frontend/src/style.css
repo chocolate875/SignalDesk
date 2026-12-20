@@ -13132,6 +13132,38 @@ html.theme-switching *::after {
   color: var(--muted);
 }
 
+.bt-holdings-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.bt-holdings-legend button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--sub);
+  font-size: 12px;
+}
+
+.bt-holdings-legend button span {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+
+.bt-holdings-legend button[aria-pressed="false"] {
+  opacity: 0.55;
+  text-decoration: line-through;
+}
+
+.bt-echart-sub.bt-holdings-chart {
+  height: 262px;
+}
+
 .bt-echart-sub {
   width: 100%;
   height: 230px;
@@ -13832,9 +13864,39 @@ html.theme-switching *::after {
   font-size: 12px;
 }
 
-.sl-tranche-card summary {
+.bt-execution-details > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   cursor: pointer;
   list-style: none;
+  color: var(--text);
+}
+
+.bt-execution-details summary::-webkit-details-marker,
+.bt-execution-details:not([open]) .bt-collapse,
+.bt-execution-details[open] .bt-expand {
+  display: none;
+}
+
+.bt-execution-details summary strong {
+  font-size: 14.5px;
+  font-weight: 700;
+}
+
+.bt-details-action {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.bt-execution-details[open] .bt-details-action svg {
+  transform: rotate(90deg);
 }
 
 .py-docs-btn {
