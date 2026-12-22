@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 export type InspectorModuleId =
   | "forecast"
   | "wave_trend"
+  | "market_flow"
   | "extended_hours"
   | "plan_range"
   | "daily_score"
@@ -33,6 +34,11 @@ export const INSPECTOR_MODULES: readonly InspectorModuleMeta[] = [
     id: "wave_trend",
     title: "波浪与趋势分析",
     desc: "趋势方向、突破/失效边界、平行通道与波浪折叠参考",
+  },
+  {
+    id: "market_flow",
+    title: "资金与盘口",
+    desc: "大单净流向、短期成交与价格、买卖挂单对比",
   },
   {
     id: "extended_hours",

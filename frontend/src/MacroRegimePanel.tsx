@@ -1,3 +1,4 @@
+import { MarketFlowOverview } from "./MarketFlow";
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -1107,6 +1108,7 @@ export function MacroRegimeModal({
                 </div>
               )}
 
+              <MarketFlowOverview />
               <div className="mr-pillars-grid">
                 {pillars.map((p) => (
                   <PillarCard key={p.key} pillar={p} />

@@ -1,0 +1,84 @@
+.flow-card {
+  min-width: 0;
+  min-height: 240px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--sub);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.flow-card strong { color: var(--text); font-weight: 600; }
+.flow-card p { margin: 7px 0; }
+.flow-card .insp-card-head,
+.flow-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.flow-row { margin: 5px 0; }
+.flow-switch {
+  display: inline-flex;
+  border-radius: 8px;
+  padding: 2px;
+  background: var(--panel-alt);
+  border: 1px solid var(--line);
+}
+.flow-switch button {
+  padding: 4px 8px;
+  min-height: 26px;
+  color: var(--sub);
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 12px;
+}
+.flow-switch button[aria-pressed="true"] {
+  background: var(--panel);
+  box-shadow: var(--shadow-sm);
+  color: var(--accent);
+  font-weight: 700;
+}
+.flow-switch button:hover { background: var(--soft-blue-bg); }
+.flow-card :is(button, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.flow-verdict {
+  background: var(--soft-blue-bg);
+  padding: 10px 12px;
+  border-radius: 8px;
+  margin-bottom: 10px;
+}
+.flow-verdict strong { font-size: 14px; }
+.flow-verdict .flow-row { margin-bottom: 0; font-size: 12px; }
+.flow-source, .flow-card details p, .flow-line .flow-row, .flow-overview .insp-card-head > span {
+  font-size: 12px;
+  color: var(--muted);
+}
+.flow-times { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; }
+.flow-times span { white-space: nowrap; }
+.flow-card details {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+  margin-top: 9px;
+}
+.flow-card summary { cursor: pointer; color: var(--text); font-weight: 600; }
+.flow-card summary::marker { color: var(--muted); }
+.flow-card summary:hover { color: var(--accent); }
+.flow-line { margin: 10px 0; padding: 9px 10px 3px; background: var(--panel-alt); border-radius: 8px; }
+.flow-line figcaption { display: flex; justify-content: space-between; gap: 6px; }
+.flow-line svg { display: block; width: 100%; max-height: 90px; }
+.flow-overview {
+  flex: 0 0 auto;
+  min-height: 110px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-cards);
+  background: var(--panel);
+  margin: 12px 0;
+}
+.flow-overview .flow-row { display: grid; grid-template-columns: 1fr 1fr auto; }
+.flow-overview summary .flow-row { font-weight: 400; }
+@media (max-width: 540px) {
+  .flow-overview .flow-row { grid-template-columns: 1fr auto; }
+  .flow-overview .flow-row span { grid-column: 1 / -1; font-size: 12px; }
+}

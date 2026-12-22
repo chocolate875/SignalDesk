@@ -25,6 +25,7 @@ from .lan import (
     discover_lan_ipv4_addresses,
     is_lan_ip,
 )
+from .market_flow import pool_flow, stock_flow
 from .models import (
     Allocation,
     BacktestCompareRequest,
@@ -368,6 +369,8 @@ def create_app(
                     and (
                         path in {"/api/bootstrap", "/api/health", "/api/dashboard", "/api/macro", "/api/lan/session"}
                         or path.startswith("/api/stock/")
+                        or path == "/api/market-flow"
+                        or path.startswith("/api/market-flow/")
                     )
                 )
             )
@@ -597,6 +600,27 @@ def create_app(
         if request.state.agent:
             payload = _for_agent(payload)
         return _sanitize_json(payload)
+
+    @app.get("/api/market-flow")
+    async def market_flow_pool():
+        mode, feed = monitor.settings.mode, monitor.feed
+        data = await pool_flow(monitor.portfolio(), mode == "demo", getattr(feed, "market_flow", None))
+        if mode != monitor.settings.mode or feed is not monitor.feed:
+            raise HTTPException(409, "行情连接已变更")
+        return _sanitize_json(data)
+
+    @app.get("/api/market-flow/{symbol}")
+    async def market_flow(symbol: str, minutes: int = 5, levels: int = 1):
+        if minutes not in (1, 5, 15) or levels not in (1, 5):
+            raise HTTPException(400, "不支持的观察窗口或盘口档数")
+        mode, feed = monitor.settings.mode, monitor.feed
+        item = next((a for a in monitor.portfolio() if a.symbol == symbol.upper()), None)
+        if not item:
+            raise HTTPException(404, "标的不在当前看板")
+        data = await stock_flow(item, mode == "demo", getattr(feed, "market_flow", None), minutes, levels)
+        if mode != monitor.settings.mode or feed is not monitor.feed:
+            raise HTTPException(409, "行情连接已变更")
+        return _sanitize_json(data)
 
     @app.get("/api/stock/{symbol}")
     async def stock(request: Request, symbol: str, timeframe: str = "day", session: str = "regular"):

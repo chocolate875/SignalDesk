@@ -19,6 +19,7 @@ def test_lan_login_read_only_and_websocket(tmp_path, monkeypatch):
     remote = TestClient(app, base_url=host, client=("192.168.1.11", 54321))
     with TestClient(app) as local:
         assert remote.get("/api/bootstrap").status_code == 401
+        assert remote.get("/api/market-flow/NVDA.US").status_code == 401
         assert remote.get("/api/settings").status_code == 403
         assert remote.get("/", headers={"Host": "untrusted.example"}).status_code == 403
         assert remote.get("/api/bootstrap", headers={"Host": "localhost"}).status_code == 403
@@ -38,6 +39,9 @@ def test_lan_login_read_only_and_websocket(tmp_path, monkeypatch):
         assert "broker_quantity" not in snapshot.json()["stocks"][0]
         stock = remote.get("/api/stock/NVDA.US").json()["stock"]
         assert "cost_price" not in stock and "verdict" not in stock
+        flow = remote.get("/api/market-flow/NVDA.US")
+        assert flow.json()["trades"]["trend"] and remote.get("/api/market-flow").json()["groups"]
+        assert "cost_price" not in flow.text and "broker_quantity" not in flow.text
         assert remote.put("/api/favorites/NVDA.US", json={"favorite": True}, headers=headers).status_code == 403
         assert remote.get("/api/settings").status_code == 403
         with remote.websocket_connect(stream, headers=headers) as socket:

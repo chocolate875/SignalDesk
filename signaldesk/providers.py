@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from .calendar import bar_end
+from .market_flow import FlowFeed
 from .markets import US, broker_symbol, market_for, normalize_symbol
 
 PLATFORM_DOMAINS: dict[str, tuple[str, ...]] = {
@@ -157,6 +158,7 @@ class LongPortFeed:
         self.trade_context = lp.TradeContext(config)
         self.symbols = set()
         self.quote_context.set_on_quote(self._on_quote)
+        self.market_flow = FlowFeed(self.quote_context, lp)
 
     def _on_quote(self, symbol, quote):
         symbol = normalize_symbol(symbol, broker=True)
@@ -477,5 +479,6 @@ class LongPortFeed:
 
     def close(self):
         # Dropping native contexts shuts down their SDK-owned WebSocket workers.
+        self.market_flow.close()
         self.quote_context = None
         self.trade_context = None
