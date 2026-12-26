@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 export type InspectorModuleId =
   | "forecast"
   | "wave_trend"
+  | "market_flow"
   | "extended_hours"
   | "plan_range"
   | "daily_score"
@@ -21,13 +22,18 @@ export interface InspectorModuleMeta {
 
 /**
  * 右侧综合研判默认模块顺序：
- * 优先将「买卖点位评级」与「波浪与趋势分析」置顶，便于 16:9 首屏直览核心买卖结构。
+ * 「资金与盘口」紧跟买卖点位评级，方便对照短线成交和价格变化。
  */
 export const INSPECTOR_MODULES: readonly InspectorModuleMeta[] = [
   {
     id: "forecast",
     title: "买卖点位评级",
     desc: "参考买卖区间、止损赔率、四维评级与风控警示",
+  },
+  {
+    id: "market_flow",
+    title: "资金与盘口",
+    desc: "大单净流向、短期成交与价格、买卖挂单对比",
   },
   {
     id: "wave_trend",
@@ -93,7 +99,7 @@ export function normalizeInspectorLayout(
   if (!raw || typeof raw !== "object") {
     return { order: [...DEFAULT_INSPECTOR_ORDER], hidden: [] };
   }
-  const record = raw as { order?: unknown; hidden?: unknown };
+  const record = raw as { order?: unknown; hidden?: unknown; layoutVersion?: number };
 
   const order: InspectorModuleId[] = [];
   const seen = new Set<InspectorModuleId>();
@@ -108,12 +114,23 @@ export function normalizeInspectorLayout(
       }
     }
   }
-  // 将未来新增或配置中遗漏的模块按默认顺序补齐至末尾
+  const missingFlow = !seen.has("market_flow");
+  // 遗漏模块按默认顺序补齐至末尾。
   for (const id of DEFAULT_INSPECTOR_ORDER) {
     if (!seen.has(id)) {
       seen.add(id);
       order.push(id);
     }
+  }
+
+  // 旧版会自动把新模块追加到末尾并保存。只在升级时迁移旧默认顺序或末尾的盘口，
+  // 保留其他卡片的相对顺序。升级后允许用户自行把盘口移回末尾。
+  const flowIndex = order.indexOf("market_flow");
+  const oldDefault = order.join(",") ===
+    "forecast,wave_trend,market_flow,extended_hours,plan_range,daily_score,valuation_profile,risk_check";
+  if (missingFlow || (!record.layoutVersion && (flowIndex === order.length - 1 || oldDefault))) {
+    order.splice(flowIndex, 1);
+    order.splice(1, 0, "market_flow");
   }
 
   const hidden: InspectorModuleId[] = [];
@@ -197,7 +214,7 @@ export function useInspectorLayout() {
     try {
       window.localStorage.setItem(
         INSPECTOR_LAYOUT_STORAGE_KEY,
-        JSON.stringify(layout),
+        JSON.stringify({ ...layout, layoutVersion: 2 }),
       );
     } catch {
       // 隐私模式或存储受限时静默保持内存态

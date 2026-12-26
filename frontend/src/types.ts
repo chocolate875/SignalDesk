@@ -979,6 +979,17 @@ export type FeeModelId =
   | "cn_a_share"
   | "auto"
   | "custom";
+export const SHORT_FEE_LABELS: Record<string, string> = {
+  longbridge: "长桥标准",
+  longbridge_promo: "长桥免佣",
+  fixed_bps: "固定bps",
+  auto: "通用阶梯",
+  us_tiered: "美股阶梯",
+  hk_tiered: "港股阶梯",
+  cn_a_share: "A股费率",
+  custom: "自定义费率",
+};
+
 export type ShareRoundingMode = "fractional" | "whole" | "lot";
 export type SlippageMode = "none" | "fixed_bps" | "amihud";
 export type SessionMode = "regular_daily" | "extended_24h";

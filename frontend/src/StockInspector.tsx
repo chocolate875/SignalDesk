@@ -1,3 +1,4 @@
+import { MarketFlowCard } from "./MarketFlow";
 import {
   ArrowDown,
   ArrowDownRight,
@@ -1535,6 +1536,8 @@ export default function StockInspector({
         );
       case "wave_trend":
         return <WaveTrendCard stock={stock} />;
+      case "market_flow":
+        return <MarketFlowCard key={mode + stock.symbol} symbol={stock.symbol} />;
       case "extended_hours":
         return hasExtendedHours ? <ExtendedHoursCard stock={stock} /> : null;
       case "plan_range":

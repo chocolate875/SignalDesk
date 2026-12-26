@@ -385,6 +385,13 @@ class Store:
                 keys.remove(key)
                 self._write_kv(index, [*keys, key])
 
+    def has_script_simulation(self) -> bool:
+        """Probe keys only. Legacy rows may exist without an eviction index."""
+        with self.lock:
+            return self.db.execute(
+                "SELECT 1 FROM kv WHERE key GLOB 'python-sim-cache:*' LIMIT 1"
+            ).fetchone() is not None
+
     def get_sim_cache(self, prefix: str, key: str) -> dict | None:
         with self.lock:
             val = self.get(prefix + key)

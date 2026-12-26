@@ -605,3 +605,114 @@ async def test_revised_bars_after_restart(tmp_path, monkeypatch):
             assert bool(report.get("cached_hit")) == (phase == 1)
         finally:
             store.close()
+
+
+async def test_cached_lookup_shared_off_loop_and_discarded_after_clear(tmp_path, monkeypatch):
+    from signaldesk.app import create_app
+
+    app = create_app(tmp_path, background=False)
+    monitor = app.state.monitor
+    route = next(r.endpoint for r in app.routes if r.path == "/api/backtest/scripts/cached-lookup")
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def pause(req):
+        calls.append(req.script_code)
+        entered.set()
+        release.wait(4)
+        return {"found": True, "match_kind": "exact"}
+
+    monkeypatch.setattr(monitor, "lookup_python_script_cached_result", pause)
+    req = PythonStrategyRunRequest(script_code=CODE)
+    # Even with every simulation slot occupied a read must make progress.
+    for _ in range(4):
+        await monitor.scheduler.slots.acquire()
+    tasks = [asyncio.create_task(route(req)) for _ in range(4)]
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        assert not release.is_set() and not tasks[0].done()
+        tasks[0].cancel()
+        await asyncio.gather(tasks[0], return_exceptions=True)
+        assert len(monitor.scheduler.flights) == 1 and monitor.scheduler.lookup_slot.locked()
+        await asyncio.wait_for(monitor.snapshot(), 2)
+        monitor.clear_backtest_cache()
+        release.set()
+        assert await asyncio.gather(*tasks[1:]) == [{"found": False}] * 3
+        assert calls == [CODE] and not monitor.scheduler.flights
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for _ in range(4):
+            monitor.scheduler.slots.release()
+        await monitor.stop()
+
+
+async def test_socket_round_shared_and_separately_redacted(tmp_path, monkeypatch):
+    import json
+
+    from starlette.websockets import WebSocket
+
+    from signaldesk import app as web
+
+    monkeypatch.setattr(web, "session_token", lambda: "demo-session")
+    app = web.create_app(tmp_path, background=False, lan=True)
+    monitor = app.state.monitor
+    monkeypatch.setattr(app.state.lan_auth, "verify_token", lambda *a, **kw: "paired")
+    monkeypatch.setattr(app.state.lan_auth, "is_device_active", lambda device: True)
+    endpoint = next(r.endpoint for r in app.routes if r.path == "/api/stream")
+    snapshots, sent = [], []
+    release = asyncio.Event()
+
+    async def snapshot():
+        snapshots.append(1)
+        await release.wait()
+        return {"mode": "demo", "stocks": [{"cost_price": 1}], "summary": {}, "workbench_meta": {"revision": 7}}
+
+    async def connect(remote):
+        queue = asyncio.Queue()
+        await queue.put({"type": "websocket.connect"})
+        scope = {"type": "websocket", "client": ("192.168.1.20" if remote else "127.0.0.1", 40000),
+                 "headers": [(b"host", b"192.168.1.10:8765" if remote else b"127.0.0.1"),
+                             (b"cookie", b"signaldesk_session=demo-session")]}
+        async def send(msg):
+            if msg["type"] == "websocket.send":
+                sent.append((remote, json.loads(msg["text"])))
+                await queue.put({"type": "websocket.disconnect", "code": 1000})
+        await endpoint(WebSocket(scope, queue.get, send))
+
+    monkeypatch.setattr(monitor, "snapshot", snapshot)
+    sockets = [asyncio.create_task(connect(remote)) for remote in (True, False, False)]
+    try:
+        await until(lambda: snapshots)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*sockets), 3)
+        assert len(snapshots) == 1 and len(sent) == 3
+        for remote, payload in sent:
+            assert ("cost_price" in payload["stocks"][0]) != remote
+            assert ("workbench_meta" in payload) != remote
+        await connect(False)
+        assert len(snapshots) == 2
+    finally:
+        release.set()
+        await monitor.stop()
+
+
+def test_script_empty_cache_skips_bars_but_keeps_saved_experiment(monitor, monkeypatch):
+    req = PythonStrategyRunRequest(script_code=CODE)
+    calls = []
+    monkeypatch.setattr(monitor, "_peek_cached_backtest_frame", lambda sym, **kw: calls.append(sym))
+    experiments = []
+    monkeypatch.setattr(monitor.store, "list_experiments", lambda limit: experiments)
+    assert not monitor.lookup_python_script_cached_result(req)["found"]
+    assert not calls
+    info = script_runner.validate_python_script_ast(CODE)
+    _, cfg, _ = service.resolve_script_config_with_sources(req, info["declared_config"])
+    experiments.append(dict(id="example", mode="python_script", symbols=[SYM],
+                            script_hash=info["code_hash"], capital_config=cfg))
+    monitor.store.set("exp-result:example", {"available": True})
+    assert monitor.lookup_python_script_cached_result(req)["match_kind"] == "stale_bars"
+    assert not calls
+    monitor.store.set("python-sim-cache:legacy", {"available": True})
+    assert monitor.store.has_script_simulation()
+    monitor.lookup_python_script_cached_result(req)
+    assert calls.count(SYM) == 1 and calls.count("SPY.US") == 1

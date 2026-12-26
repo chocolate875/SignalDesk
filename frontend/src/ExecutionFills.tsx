@@ -1,15 +1,28 @@
+import { ChevronRight } from "lucide-react";
+import type { ReactNode } from "react";
 import type { BacktestResult } from "./types";
+
+export function ExecutionDetails({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <details className="bt-chart-card bt-execution-details">
+      <summary>
+        <strong>{title}</strong>
+        <span className="bt-details-action">
+          <span className="bt-expand">展开</span>
+          <span className="bt-collapse">收起</span>
+          <ChevronRight size={16} aria-hidden="true" />
+        </span>
+      </summary>
+      {children}
+    </details>
+  );
+}
 
 export function ExecutionFills({ result }: { result: BacktestResult }) {
   const fills = result.fill_trades;
   if (!fills?.length) return null;
   return (
-    <details className="bt-chart-card">
-      <summary className="bt-card-bar">
-        <span className="bt-card-title">
-          模拟成交明细（最近 {fills.length} 笔，含未平仓买入）
-        </span>
-      </summary>
+    <ExecutionDetails title={`模拟成交明细（最近 ${fills.length} 笔，含未平仓买入）`}>
       <div className="fa-table-wrap">
         <table className="bt-table tabular" aria-label="模拟成交明细">
           <thead>
@@ -30,6 +43,6 @@ export function ExecutionFills({ result }: { result: BacktestResult }) {
           </tbody>
         </table>
       </div>
-    </details>
+    </ExecutionDetails>
   );
 }

@@ -12,6 +12,7 @@ import {
   ShieldAlert,
   Trash2,
 } from "lucide-react";
+import { SHORT_FEE_LABELS } from "./types";
 import type { BacktestCompareResult, BacktestResult, ExperimentRecord } from "./types";
 
 type ApiFn = <T = unknown>(path: string, init?: RequestInit & { timeoutMs?: number }) => Promise<T>;
@@ -22,17 +23,6 @@ type Props = {
   onCompareResult: (cmp: BacktestCompareResult) => void;
   onRollbackCode: (exp: ExperimentRecord) => void;
   onViewExperiment?: (exp: ExperimentRecord, result: BacktestResult) => void;
-};
-
-const EXP_FEE_LABELS: Record<string, string> = {
-  longbridge: "长桥标准",
-  longbridge_promo: "长桥免佣",
-  fixed_bps: "固定bps",
-  auto: "通用阶梯",
-  us_tiered: "美股阶梯",
-  hk_tiered: "港股阶梯",
-  cn_a_share: "A股费率",
-  custom: "自定义费率",
 };
 
 function returnToneClass(v: number | null | undefined): string {
@@ -193,7 +183,7 @@ export default function ExperimentLedgerView({
             const m = exp.metrics;
             const cap = exp.capital_config || {};
             const capLabel = cap.initial_capital ? `${cap.capital_currency ?? "旧口径"} ${Number(cap.initial_capital).toLocaleString()}` : "";
-            const feeLabel = cap.fee_model ? EXP_FEE_LABELS[cap.fee_model] || cap.fee_model : "";
+            const feeLabel = cap.fee_model ? SHORT_FEE_LABELS[cap.fee_model] || cap.fee_model : "";
             return (
               <article key={exp.id} className={`exp-card ${checked ? "selected" : ""}`}>
                 <div className="exp-head">

@@ -13,18 +13,20 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__, startup
 from .broker_oauth import CALLBACK, FLOW_SECONDS
+from .computation import compute_thread, generation_for, scheduled
 from .lan import (
     DEVICE_TTL_SECONDS,
     LanAuthManager,
     discover_lan_ipv4_addresses,
     is_lan_ip,
 )
+from .market_flow import pool_flow, stock_flow
 from .models import (
     Allocation,
     BacktestCompareRequest,
@@ -66,6 +68,16 @@ def _sanitize_json(value):
     if isinstance(value, list):
         return [_sanitize_json(v) for v in value]
     return value
+
+
+@scheduled(cache_lookup=True)
+async def _cached_script_response(monitor: Monitor, req: PythonStrategyRunRequest, *, progress_cb=None):
+    # Immutable bytes can be shared by the scheduler without cloning large results on the loop.
+    def read():
+        result = monitor.lookup_python_script_cached_result(req)
+        return JSONResponse(_sanitize_json(result)).body
+
+    return await compute_thread(read)
 
 
 def _snapshot_fingerprint(payload: dict) -> str:
@@ -312,7 +324,33 @@ def create_app(
     socket_wake_events: set[asyncio.Event] = set()
     shutdown_event = asyncio.Event()
 
+    # Share only work in progress. Each scope gets its own sanitized tree and fingerprint.
+    pending_snapshot = None
+    snapshot_epoch = 0
+
+    async def stream_snapshot(scope):
+        nonlocal pending_snapshot
+        key = (asyncio.get_running_loop(), snapshot_epoch, id(monitor.settings),
+               monitor.settings.mode, monitor.workbench_revision, monitor._cache_generation)
+        if not pending_snapshot or pending_snapshot[0] != key or pending_snapshot[1].done():
+            task = asyncio.create_task(monitor.snapshot())
+            pending_snapshot = (key, task, {})
+        _, task, prepared = pending_snapshot
+        try:
+            raw = await asyncio.shield(task)
+        finally:
+            if task.done() and pending_snapshot and pending_snapshot[1] is task:
+                pending_snapshot = None
+        if scope not in prepared:
+            payload = _sanitize_json(raw)
+            if scope == "lan":
+                payload = _for_lan(payload)
+            prepared[scope] = (payload, _snapshot_fingerprint(payload))
+        return prepared[scope]
+
     def _wake_all_sockets():
+        nonlocal snapshot_epoch
+        snapshot_epoch += 1
         for ev in list(socket_wake_events):
             ev.set()
 
@@ -368,6 +406,8 @@ def create_app(
                     and (
                         path in {"/api/bootstrap", "/api/health", "/api/dashboard", "/api/macro", "/api/lan/session"}
                         or path.startswith("/api/stock/")
+                        or path == "/api/market-flow"
+                        or path.startswith("/api/market-flow/")
                     )
                 )
             )
@@ -597,6 +637,27 @@ def create_app(
         if request.state.agent:
             payload = _for_agent(payload)
         return _sanitize_json(payload)
+
+    @app.get("/api/market-flow")
+    async def market_flow_pool():
+        mode, feed = monitor.settings.mode, monitor.feed
+        data = await pool_flow(monitor.portfolio(), mode == "demo", getattr(feed, "market_flow", None))
+        if mode != monitor.settings.mode or feed is not monitor.feed:
+            raise HTTPException(409, "行情连接已变更")
+        return _sanitize_json(data)
+
+    @app.get("/api/market-flow/{symbol}")
+    async def market_flow(symbol: str, minutes: int = 5, levels: int = 1, include_line: bool = True):
+        if minutes not in (1, 5, 15) or levels not in (1, 5):
+            raise HTTPException(400, "不支持的观察窗口或盘口档数")
+        mode, feed = monitor.settings.mode, monitor.feed
+        item = next((a for a in monitor.portfolio() if a.symbol == symbol.upper()), None)
+        if not item:
+            raise HTTPException(404, "标的不在当前看板")
+        data = await stock_flow(item, mode == "demo", getattr(feed, "market_flow", None), minutes, levels, include_line)
+        if mode != monitor.settings.mode or feed is not monitor.feed:
+            raise HTTPException(409, "行情连接已变更")
+        return _sanitize_json(data)
 
     @app.get("/api/stock/{symbol}")
     async def stock(request: Request, symbol: str, timeframe: str = "day", session: str = "regular"):
@@ -917,7 +978,21 @@ def create_app(
 
     @app.post("/api/backtest/scripts/cached-lookup")
     async def lookup_python_script_cached_endpoint(payload: PythonStrategyRunRequest):
-        return _sanitize_json(monitor.lookup_python_script_cached_result(payload))
+        settings, mode = monitor.settings, monitor.settings.mode
+        generation = generation_for(monitor.store)
+        if payload.script_file and not (payload.script_code or "").strip():
+            try:
+                payload = await asyncio.to_thread(monitor._freeze_request, payload)
+            except (OSError, ValueError):
+                return {"found": False}
+        try:
+            body = await _cached_script_response(monitor, payload)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        if (settings is not monitor.settings or mode != monitor.settings.mode
+                or generation != generation_for(monitor.store)):
+            return {"found": False}
+        return Response(content=body, media_type="application/json")
 
     @app.get("/api/backtest/scripts")
     async def list_python_scripts_endpoint():
@@ -1150,11 +1225,14 @@ def create_app(
                 ):
                     await socket.close(code=1008)
                     return
-                payload = await monitor.snapshot()
-                if app.state.shutting_down:
+                payload, digest = await stream_snapshot(scope)
+                if app.state.shutting_down or disconnected.done():
                     break
-                payload = _sanitize_json(_for_lan(payload) if scope == "lan" else payload)
-                digest = _snapshot_fingerprint(payload)
+                if wake_ev.is_set() or payload.get("mode") != monitor.settings.mode:
+                    continue
+                if scope == "lan" and (not is_lan_enabled() or not lan_auth.is_device_active(lan_device_id)):
+                    await socket.close(code=1008)
+                    return
                 now_mono = time.monotonic()
                 # 仅在业务数据变化或心跳超过20秒时推送，避免休市/静止时每2秒灌入数百KB重复JSON
                 if digest != last_digest or (now_mono - last_sent) >= 20.0:
