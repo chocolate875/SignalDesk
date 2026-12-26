@@ -12,7 +12,7 @@ type Flow = {
   time: string;
   reason?: string;
   funds: Sample<{ large: number; medium: number; small: number; time: string }>;
-  line: Sample<{ points: [string, number][] }>;
+  line?: Sample<{ points: [string, number][] }>;
   trades: Sample<{
     buy: number; sell: number; neutral: number; total: number; ratio: number | null;
     change: number | null; first: number | null; last: number; trend: string;
@@ -27,7 +27,7 @@ type Totals = { net: number | null; total: number; positive: number; covered: nu
 type Overview = {
   demo: boolean;
   reason?: string;
-  groups: (Totals & { market: string; currency: string; date: string; sectors: Record<string, Totals> })[];
+  groups: (Totals & { missing?: Record<string, number>; market: string; currency: string; date: string; sectors: Record<string, Totals> })[];
 };
 
 function useVisibleFlow<T>(path: string, delay: number) {
@@ -38,19 +38,21 @@ function useVisibleFlow<T>(path: string, delay: number) {
     let timer: number | undefined;
     let request: AbortController | undefined;
     async function load() {
+      let nextDelay = delay;
       const current = new AbortController();
       request = current;
       const timeout = window.setTimeout(() => current.abort(), 12000);
       try {
         const response = await fetch("/api/market-flow" + path, { signal: current.signal, cache: "no-store" });
         if (!response.ok) throw new Error();
-        const data: T = await response.json();
+        const data: T & { refresh_seconds?: number } = await response.json();
+        if (data.refresh_seconds) nextDelay = data.refresh_seconds * 1000;
         if (request === current) setSample({ path, data });
       } catch {
         if (request === current) setSample({ path, error: "行情暂不可用，稍后自动重试" });
       } finally {
         window.clearTimeout(timeout);
-        if (request === current) timer = window.setTimeout(load, delay);
+        if (request === current) timer = window.setTimeout(load, nextDelay);
       }
     }
     function update() {
@@ -101,6 +103,7 @@ function Switch({ values, value, set, unit }: {
 }
 
 function NetLine({ line }: { line: Flow["line"] }) {
+  if (!line) return <p>正在读取全单走势…</p>;
   if ("reason" in line) return <p>全单资金走势 · {line.reason}</p>;
   const { points } = line;
   const values = points.map(p => p[1]);
@@ -159,7 +162,7 @@ function FlowBody({ data, levels, setLevels, open, setOpen }: {
       {!("reason" in funds) && <div className="flow-row">
         <span>中单净额 {money(funds.medium)}</span><span>小单净额 {money(funds.small)}</span>
       </div>}
-      <NetLine line={line} />
+      {open && <NetLine line={line} />}
       {!("reason" in trades) && <>
         <div className="flow-row"><span>买向 {money(trades.buy, false)}</span><span>卖向 {money(trades.sell, false)}</span></div>
         {trades.ratio !== null && <p>方向明确的成交额中，买向占 {((1 + trades.ratio) * 50).toFixed(1)}%，卖向占 {((1 - trades.ratio) * 50).toFixed(1)}%。</p>}
@@ -182,8 +185,10 @@ function FlowBody({ data, levels, setLevels, open, setOpen }: {
 export function MarketFlowCard({ symbol }: { symbol: string }) {
   const [minutes, setMinutes] = useState(5);
   const [levels, setLevels] = useState(1);
-  const { ref, data, error, busy } = useVisibleFlow<Flow>("/" + encodeURIComponent(symbol) + "?minutes=" + minutes + "&levels=" + levels, 5000);
   const [open, setOpen] = useState(false);
+  const { ref, data, error, busy } = useVisibleFlow<Flow>(
+    `/${encodeURIComponent(symbol)}?minutes=${minutes}&levels=${levels}&include_line=${open}`, 5000,
+  );
   return <section ref={ref} className="insp-card flow-card" aria-label="资金与盘口" aria-busy={busy}>
     <div className="insp-card-head">
       <h3>资金与盘口{busy && <span className="flow-source">更新中</span>}</h3>
@@ -216,6 +221,8 @@ export function MarketFlowOverview() {
         <summary>{group.market} · {group.currency} · {group.date}
           <PoolRow name="大单净额" row={group} />
         </summary>
+        {group.missing && <p>{Object.entries(group.missing).map(([reason, count]) =>
+          `${reason} ${count} 家`).join(" · ")}</p>}
         {Object.entries(group.sectors).map(([name, row]) => <PoolRow key={name} name={name} row={row} />)}
       </details>)}
   </section>;

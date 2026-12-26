@@ -4220,57 +4220,74 @@ class Monitor:
         if not symbols:
             return {"found": False}
 
-        frames_by_symbol: dict[str, object] = {}
-        for sym in symbols:
-            fr = self._peek_cached_backtest_frame(sym, mode=mode)
-            if fr is not None:
-                frames_by_symbol[sym] = fr
+        # No simulation rows means no exact match, but an independently saved
+        # experiment may still be available below.
+        if self.python_result_cache or self.store.has_script_simulation():
+            frames_by_symbol: dict[str, object] = {}
+            local_frames = {}
 
-        benchmark_frames: dict[str, object] = {}
-        with self.frame_lock:
-            for bm_sym, bm_df in self.macro_frames.items():
-                if bm_sym[0] == mode and bm_df is not None and not bm_df.empty:
-                    benchmark_frames[bm_sym[1]] = bm_df
-        for bm_sym in {
-            "SPY.US",
-            "QQQ.US" if eff_req.benchmark == "QQQ.US" else "SPY.US",
-            "IEF.US" if eff_req.benchmark == "60_40" else "SPY.US",
-        }:
-            if bm_sym not in benchmark_frames:
-                bm_df = self._peek_cached_backtest_frame(bm_sym, mode=mode)
-                if bm_df is not None:
-                    benchmark_frames[bm_sym] = bm_df
+            def lookup(sym):
+                if sym not in local_frames:
+                    local_frames[sym] = self._peek_cached_backtest_frame(sym, mode=mode)
+                return local_frames[sym]
 
-        fred_bundle = demo_fred_bundle(utcnow()) if mode == "demo" else self.store.get("macro-fred:live")
-        lot_sizes = self._lot_sizes_lookup()
-        py_sim_key = self._build_python_sim_cache_key(
-            mode=mode,
-            ast_info=ast_info,
-            symbols=symbols,
-            req=req,
-            eff_cfg=eff_cfg_preview,
-            eff_sources=eff_sources_preview,
-            frames_by_symbol=frames_by_symbol,
-            benchmark_frames=benchmark_frames,
-            fred_bundle=fred_bundle,
-            lot_sizes=lot_sizes,
-        )
+            for sym in symbols:
+                fr = lookup(sym)
+                if fr is not None:
+                    frames_by_symbol[sym] = fr
 
-        # 1) 精确缓存命中（代码、参数、起止日与底层行情指纹完全一致）
-        if py_sim_key:
-            cached_py = self._cached_simulation(self.python_result_cache, "python-sim-cache", py_sim_key)
-            if isinstance(cached_py, dict) and cached_py.get("available"):
-                out = copy.deepcopy(cached_py)
-                out["cached_hit"] = True
-                return {
-                    "found": True,
-                    "match_kind": "exact",
-                    "matched_start_date": out.get("start_date"),
-                    "matched_end_date": out.get("end_date"),
-                    "requested_start_date": req.start_date,
-                    "requested_end_date": req.end_date,
-                    "result": out,
-                }
+            benchmark_frames: dict[str, object] = {}
+            with self.frame_lock:
+                for bm_sym, bm_df in self.macro_frames.items():
+                    if bm_sym[0] == mode and bm_df is not None and not bm_df.empty:
+                        benchmark_frames[bm_sym[1]] = bm_df
+            for bm_sym in {
+                "SPY.US",
+                "QQQ.US" if eff_req.benchmark == "QQQ.US" else "SPY.US",
+                "IEF.US" if eff_req.benchmark == "60_40" else "SPY.US",
+            }:
+                if bm_sym not in benchmark_frames:
+                    bm_df = lookup(bm_sym)
+                    if bm_df is not None:
+                        benchmark_frames[bm_sym] = bm_df
+
+            if mode == "demo":
+                now = utcnow()
+                # The synthetic series only changes at New York midnight.
+                stamp = self.demo_fred.get("fetched_at")
+                same_day = stamp and datetime.fromisoformat(stamp).astimezone(NY).date() == now.astimezone(NY).date()
+                fred_bundle = self.demo_fred if same_day else demo_fred_bundle(now)
+            else:
+                fred_bundle = self.store.get("macro-fred:live")
+            lot_sizes = self._lot_sizes_lookup()
+            py_sim_key = self._build_python_sim_cache_key(
+                mode=mode,
+                ast_info=ast_info,
+                symbols=symbols,
+                req=req,
+                eff_cfg=eff_cfg_preview,
+                eff_sources=eff_sources_preview,
+                frames_by_symbol=frames_by_symbol,
+                benchmark_frames=benchmark_frames,
+                fred_bundle=fred_bundle,
+                lot_sizes=lot_sizes,
+            )
+
+            # 1) 精确缓存命中（代码、参数、起止日与底层行情指纹完全一致）
+            if py_sim_key:
+                cached_py = self._cached_simulation(self.python_result_cache, "python-sim-cache", py_sim_key)
+                if isinstance(cached_py, dict) and cached_py.get("available"):
+                    out = copy.deepcopy(cached_py)
+                    out["cached_hit"] = True
+                    return {
+                        "found": True,
+                        "match_kind": "exact",
+                        "matched_start_date": out.get("start_date"),
+                        "matched_end_date": out.get("end_date"),
+                        "requested_start_date": req.start_date,
+                        "requested_end_date": req.end_date,
+                        "result": out,
+                    }
 
         # 2) 同源码 + 同配置最新实验快照回退（例如跨零点导致「近2年」滚动了一天或行情感知更新）
         code_hash = str(ast_info.get("code_hash") or "")

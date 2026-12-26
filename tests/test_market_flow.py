@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as NS
@@ -133,6 +134,7 @@ def test_flow_api_is_separate_and_scoped(tmp_path):
         data = client.get(stock + "?minutes=15&levels=5").json()
         assert data["demo"] and data["minutes"] == 15 and data["book"]["levels"] == 5
         assert data["trades"]["trend"] and client.get(path).json()["groups"]
+        assert data["line"]["points"] and "line" not in client.get(stock + "?include_line=false").json()
         assert client.get(stock + "?minutes=2").status_code == 400
         assert client.get(path + "/UNKNOWN.US").status_code == 404
         assert "market_flow" not in client.get("/api/dashboard").text
@@ -183,3 +185,68 @@ async def test_break_delay_reconnect_and_partial_permissions(monkeypatch):
     reset = await market_flow.stock_flow(item, False, new_feed, 1, 1)
     assert "积累" in reset["trades"]["reason"]
     new_feed.close()
+
+
+async def test_capital_isolated_shared_and_disconnected(monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def slow(symbol):
+        calls.append(symbol)
+        entered.set()
+        release.wait(4)
+        return NS(timestamp=datetime.now(timezone.utc), capital_in=NS(large=1, medium=1, small=1),
+                  capital_out=NS(large=0, medium=1, small=1))
+
+    feed = FlowFeed(NS(capital_distribution=slow), LP)
+    now = datetime.now(timezone.utc)
+    args = "SLOW.US", now, True
+    tasks = [asyncio.create_task(feed.capital(*args)) for _ in range(3)]
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        feed.cache[("HOT.US", False)] = (time.monotonic(), now.date(), {"large": 2})
+        hit = await asyncio.wait_for(feed.capital("HOT.US", now, True), 1)
+        assert hit["large"] == 2 and not tasks[0].done()
+        stream = feed.streams["HOT.US"] = Stream(int(now.timestamp()))
+        await asyncio.wait_for(feed.snapshot("HOT.US", now, 1, 1, 1), 1)
+        stream.timer.cancel()
+        await asyncio.wait_for(feed._expire("HOT.US", stream, stream.lease), 1)
+        assert not feed.streams
+    finally:
+        release.set()
+    results = await asyncio.gather(*tasks)
+    assert calls == ["SLOW.US"] and all(r["large"] == 1 for r in results)
+    entered.clear()
+    release.clear()
+    late = asyncio.create_task(feed.capital("LATE.US", now, True))
+    assert await asyncio.to_thread(entered.wait, 2)
+    feed.close()
+    release.set()
+    assert "reason" in await late and not feed.cache
+
+
+async def test_rolling_pool_covers_forty_and_reports_gaps(monkeypatch):
+    tick = [1000]
+    calls = []
+    def capital(symbol):
+        calls.append(symbol)
+        if symbol == "TEST0.US" and tick[0] >= 1075:
+            raise ValueError("permission denied")
+        return NS(timestamp=datetime.now(timezone.utc), capital_in=NS(large=4, medium=1, small=1),
+                  capital_out=NS(large=2, medium=1, small=1))
+
+    monkeypatch.setattr(market_flow, "CAPITAL_INTERVAL", 0)
+    monkeypatch.setattr(market_flow, "time", NS(monotonic=lambda: tick[0]))
+    feed = FlowFeed(NS(capital_distribution=capital), LP)
+    pool = [Allocation(symbol=f"TEST{i}.US", in_watchlist=True) for i in range(40)]
+    for i in range(5):
+        first, second = await asyncio.gather(pool_flow(pool, False, feed), pool_flow(pool, False, feed))
+        assert first == second and first["groups"][0]["covered"] == (i + 1) * 8
+        tick[0] += 15
+    assert len(calls) == len(set(calls)) == 40 and first["groups"][0]["net"] == 80
+    group = (await pool_flow(pool, False, feed))["groups"][0]
+    assert group["covered"] == 39 and group["missing"] == {"缺少行情权限": 1}
+    assert group["net"] == 78
+    tick[0] += 130
+    group = (await pool_flow(pool, False, feed))["groups"][0]
+    assert group["covered"] == 8 and group["missing"]["快照已过期"] == 32

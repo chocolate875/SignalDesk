@@ -15,7 +15,8 @@
 - **核心文件**：`signaldesk/service.py`、`signaldesk/models.py`、`signaldesk/storage.py`、`signaldesk/security.py`、`signaldesk/providers.py`、`signaldesk/market_flow.py`、`signaldesk/broker_oauth.py`、`signaldesk/history_sources.py`、`signaldesk/calendar.py`、`signaldesk/markets.py`、`signaldesk/demo.py`
 - **边界与职责**：
   - `Monitor`（`service.py`）是全局唯一中枢：维护行情缓存、拆股自愈、后台调度、实时试算 `live_evaluation_for`、工作台状态 `workbench_state` 与冷启动 `ensure_strategies_directory()`；
-  - `market_flow.py` 复用长桥行情连接，通过 `GET /api/market-flow` 和 `GET /api/market-flow/{symbol}` 向 `MarketFlow.tsx` 提供自选池与个股盘中数据，按可见性请求，不进入全局快照与 Agent 白名单。
+  - `app.py` 对同轮 WebSocket 共享在途基础快照，按本机和局域网分别脱敏。脚本结果查找复用 `computation.py` 的调度器，`storage.py` 只探测仿真缓存键即可跳过空库的行情读取。
+  - `market_flow.py` 复用长桥行情连接，通过 `GET /api/market-flow` 和 `GET /api/market-flow/{symbol}` 向 `MarketFlow.tsx` 提供自选池与个股盘中数据，按可见性请求，资金读取与逐笔、深度订阅独立排队，不进入全局快照与 Agent 白名单。
   - `models.py` 定义全部 `StrictModel(extra="forbid")` 契约（高扇入 21）；
   - `storage.py` 提供线程安全 SQLite WAL 持久化（`kv`、`bars`、`events`、`outbox`、`analyses`、`backtest_experiments`）及批量读库 `bars_batch()`；
   - `security.py` 掌管 DPAPI/Fernet `Vault`、`safe_snapshot()` 脱敏白名单、`safe_child_environment()`、`strategy_worker_environment()` 与策略目录解析（默认项目内 `strategies/`）；

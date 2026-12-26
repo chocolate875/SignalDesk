@@ -2113,6 +2113,7 @@ export default function App() {
             >
               <ErrorBoundary title="脚本回测工作台暂时异常">
                 <ScriptLab
+                  dataMode={data?.mode}
                   active={workspaceView === "backtest" && backtestSubView === "scripts"}
                   api={api}
                   theme={resolvedTheme}

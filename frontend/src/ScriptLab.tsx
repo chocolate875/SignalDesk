@@ -63,6 +63,7 @@ type PanelFieldKey =
 type FieldSourceMode = "script" | "override";
 
 type Props = {
+  dataMode?: string;
   active: boolean;
   api: ApiFn;
   theme: "light" | "dark";
@@ -351,6 +352,7 @@ function sourceBadgeLabel(src: ConfigFieldSource): string {
 }
 
 export function ScriptLab({
+  dataMode,
   active,
   api,
   theme,
@@ -369,9 +371,13 @@ export function ScriptLab({
   const [backendDeclaredCfg, setBackendDeclaredCfg] = useState<ScriptDeclaredConfig>({});
   const [declaredConfigErrors, setDeclaredConfigErrors] = useState<ScriptConfigError[]>([]);
 
+  const lookupRevision = useRef(0);
+  const dataModeRef = useRef(dataMode);
+  dataModeRef.current = dataMode;
   const [resultsByScript, setResultsByScript] = useState<Record<string, BacktestResult>>({});
   useEffect(() => {
     const invalidate = () => {
+      lookupRevision.current++;
       setResultsByScript((prev) => Object.fromEntries(Object.entries(prev).map(([k, v]) => [k, { ...v, cached_hit: false }])));
       setHorizonsByScript((prev) => Object.fromEntries(Object.entries(prev).map(([k, v]) => [
         k, { ...v, matrix: { ...v.matrix, cached: false } },
@@ -574,6 +580,8 @@ export function ScriptLab({
       const key = (fname || "").trim() || "__inline__";
       if (!code.trim()) return;
       if (!opts?.forceIfPresent && resultsByScriptRef.current[key]) return;
+      const revision = lookupRevision.current;
+      const mode = dataModeRef.current;
       const seq = (autoLookupSeqRef.current[key] ?? 0) + 1;
       autoLookupSeqRef.current[key] = seq;
       const effStart = startDateRef.current || null;
@@ -603,7 +611,7 @@ export function ScriptLab({
           body: JSON.stringify(reqBody),
           timeoutMs: 12000,
         });
-        if (autoLookupSeqRef.current[key] !== seq) return;
+        if (dataModeRef.current !== mode || lookupRevision.current !== revision || autoLookupSeqRef.current[key] !== seq) return;
         if (!res.found || !res.result?.available) return;
         const kind = res.match_kind || "exact";
         setResultsByScript((prev) => {
@@ -645,6 +653,7 @@ export function ScriptLab({
 
   const handleScriptLoaded = useCallback(
     (evt: ScriptLoadedEvent) => {
+      lookupRevision.current++;
       setBackendDeclaredCfg(evt.declared_config ?? {});
       setDeclaredConfigErrors(evt.declared_config_errors ?? []);
       // 切换文件或模板时清空上一份脚本的临时手动覆盖；外部更新或保存时保留已有手动覆盖、跟随项自动刷新
@@ -742,6 +751,7 @@ export function ScriptLab({
   const dateInvalid = Boolean(startDate && endDate && startDate >= endDate);
 
   const handleSelectFilename = useCallback((nextName: string) => {
+    lookupRevision.current++;
     setPyFilename(nextName);
     setError("");
   }, []);
@@ -1258,6 +1268,7 @@ export function ScriptLab({
               causalityResult={pyCausality}
               onChangeFilename={handleSelectFilename}
               onChangeCode={(nextCode) => {
+                lookupRevision.current++;
                 setPyCode(nextCode);
                 setBackendDeclaredCfg({});
                 if (declaredConfigErrors.length) setDeclaredConfigErrors([]);

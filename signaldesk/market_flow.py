@@ -188,6 +188,9 @@ class Stream:
             self.bins = {t: v for t, v in self.bins.items() if t >= now - 905}
 
 
+CAPITAL_INTERVAL = 0.25
+
+
 class FlowFeed:
     """One instance per quote connection. SDK workers never call the event loop."""
 
@@ -197,6 +200,13 @@ class FlowFeed:
         self.cache = {}
         self.lock = threading.Lock()
         self.requests = asyncio.Lock()
+        # Only subscription changes use requests. A slow capital read must not
+        # hold up depth, trade windows or lease expiry.
+        self.capital_slots = asyncio.Semaphore(2)
+        self.capital_pending = {}
+        self.next_capital = 0.0
+        self.next_pool = 0.0
+        self.pool_task = None
         self.listening = False
 
     def close(self):
@@ -300,19 +310,72 @@ class FlowFeed:
 
     async def capital(self, symbol, now, regular, line=False):
         key = (symbol, line)
-        async with self.requests:
-            saved = self.cache.get(key)
-            if not saved or time.monotonic() - saved[0] >= 60 or saved[1] != now.date():
-                try:
-                    fetch = self.ctx.capital_flow if line else self.ctx.capital_distribution
-                    raw = await asyncio.to_thread(fetch, broker_symbol(symbol))
-                    result = flow_line(raw, now, regular) if line else distribution(raw, now, regular)
-                except Exception as exc:
-                    result = failure(exc)
-                if len(self.cache) >= 1024:
-                    self.cache.pop(next(iter(self.cache)))
-                self.cache[key] = (time.monotonic(), now.date(), result)
-            return self.cache[key][2]
+        saved = self.cache.get(key)
+        if saved and saved[1] == now.date() and time.monotonic() - saved[0] < 60:
+            return saved[2]
+        if self.ctx is None:
+            return unavailable("行情未连接")
+        flight = (key, now.date())
+        task = self.capital_pending.get(flight)
+        if task is None:
+            if len(self.capital_pending) >= 32:
+                return unavailable("请求繁忙，稍后刷新")
+            task = asyncio.create_task(self._fetch_capital(key, now, regular))
+            self.capital_pending[flight] = task
+            task.add_done_callback(lambda _: self.capital_pending.pop(flight, None))
+        return await asyncio.shield(task)
+
+    async def _fetch_capital(self, key, now, regular):
+        symbol, line = key
+        ctx = self.ctx
+        async with self.capital_slots:
+            # One local budget for all windows, pool and individual symbols.
+            loop = asyncio.get_running_loop()
+            slot = max(loop.time(), self.next_capital)
+            self.next_capital = slot + CAPITAL_INTERVAL
+            await asyncio.sleep(max(0, slot - loop.time()))
+            if ctx is None or ctx is not self.ctx:
+                return unavailable("行情未连接")
+            try:
+                fetch = ctx.capital_flow if line else ctx.capital_distribution
+                raw = await asyncio.to_thread(fetch, broker_symbol(symbol))
+                received = datetime.now(now.tzinfo)
+                result = flow_line(raw, received, regular) if line else distribution(raw, received, regular)
+            except Exception as exc:
+                result = failure(exc)
+            if ctx is not self.ctx or datetime.now(now.tzinfo).date() != now.date():
+                return unavailable("行情连接或交易日已变更")
+            if key not in self.cache and len(self.cache) >= 1024:
+                self.cache.pop(next(iter(self.cache)))
+            self.cache[key] = (time.monotonic(), now.date(), result)
+            return result
+
+    async def refresh_pool(self, pool, clocks):
+        if self.pool_task and not self.pool_task.done():
+            await asyncio.shield(self.pool_task)
+            return
+        tick = time.monotonic()
+        if tick < self.next_pool:
+            return
+
+        def age(symbol):
+            saved = self.cache.get((symbol, False))
+            date = clocks[market_for(symbol)][0].date()
+            return tick - saved[0] if saved and saved[1] == date else math.inf
+
+        # Target five polls per rotation, leaving headroom before the 120s cutoff.
+        batch = min(12, max(4, math.ceil(len(pool) / 5)))
+        due = sorted((s for s in pool if age(s) >= 60), key=age, reverse=True)[:batch]
+        if not due:
+            return
+        self.next_pool = tick + 12
+
+        async def refresh(symbol):
+            now, _, opening = clocks[market_for(symbol)]
+            await self.capital(symbol, now, bool(opening))
+
+        self.pool_task = asyncio.gather(*(refresh(s) for s in due))
+        await asyncio.shield(self.pool_task)
 
 
 def demo_large(symbol):
@@ -368,7 +431,7 @@ def clock(symbol):
     return now, session["label"], opening
 
 
-async def stock_flow(item, demo, feed, minutes, levels):
+async def stock_flow(item, demo, feed, minutes, levels, include_line=True):
     symbol = item.symbol
     now, label, opening = clock(symbol)
     result = dict(
@@ -381,15 +444,28 @@ async def stock_flow(item, demo, feed, minutes, levels):
         minutes=minutes,
     )
     if demo:
-        return {**result, **demo_data(symbol, now, minutes, levels)}
+        data = demo_data(symbol, now, minutes, levels)
+        if not include_line:
+            data.pop("line")
+        return {**result, **data}
+    if not opening:
+        result["refresh_seconds"] = 60
+        cal = calendar(market_for(symbol))
+        day = pd.Timestamp(now.date())
+        if day in cal.sessions:
+            for start, _ in regular_intervals(cal, day):
+                if start > now:
+                    result["refresh_seconds"] = min(60, max(1, math.ceil((start - now).total_seconds())))
+                    break
     if not feed:
         return {**result, "reason": "行情未连接"}
     trades = book = unavailable(f"{label}，仅连续交易时段统计")
     if opening:
         trades, book = await feed.snapshot(symbol, now, opening, minutes, levels)
     funds = await feed.capital(symbol, now, bool(opening))
-    line = await feed.capital(symbol, now, bool(opening), line=True)
-    return {**result, "funds": funds, "line": line, "trades": trades, "book": book}
+    if include_line:
+        result["line"] = await feed.capital(symbol, now, bool(opening), line=True)
+    return {**result, "funds": funds, "trades": trades, "book": book}
 
 
 async def pool_flow(items, demo, feed):
@@ -402,15 +478,7 @@ async def pool_flow(items, demo, feed):
         if market not in clocks:
             clocks[market] = clock(symbol)
     if not demo:
-
-        def age(symbol):
-            return feed.cache.get((symbol, False), (0,))[0]
-
-        # Oldest first; each refresh spends at most four requests across all markets.
-        due = sorted((s for s in pool if not age(s) or time.monotonic() - age(s) >= 60), key=age)
-        for symbol in due[:4]:
-            now, _, opening = clocks[market_for(symbol)]
-            await feed.capital(symbol, now, bool(opening))
+        await feed.refresh_pool(pool, clocks)
     groups = {}
     for symbol, item in pool.items():
         now, _, _ = clocks[market_for(symbol)]
@@ -430,6 +498,14 @@ async def pool_flow(items, demo, feed):
                 if saved and saved[1] == now.date() and time.monotonic() - saved[0] < 120
                 else None
             )
+            if net is None:
+                reason = "分批更新中"
+                if saved and saved[1] == now.date() and time.monotonic() - saved[0] < 120:
+                    reason = saved[2].get("reason", "资金数据不完整")
+                elif saved:
+                    reason = "快照已过期"
+                reasons = group.setdefault("missing", {})
+                reasons[reason] = reasons.get(reason, 0) + 1
         for row in (group, sector):
             row["total"] = row.get("total", 0) + 1
             row["covered"] = row.get("covered", 0) + int(net is not None)
