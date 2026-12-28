@@ -13,7 +13,15 @@
 
 [资金与盘口口径](docs/signals.md#资金与盘口) · [回测与缓存口径](docs/signals.md#回测一致性与缓存) · [v1.7.7 验收记录](docs/verification.md#v177-看板响应与盘口性能)
 
-[版本号规范与路线图](TODO.md#版本号规范)按整数阶段排列。阶段 8（`v1.8.0`）规划选股工作台。正式发布以 `main` 上的 Git 标签为准。
+### 后续计划
+
+| 版本 | 范围 | 进度 |
+| --- | --- | --- |
+| [v1.7.8 多渠道提醒](TODO.md#v178-多渠道提醒) | 为现有点位和技术提醒增加 Server酱、Bark，按类型选渠道，按渠道设置内容和合并方式 | 规划中 |
+| [阶段 8 · v1.8.0 资金与盘口](TODO.md#阶段-8-资金与盘口) | 逐市场核对资金流、成交方向、盘口深度和延迟 | v1.7.7 已提供预览，待开市核验 |
+| [阶段 9 · v1.9.0 至 v1.9.4 策略跟踪](TODO.md#阶段-9-策略跟踪) | 从脚本回测加入跟踪，查看操作计划，手动记录成交并对照理论收益 | 规划中，券商接口保持只读 |
+
+以上版本按[版本号规范](TODO.md#版本号规范)排列。正式发布以 `main` 上的 Git 标签为准。
 
 > [!IMPORTANT]
 > SignalDesk 是一个完全使用 AI Agent 开发的个人项目。**本项目仅供学习与研究，不提供任何投资意见。** 界面中的评级、参考价位和风险预算均为模型输出。
@@ -237,4 +245,4 @@ uv run signaldesk-replay --output .runtime\replay-demo.json
   - 学术文献与因果回放实证：[docs/research.md](docs/research.md)
   - Python 策略开发手册：[docs/python-strategy-guide.md](docs/python-strategy-guide.md)
   - 本机 Agent 脱敏接口与策略工作台指南：[docs/agent-workbench-api.md](docs/agent-workbench-api.md)
-  - 测试与实盘
+  - [测试与实盘验收记录](docs/verification.md)

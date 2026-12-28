@@ -43,6 +43,8 @@
 - **核心文件**：`frontend/src/App.tsx`、`WatchlistRail.tsx`、`Chart.tsx`、`StockInspector.tsx`、`WaveTrendSection.tsx`、`MacroRegimePanel.tsx`、`StrategyLab.tsx`、`ScriptLab.tsx`、`PythonScriptPanel.tsx`、`BacktestChart.tsx`、`WeightStackChart.tsx`、`SignalReplayChart.tsx`、`HorizonMatrixView.tsx`、`FactorAuditView.tsx`、`ExperimentLedgerView.tsx`、`Settings.tsx`、`types.ts`、`style.css`
 - **边界与职责**：单页 React 19 应用，打包至 `frontend/dist/`；通过 `types.ts` 与后端 JSON 契约强耦合（高共变 `0.90`）。回测工作台采用方案 B 一级独立双页架构（`#/backtest/builtin` `<StrategyLab />` 与 `#/backtest/scripts` `<ScriptLab />`），两页状态彻底隔离保活。
 
-## 7. 规划中系统（`signaldesk.screener`）
-- **证据来源**：`TODO.md` 阶段 8（`v1.8.0` / `screen-1.0.0`）
-- **证据缺口**：尚未实现任何代码模块，未来将作为顶栏独立选股工作台复用板块分类与多源历史底座。
+## 7. 规划中的策略跟踪工作台
+
+- **路线图**：[v1.7.8](../../TODO.md#v178-多渠道提醒) 扩展已有通知通道。[阶段 8](../../TODO.md#阶段-8-资金与盘口) 沿用现有资金与盘口模块，待开市核验。
+- **计划边界**：[阶段 9](../../TODO.md#阶段-9-策略跟踪) 从脚本回测接入独立工作台，分开记录理论结果和人工确认的实际成交。行情与持仓接口保持只读。
+- **索引说明**：机器生成的概念图保留生成时的历史规划，后续阶段以 `TODO.md` 为准。
