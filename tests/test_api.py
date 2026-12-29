@@ -58,7 +58,9 @@ def test_weights_invalid_and_oversubscribed_allocation_rejected(client):
         "/api/allocations", json={"symbol": "NVDA.US", "long_quantity": 999999, "short_quantity": 0}
     )
     assert result.status_code == 400
-    assert client.get("/api/settings").json()["credentials"] == {"longport": False, "qq": False}
+    assert client.get("/api/settings").json()["credentials"] == {
+        "longport": False, "qq": False, "serverchan": False, "bark": False,
+    }
 
 
 def test_default_daily_view_and_quote_share_the_same_close(client):

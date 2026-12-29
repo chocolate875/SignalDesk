@@ -34,7 +34,8 @@ def test_reset_removes_app_data_and_preserves_other_files(tmp_path):
         (tmp_path / f"signaldesk.sqlite3{suffix}").touch()
     credentials = tmp_path / "credentials"
     credentials.mkdir()
-    for name in ("longport.encrypted", "qq.encrypted", "longbridge_client.encrypted", "qq.tmp", "other.txt"):
+    for name in ("longport.encrypted", "qq.encrypted", "longbridge_client.encrypted", "qq.tmp",
+                 "serverchan.encrypted", "bark.tmp", "other.txt"):
         (credentials / name).touch()
     for name in ("codex-exports", "agent-exports"):
         job = tmp_path / name / "job"

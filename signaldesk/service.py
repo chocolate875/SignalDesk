@@ -146,8 +146,7 @@ class Monitor:
             store.set("migration:fusion_2_weights", True)
         self.engine = EventEngine(store)
         self.notifications = NotificationDispatcher(store, self.vault, self.settings.qq)
-        self.notifications.delivery_enabled = self.settings.mode == "live"
-        self.notifications.pause_ordinary = self.settings.pause_ordinary
+        self.notifications.configure(self.settings)
         self.frames = {}
         self.summaries = {}
         self.wave_trends = {}
@@ -282,9 +281,7 @@ class Monitor:
         prev_history = self.settings.history
         self.settings = value
         self.store.set("settings", value.model_dump())
-        self.notifications.qq.configure(value.qq)
-        self.notifications.delivery_enabled = value.mode == "live"
-        self.notifications.pause_ordinary = value.pause_ordinary
+        self.notifications.configure(value)
         self.last_probe = 0
         self.watchlist_retry_at = 0
         if value.history != prev_history:
@@ -1519,6 +1516,8 @@ class Monitor:
         payload = await asyncio.to_thread(self._snapshot_sync_part)
         payload["channels"]["qq"] = await self.notifications.qq.health()
         payload["channels"]["desktop"] = await self.notifications.desktop.health()
+        for name, channel in self.notifications.mobile.items():
+            payload["channels"][name] = await channel.health()
         return payload
 
     @staticmethod
@@ -1925,7 +1924,7 @@ class Monitor:
             allocation = next((a for a in self.portfolio() if a.symbol == event["symbol"]), None)
             if allocation is None or not allocation.reconciled or event.get("sleeve") == "unassigned":
                 continue
-            self.notifications.enqueue(event, self.settings.desktop_notifications, self.settings.qq.enabled)
+            self.notifications.enqueue(event)
 
     def _ordered_symbols(self, mode: str = "live") -> list[str]:
         ordered = sorted(
@@ -2873,7 +2872,7 @@ class Monitor:
                 None, [], False, "digest-1.0.0",
             )
             self.store.event(event)
-            self.notifications.enqueue(event, self.settings.desktop_notifications, self.settings.qq.enabled)
+            self.notifications.enqueue(event)
             self.store.set(key, True)
 
     async def _stop_broker_workers(self):

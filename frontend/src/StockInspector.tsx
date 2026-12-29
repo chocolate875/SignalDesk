@@ -1832,10 +1832,13 @@ export default function StockInspector({
                   channels?.qq?.status ?? "disabled",
                   channels?.qq?.detail ?? "未启用",
                 ],
+                ...(["serverchan", "bark"] as const)
+                  .filter(key => channels?.[key] && channels[key].status !== "disabled")
+                  .map(key => [key === "bark" ? "Bark" : "Server酱", channels?.[key].status, channels?.[key].detail]),
               ].map(([name, st, desc]) => (
                 <div className="conn-row" key={String(name)}>
                   <span
-                    className={`conn-dot ${["live", "ready", "delivered"].includes(String(st)) ? "ok" : st === "demo" ? "demo" : ""}`}
+                    className={`conn-dot ${["live", "ready", "delivered", "submitted"].includes(String(st)) ? "ok" : st === "demo" ? "demo" : ""}`}
                   />
                   <div>
                     <b>{name}</b>

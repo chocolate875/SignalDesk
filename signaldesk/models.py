@@ -104,6 +104,27 @@ class QQSettings(StrictModel):
     target_openid: str = ""
 
 
+AlertType = Literal["price_target", "price_stop", "technical", "closing_digest"]
+
+
+class ChannelOptions(StrictModel):
+    detail: Literal["full", "brief", "private"] = "brief"
+    merge: bool = True
+    events: list[AlertType] = Field(
+        default_factory=lambda: ["price_target", "price_stop", "technical", "closing_digest"],
+        max_length=4,
+    )
+
+
+class PushSettings(StrictModel):
+    serverchan_enabled: bool = False
+    bark_enabled: bool = False
+    desktop: ChannelOptions = Field(default_factory=lambda: ChannelOptions(detail="full"))
+    qq: ChannelOptions = Field(default_factory=ChannelOptions)
+    serverchan: ChannelOptions = Field(default_factory=ChannelOptions)
+    bark: ChannelOptions = Field(default_factory=lambda: ChannelOptions(detail="full", merge=False))
+
+
 class AgentApiSettings(StrictModel):
     """阶段 6（agent-api-1.0.0）本机 Agent 专用脱敏接口开关。"""
 
@@ -136,6 +157,7 @@ class Settings(StrictModel):
     rules: RuleSettings = Field(default_factory=RuleSettings)
     lan: LanSettings = Field(default_factory=LanSettings)
     qq: QQSettings = Field(default_factory=QQSettings)
+    push: PushSettings = Field(default_factory=PushSettings)
     agent_api: AgentApiSettings = Field(default_factory=AgentApiSettings)
     history: HistorySettings = Field(default_factory=HistorySettings)
     strategies_dir: str = Field(default="", max_length=260)
@@ -160,7 +182,7 @@ class Settings(StrictModel):
 
 
 class Credentials(StrictModel):
-    service: Literal["longport", "qq"]
+    service: Literal["longport", "qq", "serverchan", "bark"]
     platform: Literal["longport", "longbridge"] | None = None
     app_key: str = ""
     app_secret: str = ""
@@ -168,6 +190,8 @@ class Credentials(StrictModel):
 
 
 class NotificationEnvelope(StrictModel):
+    kind: str = ""
+    detail: Literal["full", "brief", "private"] = "full"
     event_id: str
     symbol: str
     timeframe: str

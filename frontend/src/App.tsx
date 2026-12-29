@@ -2252,7 +2252,10 @@ export default function App() {
                 deliveries.map((d) => (
                   <div key={d.id}>
                     <b>
-                      {d.channel} · {d.status}
+                      {({ desktop: "桌面", serverchan: "Server酱", bark: "Bark", qq: "QQ" } as Record<string, string>)[d.channel] ?? d.channel}
+                      {" · "}{({ submitted: "平台已受理", delivered: "平台已接收", pending: "排队中", sending: "发送中",
+                        blocked: "未受理", unknown: "结果未知", cancelled: "已取消", limited: "限流",
+                        failed: "失败", unavailable: "不可用", expired: "已过期" } as Record<string, string>)[d.status] ?? d.status}
                     </b>
                     <p>{d.result}</p>
                     <small>

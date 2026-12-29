@@ -265,16 +265,23 @@ class Store:
                 (event_id, channel, target, json.dumps(payload, ensure_ascii=False, allow_nan=False), due),
             )
 
-    def due(self, now: float, critical_only: bool = False) -> list[dict]:
+    def cancel_notifications(self, channel: str):
+        with self.lock, self.db:
+            self.db.execute(
+                "UPDATE outbox SET status='cancelled',result='通知设置已变更，旧提醒已取消' "
+                "WHERE channel=? AND status='pending'", (channel,)
+            )
+
+    def due(self, now: float, critical_only: bool = False, channel: str | None = None) -> list[dict]:
         with self.lock:
             condition = " AND json_extract(payload,'$.severity')='critical'" if critical_only else ""
             return [
                 dict(r)
                 for r in self.db.execute(
-                    "SELECT * FROM outbox WHERE status='pending' AND due<=?"
+                    "SELECT * FROM outbox WHERE status='pending' AND due<=? AND (? IS NULL OR channel=?)"
                     + condition
                     + " ORDER BY CASE json_extract(payload,'$.severity') WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END,id LIMIT 30",
-                    (now,),
+                    (now, channel, channel),
                 ).fetchall()
             ]
 

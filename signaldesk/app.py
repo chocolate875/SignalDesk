@@ -13,6 +13,8 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -483,6 +485,12 @@ def create_app(
             response.headers["Cache-Control"] = "no-store"
         return response
 
+    @app.exception_handler(RequestValidationError)
+    async def invalid_input(request, exc):
+        if request.url.path == "/api/credentials":
+            return JSONResponse({"detail": "凭据格式不正确，请检查后重试。"}, status_code=422)
+        return await request_validation_exception_handler(request, exc)
+
     @app.exception_handler(ValueError)
     async def value_error(request, exc):
         return JSONResponse({"detail": str(exc)[:300]}, status_code=400)
@@ -720,7 +728,7 @@ def create_app(
         return {
             "lan": lan_status_payload(),
             "settings": monitor.settings.model_dump(),
-            "credentials": {service: monitor.vault.configured(service) for service in ["longport", "qq"]},
+            "credentials": {service: monitor.vault.configured(service) for service in ("longport", "qq", "serverchan", "bark")},
             "broker_platform": monitor.vault.load("longport").get("platform", "longport"),
             "broker_auth": monitor.oauth.status(),
             "startup": startup.state(),
@@ -818,6 +826,16 @@ def create_app(
 
     @app.post("/api/credentials")
     async def credentials(value: Credentials):
+        if value.service in monitor.notifications.mobile:
+            import re
+
+            secret = value.app_secret.strip()
+            pattern = r"SCT[A-Za-z0-9_-]{5,250}" if value.service == "serverchan" else r"[A-Za-z0-9_-]{8,256}"
+            if not re.fullmatch(pattern, secret):
+                raise HTTPException(400, "密钥格式不正确，请仅填写 SendKey 或 Bark 设备密钥，不含网址。")
+            monitor.vault.save(value.service, {"app_secret": secret})
+            monitor.notifications.credentials_changed(value.service)
+            return {"configured": True, "service": value.service}
         async with monitor.oauth.lock:
             old = monitor.vault.load(value.service)
             if old.get("method") == "oauth":
@@ -833,8 +851,7 @@ def create_app(
             if value.service == "longport":
                 monitor.oauth.pending, monitor.oauth.message = None, ""
         if value.service == "qq":
-            monitor.notifications.qq.access_token = ""
-            monitor.notifications.qq.expires_at = 0
+            monitor.notifications.credentials_changed("qq")
         elif monitor.settings.mode == "live":
             monitor.active_mode = None  # Use the saved gateway and credentials on the next connection.
         monitor.reconnect_at = 0
@@ -880,20 +897,22 @@ def create_app(
         except OSError:
             raise HTTPException(400, "无法设置当前用户启动项，请检查系统权限") from None
 
-    @app.post("/api/channels/qq/test")
-    async def test_qq():
+    @app.post("/api/channels/{channel}/test")
+    async def test_channel(channel: str):
+        if channel not in monitor.notifications.channels:
+            raise HTTPException(404, "未知通知渠道")
         envelope = NotificationEnvelope(
             event_id=str(uuid4()),
             symbol="TEST",
             timeframe="test",
             session="test",
             severity="info",
-            title="QQ官方通道测试",
+            title="SignalDesk 通知测试",
             message="本消息由你在本机点击测试发送，不包含持仓数据。",
             data_as_of=utcnow().isoformat(),
             source="test",
         )
-        result = await monitor.notifications.qq.send(envelope)
+        result = await monitor.notifications.test(channel, envelope)
         return {"status": result.status, "detail": result.detail}
 
     @app.get("/api/deliveries")

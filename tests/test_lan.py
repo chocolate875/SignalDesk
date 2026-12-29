@@ -43,6 +43,8 @@ def test_lan_login_read_only_and_websocket(tmp_path, monkeypatch):
         assert flow.json()["trades"]["trend"] and remote.get("/api/market-flow").json()["groups"]
         assert "cost_price" not in flow.text and "broker_quantity" not in flow.text
         assert remote.put("/api/favorites/NVDA.US", json={"favorite": True}, headers=headers).status_code == 403
+        assert remote.post("/api/channels/bark/test", headers=headers).status_code == 403
+        assert remote.post("/api/channels/serverchan/test", headers=headers).status_code == 403
         assert remote.get("/api/settings").status_code == 403
         with remote.websocket_connect(stream, headers=headers) as socket:
             assert "broker_quantity" not in socket.receive_json()["stocks"][0]

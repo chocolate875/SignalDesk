@@ -13,11 +13,11 @@
 
 [资金与盘口口径](docs/signals.md#资金与盘口) · [回测与缓存口径](docs/signals.md#回测一致性与缓存) · [v1.7.7 验收记录](docs/verification.md#v177-看板响应与盘口性能)
 
-### 后续计划
+### 开发进度
 
 | 版本 | 范围 | 进度 |
 | --- | --- | --- |
-| [v1.7.8 多渠道提醒](TODO.md#v178-多渠道提醒) | 为现有点位和技术提醒增加 Server酱、Bark，按类型选渠道，按渠道设置内容和合并方式 | 规划中 |
+| [v1.7.8 多渠道提醒](TODO.md#v178-多渠道提醒) | 为现有点位和技术提醒增加 Server酱、Bark，按类型选渠道，按渠道设置内容和合并方式 | 开发版已实现，真机待验 |
 | [阶段 8 · v1.8.0 资金与盘口](TODO.md#阶段-8-资金与盘口) | 逐市场核对资金流、成交方向、盘口深度和延迟 | v1.7.7 已提供预览，待开市核验 |
 | [阶段 9 · v1.9.0 至 v1.9.4 策略跟踪](TODO.md#阶段-9-策略跟踪) | 从脚本回测加入跟踪，查看操作计划，手动记录成交并对照理论收益 | 规划中，券商接口保持只读 |
 
@@ -52,10 +52,10 @@
 - **宏观水位、板块热力与黑天鹅防御（`macro-1.2.0`）**：免 Key 接入 16 条 FRED 序列（含 `VIX/VIX3M` 与 `DTB3`）、11 大 GICS 板块热力轮动、跨资产冲击定性与组合同源风险诊断，叠加盘外动态（`ext-1.0.0`）与单日巨震冷静期护栏。
 - **独立「策略与回测」工作台与自由 Python 引擎（`bt-2.0.1`）**：分为「策略回测」与「脚本回测」双独立子工作台，默认统一采用 **\$5,000 初始资金、长桥香港官方费率（`longbridge` / `longbridge_promo`）与整股/整手取整（`lot`，默认不买碎股）**；内置 10 套策略、7 项增强层、多起点矩阵、多方案 PK 与 **16 因子分板块集中度体检**；支持直接编写本地 `.py` 策略（`strategies/`），提供「根据脚本」逐字段配置、自定义费率、逐日成交反馈分批建仓/退出（`orders` + `ctx.tranches`）、三层隔离沙箱、多点截断与量价扰动抽查、实验账本与编辑器内置离线[开发手册](docs/python-strategy-guide.md)。
 - **长桥额度治理与免代理多源历史底座（`hist-1.0.0`）**：T0–T3 四级历史预算与跨月冷标的冻结，内置东方财富主 + 腾讯热备免代理前复权源分流宏观 ETF、港/A 股与全部回测临时标的（`backtest-live-fwd-v3` 彻底零长桥消耗），严守单标不跨源混拼与收盘因果门禁。
-- **本机 Agent 脱敏接口与可选扩展**：提供独立 `GET /api/agent/bootstrap` 脱敏作用域（在「设置 → Agent 接口」一键启停），允许本机外部 Agent 读取实盘行情/指标/宏观与操控全部回测工作台，同时彻底屏蔽资金量/持仓隐私并拦截设置/自选/下单写操作（详见 [docs/agent-workbench-api.md](docs/agent-workbench-api.md)）；另可选开启局域网只读配对与 QQ 官方机器人通知。
+- **本机 Agent 脱敏接口与可选扩展**：提供独立 `GET /api/agent/bootstrap` 脱敏作用域（在「设置 → Agent 接口」一键启停），允许本机外部 Agent 读取实盘行情/指标/宏观与操控全部回测工作台，同时彻底屏蔽资金量/持仓隐私并拦截设置/自选/下单写操作（详见 [docs/agent-workbench-api.md](docs/agent-workbench-api.md)）；另可选开启局域网只读配对与 多渠道消息推送。
 
 > [!NOTE]
-> **实机测试状态说明**：**局域网连接配对**与**连接 QQ 官方机器人**两项功能目前仅通过代码单测与模拟校验，**尚未在真实设备/外部账号环境中进行端到端实测**（已列入 [TODO.md](TODO.md) 待实测清单）。
+> **设备验收**　局域网真实设备配对、QQ、Server酱和 Bark 的真实消息投递仍待核验。自动化测试使用本地模拟回执。
 
 ---
 
@@ -89,7 +89,7 @@ SignalDesk/
 │   ├── macro.py             # macro-1.2.0 FRED 宏观六分项、11 板块轮动与跨资产黑天鹅冲击引擎
 │   ├── research.py          # 美国财政部国债收益率曲线与名义/实际股债利差
 │   ├── events.py            # 事件状态机与冷却去重
-│   ├── notifications.py     # 桌面通知与 QQ 官方机器人出站通知通道
+│   ├── notifications.py     # 桌面、QQ、Server酱与 Bark 通知
 │   └── replay.py            # 历史 CSV/JSON 离线回放工具（CLI: signaldesk-replay）
 ├── frontend/                # React 19 + TypeScript + Vite 6 + ECharts 6 前端工程
 │   ├── public/              # 多尺寸品牌图标（favicon.svg / .ico / apple-touch-icon.png）
@@ -183,10 +183,13 @@ uv run signaldesk --headless --port 8765
 - 在看板 **「设置 → Agent 接口」** 可一键启停本机外部 Agent 接入（支持 Antigravity、Codex、Claude Code 或自定义 Python 脚本），页面提供核心端点一览、权限边界速览及 Python / `curl` 最小示例一键复制。
 - 外部 Agent 调用 `GET /api/agent/bootstrap` 仅限本机 `127.0.0.1` 同源访问，签发独立 `agent` 作用域会话：可读取全量**脱敏实盘行情、指标、宏观大势与个股详情**（彻底剥离持仓股数、成本、资产与现金），并全量操控「策略与回测」工作台及本地 `.py` 策略脚本；设置、凭据、自选增删、局域网管理等端点一律返回 `403`。详见 [docs/agent-workbench-api.md](docs/agent-workbench-api.md)。
 
-### 3. QQ 官方机器人通知（待真实接入实测）
-> 注：目前仅完成模拟接口单测，尚未对接真实 QQ 官方机器人账号与消息通道做端到端实测。
+### 3. 消息推送（开发版 v1.7.8 起）
 
-- 在「设置 → QQ官方机器人」填入官方平台 AppID、AppSecret 与绑定的 `user_openid` / `group_openid` 即可测试发送；通知内容经严格脱敏，不含持仓数量与金额。
+1. 在本机「设置 → 消息推送」启用所需渠道，按行选择目标观察价、计划失效价、技术信号、收盘摘要的接收渠道。
+2. 在表格下方选择渠道。桌面需启动托盘。QQ 使用官方机器人 AppID、AppSecret 和绑定的用户或群 OpenID。[Server酱 Turbo](https://sct.ftqq.com/) 填 SendKey，[Bark](https://bark.day.app/) 填官方 `api.day.app` 设备密钥，均只填密钥，不粘贴完整网址。
+3. 分渠道选择详细、精简或隐私模式及合并方式。点击「保存设置」只保存配置。点击「保存设置并测试」会向所选目标发一条合成消息，演示模式也允许手动测试。平台受理后仍需在设备上核对是否收到。
+
+新渠道默认关闭。启用第三方渠道会把所选提醒摘要发送给相应平台。隐私模式隐藏标的和方向，全部模式均排除账户、股数、成本和资产。自动提醒仅用于实盘模式。[查看触发和投递规则](docs/signals.md#独立风险与通知)。
 
 ---
 
@@ -222,7 +225,7 @@ uv run signaldesk-replay --output .runtime\replay-demo.json
 在 Windows 双击 [Clean-SignalDesk.cmd](Clean-SignalDesk.cmd)，也可在终端指定 `Clean-SignalDesk.cmd cache` 或 `Clean-SignalDesk.cmd all`。脚本显示当前数据目录，包含 `SIGNALDESK_DATA_DIR` 覆盖设置。
 
 - **只清 K 线缓存**（`cache`）删除所有市场的日线、分时与宏观基准 K 线。设置、持仓分类、自选和凭据保留。下次实盘同步会重新拉取行情。
-- **重置全部本地数据**（`all`）删除 SignalDesk 数据库、长桥及 QQ 凭据和 AI 复核导出。下次启动会进入默认演示模式，再使用实盘时需重新接入。
+- **重置全部本地数据**（`all`）删除 SignalDesk 数据库、长桥及所有通知渠道凭据和 AI 复核导出。下次启动会进入默认演示模式，再使用实盘时需重新接入。
 
 输入 `CLEAN` 后，脚本会停止该数据目录中运行的 SignalDesk 再清理。完成后可重新运行启动脚本。其他平台可用 `uv run python -m signaldesk.cleanup` 打开同一个菜单。
 
@@ -237,7 +240,7 @@ uv run signaldesk-replay --output .runtime\replay-demo.json
 ## 数据安全与文档索引
 
 - **本机数据目录**默认为 Windows 的 `%LOCALAPPDATA%\SignalDesk` 或 Linux 的 `$XDG_DATA_HOME/signaldesk`（未设置时为 `~/.local/share/signaldesk`）。需要更换目录时，在启动进程的环境中设置 `SIGNALDESK_DATA_DIR`。
-- **凭据加密**在 Windows 上由当前用户的 DPAPI 完成。Linux 用户如需保存或读取长桥、QQ 凭据，须在启动进程的环境中设置 `SIGNALDESK_VAULT_KEY`，并在后续启动时使用同一把 Fernet 密钥。服务默认绑定 `127.0.0.1` 并校验同源会话令牌。
+- **凭据加密**在 Windows 上由当前用户的 DPAPI 完成。Linux 用户如需保存或读取长桥及通知渠道凭据，须在启动进程的环境中设置 `SIGNALDESK_VAULT_KEY`，并在后续启动时使用同一把 Fernet 密钥。服务默认绑定 `127.0.0.1` 并校验同源会话令牌。
 - **延伸文档**：
   - 个人 rebase、协作 merge、主分支保护与精简后的 GitHub 检查：[CONTRIBUTING.md](CONTRIBUTING.md)
   - 工程规范与模块交接字典：[AGENTS.md](AGENTS.md)

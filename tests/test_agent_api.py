@@ -93,6 +93,8 @@ def test_agent_bootstrap_scope_sanitizes_live_data_and_blocks_management_routes(
             ("PUT", "/api/favorites/NVDA.US", {"favorite": True}),
             ("POST", "/api/watchlist/sync", None),
             ("POST", "/api/channels/qq/test", None),
+            ("POST", "/api/channels/bark/test", None),
+            ("POST", "/api/channels/serverchan/test", None),
             ("GET", "/api/deliveries", None),
         ]
         for method, path, payload in forbidden_calls:

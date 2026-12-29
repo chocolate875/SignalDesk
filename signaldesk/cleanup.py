@@ -25,7 +25,7 @@ _DELETE_SIM_CACHE_SQL = (
 DATABASE_FILES = (DATABASE, f"{DATABASE}-wal", f"{DATABASE}-shm", f"{DATABASE}-journal")
 CREDENTIAL_FILES = tuple(
     f"credentials/{service}.{suffix}"
-    for service in ("longport", "longbridge_client", "qq")
+    for service in ("longport", "longbridge_client", "qq", "serverchan", "bark")
     for suffix in ("encrypted", "tmp")
 )
 EXPORT_DIRS = ("codex-exports", "agent-exports")

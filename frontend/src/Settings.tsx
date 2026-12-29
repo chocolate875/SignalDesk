@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import PushSettings from "./PushSettings";
 import { BufferedNumberInput, NumericFieldRegistry } from "./BufferedNumberInput";
 import {
   X,
@@ -49,7 +50,7 @@ export default function SettingsPanel({
   const numRegistryRef = useRef<NumericFieldRegistry>(new NumericFieldRegistry());
   const [tab, setTab] = useState(initialTab);
   const [busy, setBusy] = useState(false);
-  const [qqSecret, setQQSecret] = useState("");
+  const [pushSecrets, setPushSecrets] = useState<Record<string, string>>({});
   const [brokerPlatform, setBrokerPlatform] = useState<string | null>(null);
   const [method, setMethod] = useState("oauth");
   const [authorizing, setAuthorizing] = useState(false);
@@ -274,12 +275,13 @@ export default function SettingsPanel({
     }
     setBusy(true);
     try {
-      if (qqSecret) {
+      for (const [service, value] of Object.entries(pushSecrets)) {
+        if (!value.trim()) continue;
         await api("/credentials", {
           method: "POST",
-          body: JSON.stringify({ service: "qq", app_secret: qqSecret }),
+          body: JSON.stringify({ service, app_secret: value.trim() }),
         });
-        setQQSecret("");
+        setPushSecrets(prev => ({ ...prev, [service]: "" }));
       }
       if (
         method === "apikey" &&
@@ -348,7 +350,7 @@ export default function SettingsPanel({
     ["lan", "局域网配对", Wifi],
     ["broker", "长桥数据", KeyRound],
     ["history", "历史与额度", Database],
-    ["qq", "QQ官方机器人", Send],
+    ["qq", "消息推送", Send],
     ["agent_api", "Agent 接口", Bot],
     ["rules", "融合规则", SlidersHorizontal],
   ] as const;
@@ -471,34 +473,9 @@ export default function SettingsPanel({
                         }}
                       />
                     </div>
-                    <div className="setting-row">
-                      <div>
-                        <b>Windows 本地通知</b>
-                        <small>
-                          系统勿扰模式可能影响弹窗；记录始终保留在看板。
-                        </small>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={data.settings.desktop_notifications}
-                        onChange={(e) =>
-                          patch(null, "desktop_notifications", e.target.checked)
-                        }
-                      />
-                    </div>
-                    <div className="setting-row">
-                      <div>
-                        <b>暂停普通提醒</b>
-                        <small>重要关键价风险继续提醒。</small>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={data.settings.pause_ordinary}
-                        onChange={(e) =>
-                          patch(null, "pause_ordinary", e.target.checked)
-                        }
-                      />
-                    </div>
+                    <button type="button" className="button secondary" onClick={() => setTab("qq")}>
+                      <Send size={14} /> 消息推送与暂停设置
+                    </button>
                     <label className="field">
                       行情模式
                       <select
@@ -545,7 +522,7 @@ export default function SettingsPanel({
                       </small>
                     </div>
                     <div className="notice">
-                      演示模式不会自动向 QQ 发送事件。实盘数据与演示数据分开保存。
+                      演示模式不自动发送通知。实盘数据与演示数据分开保存。
                     </div>
                   </>
                 )}
@@ -1275,93 +1252,9 @@ export default function SettingsPanel({
                   </>
                 )}
                 {tab === "qq" && (
-                  <>
-                    <h3>QQ 官方机器人</h3>
-                    <p className="muted">
-                      通过 QQ 官方 OpenAPI
-                      发送单向技术提醒。默认不包含金额、成本和仓位比例。
-                    </p>
-                    <div className="setting-row">
-                      <div>
-                        <b>启用 QQ 通知</b>
-                        <small>主动消息须有对应平台权限或订阅授权。</small>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={data.settings.qq.enabled}
-                        onChange={(e) =>
-                          patch("qq", "enabled", e.target.checked)
-                        }
-                      />
-                    </div>
-                    <label className="field">
-                      AppID
-                      <input
-                        value={data.settings.qq.app_id}
-                        onChange={(e) => patch("qq", "app_id", e.target.value)}
-                      />
-                    </label>
-                    <label className="field">
-                      AppSecret
-                      <input
-                        type="password"
-                        autoComplete="off"
-                        value={qqSecret}
-                        onChange={(e) => setQQSecret(e.target.value)}
-                        placeholder={
-                          data.credentials.qq
-                            ? "已加密保存，留空保留"
-                            : "仅在本机填写"
-                        }
-                      />
-                    </label>
-                    <div className="field-grid">
-                      <label className="field">
-                        接收目标
-                        <select
-                          value={data.settings.qq.target_kind}
-                          onChange={(e) =>
-                            patch("qq", "target_kind", e.target.value)
-                          }
-                        >
-                          <option value="user">本人 QQ 单聊</option>
-                          <option value="group">指定 QQ 群</option>
-                        </select>
-                      </label>
-                      <label className="field">
-                        目标 OpenID
-                        <input
-                          value={data.settings.qq.target_openid}
-                          onChange={(e) =>
-                            patch("qq", "target_openid", e.target.value)
-                          }
-                          placeholder="不是QQ号或群号"
-                        />
-                      </label>
-                    </div>
-                    <div className="notice">
-                      OpenID 与当前 AppID
-                      绑定，可从已有官方机器人的事件/调试记录取得。首版不公开本机回调端口。目标或主动权限未就绪时，看板会明确显示受限。
-                    </div>
-                    <button
-                      className="button secondary"
-                      disabled={busy}
-                      onClick={async () => {
-                        if (!(await save())) return;
-                        try {
-                          const r = await api("/channels/qq/test", {
-                            method: "POST",
-                          });
-                          notify(r.detail);
-                        } catch (e: any) {
-                          notify(e.message);
-                        }
-                      }}
-                    >
-                      <Send size={14} />
-                      保存并向配置目标发送测试
-                    </button>
-                  </>
+                  <PushSettings settings={data.settings} configured={data.credentials}
+                    patch={patch} busy={busy} save={save} secrets={pushSecrets}
+                    setSecret={(name, value) => setPushSecrets(old => ({ ...old, [name]: value }))} />
                 )}
                 {tab === "agent_api" && (() => {
                   const agentEnabled = data.settings.agent_api?.enabled ?? true;
