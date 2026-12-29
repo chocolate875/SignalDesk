@@ -46,6 +46,8 @@ class Store:
         self.db.execute(
             "UPDATE outbox SET status='unknown',result='进程中断，投递结果未知，请核对后重试' WHERE status='sending'"
         )
+        self.db.execute("""UPDATE outbox SET status='cancelled',result='未知通知渠道，已停止投递'
+                           WHERE status='pending' AND channel NOT IN ('desktop','qq','serverchan','bark')""")
         self.db.execute("UPDATE analyses SET status='failed' WHERE status IN ('queued','running')")
         self.db.execute("""UPDATE outbox SET status='cancelled',result='短线提醒已停用'
                            WHERE status='pending' AND event_id IN

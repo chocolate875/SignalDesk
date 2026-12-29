@@ -356,8 +356,12 @@ class NotificationDispatcher:
         try:
             groups = {}
             for item in self.store.due(time.time(), self.pause_ordinary, name):
-                envelope = NotificationEnvelope.model_validate_json(item["payload"])
-                age = (datetime.now(timezone.utc) - datetime.fromisoformat(envelope.data_as_of)).total_seconds()
+                try:
+                    envelope = NotificationEnvelope.model_validate_json(item["payload"])
+                    age = (datetime.now(timezone.utc) - datetime.fromisoformat(envelope.data_as_of)).total_seconds()
+                except (ValueError, TypeError):
+                    self.store.delivery(item["id"], "cancelled", "提醒内容或时间无效", item["attempts"])
+                    continue
                 if age > (86400 if envelope.severity == "critical" else 3600):
                     self.store.delivery(item["id"], "expired", "历史提醒已过期", item["attempts"])
                     continue

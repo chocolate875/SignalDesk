@@ -36,8 +36,8 @@
   - `factor_eval.py` 实现纯 NumPy 矩阵化 16 因子横截面 RankIC、衰减、五分位、换手与分板块 HHI 集中度归因。
 
 ## 5. 官方本地 Agent 与通知通道（`signaldesk.agent-notify`）
-- **核心文件**：`signaldesk/agent_bridge.py`、`signaldesk/codex_bridge.py`、`signaldesk/events.py`、`signaldesk/notifications.py`
-- **边界与职责**：`OfficialAgentBridge` 协议封装官方 `agy acp`（JSON-RPC 2.0 over stdio，禁读写终端）与 `codex exec --output-schema`，强制纯手动触发、持仓无关输出；`events.py` + `notifications.py` 负责状态转移冷却去重与桌面/QQ 脱敏发送。
+- **核心文件**　`signaldesk/app.py`、`signaldesk/events.py`、`signaldesk/notifications.py`、`signaldesk/storage.py`、`frontend/src/PushSettings.tsx`
+- **边界与职责**　本机 Agent 通过独立作用域读取脱敏看板和操作回测，不能访问凭据或测试通知。事件层负责冷却与去重，桌面、QQ、Server酱和 Bark 分别消费 SQLite 发件箱，独立过滤、合并与脱敏。密钥只存本机 Vault。
 
 ## 6. 多端前端工作台（`signaldesk.frontend-ui`）
 - **核心文件**：`frontend/src/App.tsx`、`WatchlistRail.tsx`、`Chart.tsx`、`StockInspector.tsx`、`WaveTrendSection.tsx`、`MacroRegimePanel.tsx`、`StrategyLab.tsx`、`ScriptLab.tsx`、`PythonScriptPanel.tsx`、`BacktestChart.tsx`、`WeightStackChart.tsx`、`SignalReplayChart.tsx`、`HorizonMatrixView.tsx`、`FactorAuditView.tsx`、`ExperimentLedgerView.tsx`、`Settings.tsx`、`types.ts`、`style.css`
@@ -45,6 +45,6 @@
 
 ## 7. 规划中的策略跟踪工作台
 
-- **路线图**：[v1.7.8](../../TODO.md#v178-多渠道提醒) 扩展已有通知通道。[阶段 8](../../TODO.md#阶段-8-资金与盘口) 沿用现有资金与盘口模块，待开市核验。
+- **已有模块**　[v1.7.8](../../TODO.md#v178-多渠道提醒) 扩展已有通知通道。[阶段 8](../../TODO.md#阶段-8-资金与盘口) 在 `market_flow.py` 和 `MarketFlow.tsx` 校准逐笔单位和时间，保持评级独立。
 - **计划边界**：[阶段 9](../../TODO.md#阶段-9-策略跟踪) 从脚本回测接入独立工作台，分开记录理论结果和人工确认的实际成交。行情与持仓接口保持只读。
 - **索引说明**：机器生成的概念图保留生成时的历史规划，后续阶段以 `TODO.md` 为准。

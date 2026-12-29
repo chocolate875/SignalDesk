@@ -15,7 +15,7 @@ import pandas as pd
 from .calendar import calendar, regular_intervals, session_for
 from .execution import currency_for_symbol
 from .instruments import sector_for_symbol
-from .markets import broker_symbol, market_for, normalize_symbol
+from .markets import CN, broker_symbol, market_for, normalize_symbol
 
 
 def unavailable(reason):
@@ -137,6 +137,7 @@ def pressure(bins, start, end, covered):
     return dict(
         buy=buy,
         sell=sell,
+        last_timestamp=times[-1],
         neutral=neutral / total,
         total=total,
         ratio=ratio,
@@ -151,6 +152,7 @@ def pressure(bins, start, end, covered):
 @dataclass
 class Stream:
     start: int
+    shares_per_unit: int = 1
     bins: dict[int, Second] = field(default_factory=dict)
     book: tuple | None = None
     errors: dict = field(default_factory=dict)
@@ -177,7 +179,9 @@ class Stream:
                 self.start = min(self.start, t + 1)
             row = self.bins.setdefault(t, Second(price, price))
             row.last = price
-            value = price * trade.volume
+            # The mainland equity feed reports lots. Apply the same conversion
+            # to the initial history and the push stream, never to capital data.
+            value = price * trade.volume * self.shares_per_unit
             if trade.direction == lp.TradeDirection.Up:
                 row.buy += value
             elif trade.direction == lp.TradeDirection.Down:
@@ -246,7 +250,7 @@ class FlowFeed:
             ctx.set_on_trades(self.on_trades)
             ctx.set_on_depth(self.on_depth)
             self.listening = True
-        stream = Stream(int(time.time()) + 1)
+        stream = Stream(int(time.time()) + 1, shares_per_unit=100 if market_for(symbol) == CN else 1)
         with self.lock:
             self.streams[symbol] = stream
         for kind, flag in (("trades", lp.SubType.Trade), ("book", lp.SubType.Depth)):
@@ -292,6 +296,8 @@ class FlowFeed:
                 except Exception:
                     pass  # Start with actual pushes when history isn't available.
             with self.lock:
+                if self.streams.get(symbol) is not stream:
+                    return unavailable("行情连接已变更"), unavailable("行情连接已变更")
                 book = stream.book
                 trades = stream.errors.get("trades")
                 if not trades:
@@ -300,6 +306,8 @@ class FlowFeed:
                         if stream.delayed
                         else pressure(stream.bins, end - minutes * 60, end, max(opening, stream.start))
                     )
+            if "last_timestamp" in trades:
+                trades["time"] = datetime.fromtimestamp(trades.pop("last_timestamp"), now.tzinfo).strftime("%H:%M:%S")
             if "book" in stream.errors:
                 depth = stream.errors["book"]
             elif not book or end - book[1] > 30 or book[1] < opening:
@@ -399,6 +407,8 @@ def demo_data(symbol, now, minutes, levels):
         minutes * 60 - 1: Second(last, last, 250000, 250000, 80000),
     }
     trades = pressure(bins, 0, minutes * 60, 0)
+    trades.pop("last_timestamp", None)
+    trades["time"] = "14:55:00"
     for key in ("buy", "sell", "total"):
         trades[key] *= minutes / 5
 
@@ -437,6 +447,7 @@ async def stock_flow(item, demo, feed, minutes, levels, include_line=True):
     result = dict(
         symbol=symbol,
         currency=item.currency or currency_for_symbol(symbol),
+        volume_unit="手" if market_for(symbol) == CN else "股",
         date=str(now.date()),
         time="14:55:00" if demo else now.strftime("%H:%M:%S"),
         demo=demo,

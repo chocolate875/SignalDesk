@@ -176,6 +176,17 @@ async def test_break_delay_reconnect_and_partial_permissions(monkeypatch):
     feed.on_trades("700.HK", NS(trades=[tick(-2)]))
     ready = await market_flow.stock_flow(*args)
     assert ready["trades"]["total"] == 20 and ready["book"] == first["book"]
+    assert ready["trades"]["time"] == tick(-2).timestamp.strftime("%H:%M:%S")
+    assert ready["volume_unit"] == "股"
+    for symbol in ("600000.SH", "000001.SZ"):
+        cn = Allocation(symbol=symbol)
+        await market_flow.stock_flow(cn, False, feed, 1, 1)
+        feed.streams[symbol].cutoff = stamp - 3
+        feed.on_trades(symbol, NS(trades=[tick(-2)]))
+        result = await market_flow.stock_flow(cn, False, feed, 1, 1)
+        assert result["volume_unit"] == "手"
+        assert result["trades"]["total"] == result["trades"]["buy"] == 2000
+        assert result["trades"]["ratio"] == ready["trades"]["ratio"]
     feed.on_trades("700.HK", NS(trades=[tick(-900)]))
     assert "延迟" in (await market_flow.stock_flow(*args))["trades"]["reason"]
     feed.close()

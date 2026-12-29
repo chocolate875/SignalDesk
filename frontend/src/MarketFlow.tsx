@@ -6,6 +6,7 @@ type Sample<T> = T | { reason: string };
 type Flow = {
   demo: boolean;
   currency: string;
+  volume_unit: string;
   session: string;
   date: string;
   minutes: number;
@@ -14,6 +15,7 @@ type Flow = {
   funds: Sample<{ large: number; medium: number; small: number; time: string }>;
   line?: Sample<{ points: [string, number][] }>;
   trades: Sample<{
+    time: string;
     buy: number; sell: number; neutral: number; total: number; ratio: number | null;
     change: number | null; first: number | null; last: number; trend: string;
   }>;
@@ -134,7 +136,7 @@ function FlowBody({ data, levels, setLevels, open, setOpen }: {
       {contrast && <div className="flow-source">短线成交方向与当日大单净流向相反</div>}
       {!("reason" in trades) && <div className="flow-row">
         <span>近 {data.minutes} 分钟涨跌 <b className={tone(trades.change)}>{pct(trades.change)}</b></span>
-        <span>成交额 {money(trades.total, false)}</span>
+        <span>逐笔估算 {money(trades.total, false)}</span>
       </div>}
     </div>
     <div className="flow-row">
@@ -154,7 +156,7 @@ function FlowBody({ data, levels, setLevels, open, setOpen }: {
     <div className="flow-source flow-times">
       <span>{data.demo ? "演示" : data.session + " · " + data.date} · {data.currency}</span>
       {!("reason" in funds) && <span>资金 {funds.time}</span>}
-      {!("reason" in trades) && <span>成交 {data.time}</span>}
+      {!("reason" in trades) && <span>末笔 {trades.time}</span>}
       {!("reason" in book) && <span>盘口 {book.time}</span>}
     </div>
     <details open={open} onToggle={event => setOpen(event.currentTarget.open)}>
@@ -174,9 +176,10 @@ function FlowBody({ data, levels, setLevels, open, setOpen }: {
       {"reason" in book ? <p>{book.reason}</p> : <>
         {levels !== book.levels && <p>五档不完整，仅展示一档</p>}
         <div className="flow-row"><span>买一 {fmt(book.bid)}</span><span>卖一 {fmt(book.ask)}</span><span>价差 {fmt(book.ask - book.bid)}</span></div>
-        <div className="flow-row"><span>买量 {fmt(book.buy)}</span><span>卖量 {fmt(book.sell)}</span></div>
+        <div className="flow-row"><span>买量 {fmt(book.buy)} {data.volume_unit}</span><span>卖量 {fmt(book.sell)} {data.volume_unit}</span></div>
       </>}
-      <p>大单用于观察资金动向，无法识别机构。挂单可撤，时间为本地接收时刻，按交易所时区显示。</p>
+      {data.volume_unit === "手" && <p>沪深逐笔成交额按每手 100 股估算，盘口数量以手显示。</p>}
+      <p>大单无法识别机构，挂单可撤。末笔显示成交时间，盘口显示本机接收时间，均按交易所时区显示。</p>
       <p>成交按方向已知的金额、盘口按挂单量计算买卖差占双方合计的比例。相差至少 10% 才标出偏向，涨跌不足 0.1% 视为持平。仅描述已发生的变化。</p>
     </details>
   </>;

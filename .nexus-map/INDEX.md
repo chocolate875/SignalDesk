@@ -14,9 +14,9 @@
 | `signaldesk.monitor-data` | `signaldesk/service.py`, `providers.py`, `history_sources.py`, `storage.py`, `security.py`, `models.py` | 核心 `Monitor` 编排、长桥只读/OAuth、T0–T3 额度治理、东财/腾讯免代理源、SQLite 与 DPAPI 脱敏边界 | 最高热点 (`service.py` 33次) |
 | `signaldesk.quant-research` | `signaldesk/indicators.py`, `factors.py`, `forecast.py`, `wave_trend.py`, `macro.py`, `research.py`, `instruments.py`, `extended_hours.py` | `fusion-2.0.0` 评分、学术因子、126日筹码/波浪、亏损分层、16条 FRED 宏观与跨资产冲击防御 | 中高热点 (`forecast.py` 14次) |
 | `signaldesk.backtest-studio` | `signaldesk/backtest.py`, `execution.py`, `script_runner.py`, `_script_worker.py`, `computation.py`, `factor_eval.py` | `bt-2.0.1` 回测调度与取消、因果抽查、逐日成交反馈账本（`PortfolioLedger`）、长桥香港官方费率与自定义费率、16 因子矩阵化板块体检、三层隔离本地 `.py` 沙箱 | 快速演进区 |
-| `signaldesk.agent-notify` | `signaldesk/events.py`, `notifications.py`（原内置 AI 复核桥接已于阶段 6 移除，全面转向 `app.py` 本机 `/api/agent/bootstrap` 脱敏接口） | 事件冷却状态机、桌面/QQ 通知与本机脱敏 Agent 只读+回测作用域 | 稳定 |
+| `signaldesk.agent-notify` | `signaldesk/events.py`, `notifications.py`（原内置 AI 复核桥接已于阶段 6 移除，全面转向 `app.py` 本机 `/api/agent/bootstrap` 脱敏接口） | 事件冷却、桌面、QQ、Server酱和 Bark 分渠道投递与本机脱敏 Agent 只读+回测作用域 | 稳定 |
 | `signaldesk.frontend-ui` | `frontend/src/`（含 `BufferedNumberInput.tsx`、双独立回测工作台、设置页「Agent 接口」） | 16:9 三栏与手机竖屏看盘、策略/脚本双独立回测工作台、宏观板块热力与设置页 | 高热点 (`style.css`, `types.ts`, `App.tsx`) |
-| 策略跟踪工作台 | *planned*（见 [阶段 9](../TODO.md#阶段-9-策略跟踪)） | 从脚本回测生成跟踪计划，人工记录成交并对照理论账本。复用 v1.7.8 规划的多渠道提醒 | 规划中 |
+| 策略跟踪工作台 | *planned*（见 [阶段 9](../TODO.md#阶段-9-策略跟踪)） | 从脚本回测生成跟踪计划，人工记录成交并对照理论账本。复用 v1.7.8 的多渠道提醒 | 规划中 |
 
 ## 五条不可逾越的工程红线（摘要）
 1. **严格只读，绝不下单**：严禁向券商适配器加写/交易接口。
@@ -26,7 +26,7 @@
 5. **CSS 字号底线 & 兼容**：全站 `font-size >= 12.0px`（`bad=0`）；`models.py` 新增字段必带默认值；私人策略默认落项目内 `.gitignore` 忽略的 `strategies/`（冷启动自动建目录）。
 
 ## 已知边界与证据缺口
-- **未真机端到端实测项**（`evidence gap`，已列于 `TODO.md`）：局域网手机配对、真实 QQ 官方机器人通道目前仅通过单测/模拟校验。
+- **未真机端到端实测项**　局域网手机配对及 QQ、Server酱、Bark 真实设备收信待验。
 - **AST 截断提示**：`ast_nodes.json` 触发 `--max-nodes 500` 截断（丢弃 685 个 Function 节点，Module/Class 完整）。
 
 ## [操作指南] 强制执行步骤

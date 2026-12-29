@@ -78,6 +78,7 @@ async def test_notification_retry_is_bounded_and_survives_restart(tmp_path, monk
         return DeliveryResult("limited", "synthetic quota", True, 30)
 
     dispatcher.qq.send = limited
+    store.enqueue("invalid", "qq", "test:user:target", {"severity": "critical"})
     store.enqueue(
         "retry",
         "qq",
@@ -98,10 +99,13 @@ async def test_notification_retry_is_bounded_and_survives_restart(tmp_path, monk
         clock[0] += 60
     assert len(calls) == 3
     assert store.deliveries()[0]["status"] == "limited"
+    assert store.deliveries()[1]["status"] == "cancelled"
+    store.enqueue("obsolete", "unknown", "local", {})
     await dispatcher.close()
     store.close()
     store = Store(tmp_path)
     assert not store.due(clock[0])
+    assert store.deliveries()[0]["status"] == "cancelled"
     store.close()
 
 
